@@ -4,10 +4,12 @@
       "version": 1,
       "groups": [
         {
-          "$include": "#/groups/atlas-appearance"
+          "$include": "#/groups/atlas-appearance",
+          "advancedLabel": "触发尺寸"
         },
         {
-          "$include": "#/groups/atlas-motion"
+          "$include": "#/groups/atlas-motion",
+          "advancedLabel": "消散时长"
         },
         {
           "$include": "#/groups/atlas-color"
@@ -457,6 +459,7 @@
     "field-color": {
       "id": "color",
       "label": "色彩与光",
+      "advancedLabel": "环境光",
       "controls": [
         {
           "$include": "#/controls/foreground-opacity"
@@ -705,6 +708,7 @@
           "id": "bloom",
           "type": "slider",
           "label": "柔光扩散",
+          "appearance": "glow",
           "default": 0.65,
           "min": 0,
           "max": 2,
@@ -728,6 +732,7 @@
     "field-movement": {
       "id": "movement",
       "label": "运动与互动",
+      "advancedLabel": "运动与互动",
       "controls": [
         {
           "id": "intensity",
@@ -801,6 +806,7 @@
     "field-detail": {
       "id": "detail",
       "label": "材质细节",
+      "advancedLabel": "材质与渲染",
       "controls": [
         {
           "id": "detail",
