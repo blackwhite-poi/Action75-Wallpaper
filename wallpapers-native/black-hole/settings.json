@@ -131,7 +131,8 @@
           "advanced": true
         }
       ],
-      "entity": "黑洞与吸积盘"
+      "entity": "黑洞与吸积盘",
+      "advancedLabel": "尺寸与透镜"
     },
     {
       "id": "stars",
@@ -231,7 +232,8 @@
           "advanced": false
         }
       ],
-      "entity": "恒星"
+      "entity": "恒星",
+      "advancedLabel": "形状与光芒"
     },
     {
       "id": "sky",
@@ -495,7 +497,8 @@
           "advanced": false
         }
       ],
-      "entity": "远景天空"
+      "entity": "远景天空",
+      "advancedLabel": "远景动效"
     }
   ]
 }

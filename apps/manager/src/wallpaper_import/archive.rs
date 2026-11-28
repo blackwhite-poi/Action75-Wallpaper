@@ -7,9 +7,28 @@ use std::{
 use zip::ZipArchive;
 
 pub fn prepare_zip(root: &Path, source: &Path) -> Result<Preparation, String> {
+    prepare_archive(root, source, None)
+}
+
+pub fn prepare_catalog_zip(root: &Path, source: &Path, id: &str) -> Result<Preparation, String> {
+    prepare_archive(root, source, Some(id))
+}
+
+fn prepare_archive(root: &Path, source: &Path, id: Option<&str>) -> Result<Preparation, String> {
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = File::open(source).map_err(|e| format!("无法打开 ZIP 文件，{e}"))?;
     let package = extract(file, scratch.path())?;
+    if let Some(id) = id {
+        let file = File::open(package.join("manifest.json")).map_err(|_| "壁纸包缺少清单")?;
+        let mut bytes = Vec::new();
+        file.take(super::MANIFEST_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取壁纸包清单")?;
+        let manifest = super::parse_manifest(&bytes)?;
+        if manifest["id"].as_str() != Some(id) {
+            return Err("下载的壁纸与在线目录不匹配".into());
+        }
+    }
     prepare(root, &package)
 }
 
@@ -93,7 +112,9 @@ fn extract(file: File, dest: &Path) -> Result<PathBuf, String> {
         match (files.next(), files.next()) {
             (Some(Ok(entry)), None) if entry.path().is_dir() => root = entry.path(),
             _ => {
-                return Err("请选择只包含一个 Action75 壁纸包的 ZIP，包内需要 manifest.json".into());
+                return Err(
+                    "请选择只包含一个 Action75 壁纸包的 ZIP，包内需要 manifest.json".into(),
+                );
             }
         }
     }

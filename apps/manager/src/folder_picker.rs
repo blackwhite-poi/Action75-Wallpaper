@@ -19,7 +19,7 @@ use windows::{
 
 pub type Reply = Result<Option<String>, String>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Selection {
     Folder,
     Media,

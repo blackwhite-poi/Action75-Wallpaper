@@ -116,7 +116,8 @@
           "surface": "foreground",
           "advanced": false
         }
-      ]
+      ],
+      "advancedLabel": "喷溅大小与密度"
     },
     {
       "id": "motion",
@@ -178,7 +179,8 @@
           "surface": "foreground",
           "advanced": true
         }
-      ]
+      ],
+      "advancedLabel": "落墨与淡出"
     },
     {
       "id": "color",

@@ -73,7 +73,8 @@
           "advanced": true
         }
       ],
-      "entity": "键帽"
+      "entity": "键帽",
+      "advancedLabel": "键帽纹理"
     },
     {
       "id": "layout",
@@ -137,7 +138,8 @@
           "advanced": true
         }
       ],
-      "entity": "键帽"
+      "entity": "键帽",
+      "advancedLabel": "布局微调"
     },
     {
       "id": "outline",
@@ -193,7 +195,8 @@
           "advanced": true
         }
       ],
-      "entity": "键帽轮廓"
+      "entity": "键帽轮廓",
+      "advancedLabel": "线条与圆角"
     },
     {
       "id": "glow",
@@ -260,7 +263,8 @@
           "advanced": true
         }
       ],
-      "entity": "按键光效"
+      "entity": "按键光效",
+      "advancedLabel": "光晕形状"
     },
     {
       "id": "motion",
@@ -303,7 +307,8 @@
           "advanced": true
         }
       ],
-      "entity": "按键光效"
+      "entity": "按键光效",
+      "advancedLabel": "亮起与淡出"
     },
     {
       "id": "background",
@@ -394,7 +399,7 @@
           "advanced": false
         }
       ],
-      "entity": "底板"
+      "entity": "背景"
     },
     {
       "id": "performance",

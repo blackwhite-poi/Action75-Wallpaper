@@ -484,7 +484,8 @@
           "surface": "foreground",
           "advanced": true
         }
-      ]
+      ],
+      "advancedLabel": "轨道形状与流速"
     }
   ],
   "presentation": "layered"

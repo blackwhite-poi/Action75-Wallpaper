@@ -2,6 +2,8 @@
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+pub(crate) const PLAYER_RESPONSE_TIMEOUT: &str = "播放器响应超时";
+
 const MAX_MESSAGE: usize = 65_536;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 
@@ -147,7 +149,7 @@ mod windows {
     fn remaining(deadline: Instant) -> Result<u32, String> {
         let duration = deadline.saturating_duration_since(Instant::now());
         if duration.is_zero() {
-            return Err("播放器响应超时".into());
+            return Err(PLAYER_RESPONSE_TIMEOUT.into());
         }
         Ok(duration.as_millis().max(1).min(u32::MAX as u128) as u32)
     }
@@ -267,7 +269,7 @@ mod windows {
                     std::mem::forget(pending);
                 }
                 return Err(if wait == WAIT_TIMEOUT {
-                    "播放器响应超时"
+                    PLAYER_RESPONSE_TIMEOUT
                 } else {
                     "播放器通信等待失败"
                 }

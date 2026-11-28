@@ -8,5 +8,6 @@
   "entry": "wallpaper.dll",
   "abi": 2,
   "renderer": "d3d12",
-  "desktopOpacityControl": "backgroundOpacity"
+  "desktopOpacityControl": "backgroundOpacity",
+  "description": "按键在细密的织纹上荡开波纹，层层交织后逐渐平静。"
 }

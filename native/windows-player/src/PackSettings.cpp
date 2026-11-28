@@ -328,6 +328,23 @@ bool colorTarget(const std::string& target) {
   return target=="effectColor" || target=="background.color" || target=="background.solidColor" || target=="keycap.outlineColor" ||
          target=="blackHole.nebulaTint" || target=="blackHole.voidTint" || target=="blackHole.starfieldTint";
 }
+void validateChecklist(const json& control,const json& value) {
+  const auto& checklist=control.at("checklist");
+  const json::json_pointer path(checklist.at("path").get<std::string>());
+  const auto& base=control.at("options").at(0).at("value");
+  const auto& selected=value.at(path);
+  if(!selected.is_array() || selected.size()>128)
+    throw std::runtime_error("Invalid wallpaper effect selection");
+  std::set<json> allowed,seen;
+  for(const auto& group:checklist.at("groups"))
+    for(const auto& item:group.at("items")) allowed.insert(item.at("value"));
+  for(const auto& item:selected)
+    if(!item.is_number_integer() || !allowed.count(item) || !seen.insert(item).second)
+      throw std::runtime_error("Unknown or duplicate wallpaper effect");
+  auto normalized=value;
+  normalized.at(path)=base.at(path);
+  if(normalized!=base) throw std::runtime_error("Wallpaper selection changed the preset");
+}
 void validateValue(const json& control,const json& value,const VariantPlayback* playback=nullptr,
                    bool authorValues=false) {
   const auto type=control.at("type").get<std::string>();
@@ -337,9 +354,13 @@ void validateValue(const json& control,const json& value,const VariantPlayback* 
   } else if(type=="toggle") {
     if(!value.is_boolean()) throw std::runtime_error("Wallpaper toggle requires a boolean");
   } else if(type=="select") {
-    bool valid=false;
-    for(const auto& option:control.at("options")) if(option.at("value")==value) valid=true;
-    if(!valid) throw std::runtime_error("Unknown wallpaper setting option");
+    if(control.contains("checklist")) {
+      validateChecklist(control,value);
+    } else {
+      bool valid=false;
+      for(const auto& option:control.at("options")) if(option.at("value")==value) valid=true;
+      if(!valid) throw std::runtime_error("Unknown wallpaper setting option");
+    }
   } else if(type=="color") {
     rgb(value);
   } else if(type=="palette") {
@@ -465,6 +486,30 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
         for(const auto& option:options) {
           if(!option.is_object() || !option.contains("value") || !option.at("label").is_string())
             throw std::runtime_error("Invalid select option");
+        }
+        if(control.contains("checklist")) {
+          const auto& checklist=control.at("checklist");
+          const auto path=checklist.at("path").get<std::string>();
+          const auto& groups=checklist.at("groups");
+          if(!authorValues || options.size()!=1 || path.empty() || path.size()>128 ||
+             !groups.is_array() || groups.empty() || groups.size()>16)
+            throw std::runtime_error("Invalid native wallpaper checklist");
+          std::set<json> ids;
+          std::set<std::string> groupNames;
+          for(const auto& subsection:groups) {
+            const auto name=subsection.at("label").get<std::string>();
+            const auto& items=subsection.at("items");
+            if(name.empty() || name.size()>128 || !groupNames.insert(name).second ||
+               !items.is_array() || items.empty())
+              throw std::runtime_error("Invalid wallpaper checklist group");
+            for(const auto& item:items) {
+              const auto itemName=item.at("label").get<std::string>();
+              const auto& itemId=item.at("value");
+              if(!itemId.is_number_integer() || itemId<0 || itemId>65535 || !ids.insert(itemId).second ||
+                 ids.size()>128 || itemName.empty() || itemName.size()>128)
+                throw std::runtime_error("Invalid wallpaper checklist item");
+            }
+          }
         }
       }
       if(type=="palette") {

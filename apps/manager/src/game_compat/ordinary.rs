@@ -102,6 +102,10 @@ fn desktop_shell() -> Result<OwnedHandle, String> {
     Ok(shell)
 }
 
+pub fn check_ordinary_desktop() -> Result<(), String> {
+    desktop_shell().map(drop)
+}
+
 struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
 impl Drop for Attributes {
     fn drop(&mut self) {
@@ -262,6 +266,7 @@ pub fn open_panel(
     root: &Path,
     settings: bool,
     playback: Option<&str>,
+    action: Option<&str>,
     panel_ready: impl Fn(u32) -> bool,
 ) -> Result<(), String> {
     if win::is_elevated()? {
@@ -275,6 +280,9 @@ pub fn open_panel(
     }
     if let Some(playback) = playback {
         command.arg("--ordinary-playback").arg(playback);
+    }
+    if let Some(action) = action {
+        command.arg("--ordinary-action").arg(action);
     }
     let mut panel = command.spawn().map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -295,7 +303,7 @@ pub fn open_panel(
 }
 
 /// Called after the original panel releases its single-instance lock.
-pub fn reopen(root: &Path, settings: bool) -> Result<(), String> {
+pub fn reopen(root: &Path, settings: bool, action: &str) -> Result<(), String> {
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let shell = desktop_shell()?;
     let current = status(&root)?;
@@ -314,6 +322,8 @@ pub fn reopen(root: &Path, settings: bool) -> Result<(), String> {
     command
         .current_dir(&root)
         .arg("--ordinary-launcher")
+        .arg("--ordinary-action")
+        .arg(action)
         .arg("--root")
         .arg(&root);
     if settings {

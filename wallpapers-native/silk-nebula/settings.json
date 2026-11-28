@@ -357,7 +357,8 @@
           "max": 2,
           "step": 0.05,
           "surface": "foreground",
-          "advanced": true
+          "advanced": true,
+          "appearance": "glow"
         },
         {
           "id": "ambient",
@@ -370,7 +371,8 @@
           "surface": "background",
           "advanced": true
         }
-      ]
+      ],
+      "advancedLabel": "环境光"
     },
     {
       "id": "movement",
@@ -443,7 +445,8 @@
           "surface": "foreground",
           "advanced": true
         }
-      ]
+      ],
+      "advancedLabel": "运动与互动"
     },
     {
       "id": "detail",
@@ -493,7 +496,8 @@
           "surface": "foreground",
           "advanced": true
         }
-      ]
+      ],
+      "advancedLabel": "材质与渲染"
     },
     {
       "id": "performance",

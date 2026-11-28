@@ -8,5 +8,6 @@
   "abi": 2,
   "preview": "preview.png",
   "renderer": "d3d12",
-  "desktopOpacityControl": "backgroundOpacity"
+  "desktopOpacityControl": "backgroundOpacity",
+  "description": "键帽轮廓勾出键盘布局，按下哪一颗键，对应位置就会亮起。"
 }

@@ -88,7 +88,7 @@ impl CalibrationDisplay {
         if self.same_display(&current) {
             Ok(current)
         } else {
-            Err("键盘副屏已更换，请重新连接原副屏。校准草稿仍保留。".into())
+            Err("键盘副屏已更换，请重新连接原键盘副屏。校准草稿仍保留。".into())
         }
     }
 }
@@ -463,7 +463,7 @@ impl Controller {
             .is_err()
         {
             s.phase = Phase::Idle;
-            s.error = "校准控制线程已退出".into();
+            s.error = "校准中断，请重新打开软件后重试".into();
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
@@ -500,7 +500,7 @@ impl Controller {
             .is_none_or(|tx| tx.send(Work::End(s.generation)).is_err())
         {
             s.end_pending = false;
-            s.error = "校准控制线程已退出".into();
+            s.error = "校准中断，请重新打开软件后重试".into();
         }
     }
     fn save(&mut self, ctx: &egui::Context, action: Action) {
@@ -534,7 +534,7 @@ impl Controller {
             .is_none_or(|tx| tx.send(Work::Save(s.generation, model)).is_err())
         {
             s.phase = previous_phase;
-            s.error = "校准控制线程已退出".into();
+            s.error = "校准中断，请重新打开软件后重试".into();
         }
     }
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -656,7 +656,7 @@ impl Controller {
             {
                 session.display_check_pending = true;
             } else {
-                session.update_display(Err("校准控制线程已退出，草稿仍保留。".into()));
+                session.update_display(Err("校准中断，草稿已保留。".into()));
                 let _ = native::hide(&board_title(generation));
             }
         }
@@ -861,10 +861,10 @@ impl Controller {
         let response =
             egui::Modal::new(egui::Id::new("fit-calibration-confirmation")).show(ctx, |ui| {
                 ui.set_width(358.);
-                ui.label(RichText::new("根据现有数据拟合键位？").size(20.));
+                ui.label(RichText::new("按 Action75 的键帽布局微调键位？").size(20.));
                 ui.add_space(4.);
-                ui.label("按 Action75 的键帽排列微调当前校准点。");
-                ui.label(RichText::new("部分点位可能移动。可预览、撤销，保存后生效。").weak());
+                ui.label("部分校准点可能移动。");
+                ui.label(RichText::new("可以先预览，保存后生效。").weak());
                 ui.add_space(10.);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let fit = ui
@@ -944,7 +944,7 @@ impl Controller {
                     return;
                 }
                 if class == egui::ViewportClass::Embedded {
-                    s.error = "当前窗口后端不支持副屏校准".into();
+                    s.error = "当前无法打开键盘副屏校准窗口".into();
                     s.close_requested = true;
                 } else if board_close_requested(ctx) {
                     s.close_requested = true;
@@ -996,9 +996,9 @@ fn show_manual_controls(
     let hint = if let Some(issue) = issue {
         issue
     } else if connected || s.session.is_some() {
-        "在键盘屏拖动键位，用方向键微调。"
+        "在键盘副屏拖动键位，用方向键微调。"
     } else {
-        "在「设备与输出」中连接键盘屏。"
+        "连接键盘副屏后，在「设备与输出」中选择它。"
     };
     ui.label(RichText::new(hint).size(13.).weak());
     if let Some(notice) = s.preview_model().and_then(Calibration::recovery_notice) {
@@ -1008,7 +1008,7 @@ fn show_manual_controls(
 
     match s.phase {
         Phase::Starting => {
-            ui.label("正在打开副屏校准…");
+            ui.label("正在打开键盘副屏校准…");
         }
         Phase::Ending if s.end_pending => {
             ui.label("正在结束校准…");
@@ -1035,17 +1035,17 @@ fn show_manual_controls(
                 ui.horizontal_wrapped(|ui| {
                     button(
                         ui,
-                        "恢复进入前",
+                        "恢复本次校准前的键位",
                         Action::Entry,
                         active && session.model.points != session.entered,
                     );
                     button(
                         ui,
-                        "恢复默认",
+                        "恢复默认键位",
                         Action::Defaults,
                         active && session.model.points != session.defaults,
                     );
-                    button(ui, "结束", Action::End, true)
+                    button(ui, "放弃未保存的改动", Action::End, true)
                         .on_hover_text("结束校准并丢弃本次未保存的改动");
                 });
             } else {
@@ -1061,7 +1061,7 @@ fn show_manual_controls(
                 {
                     button(
                         ui,
-                        "恢复默认",
+                        "恢复默认键位",
                         Action::RecoverDefaults,
                         running && s.phase == Phase::Idle,
                     );
@@ -1886,7 +1886,7 @@ mod tests {
         model.document["revision"] = json!("saved");
         replies.send(Reply::Saved(g, Ok(model))).unwrap();
         c.poll(&ctx);
-        click_control(&ctx, &mut c, "恢复进入前");
+        click_control(&ctx, &mut c, "恢复本次校准前的键位");
         {
             let s = c.state.lock().unwrap();
             let model = &s.session.as_ref().unwrap().model;
@@ -1906,7 +1906,7 @@ mod tests {
                 .points["KeyA"],
             Point { x: 0.55, y: 0.52 }
         );
-        click_control(&ctx, &mut c, "恢复默认");
+        click_control(&ctx, &mut c, "恢复默认键位");
         let s = c.state.lock().unwrap();
         let session = s.session.as_ref().unwrap();
         assert_eq!(session.model.points["KeyA"], Point { x: 0.7, y: 0.6 });

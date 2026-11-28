@@ -124,7 +124,7 @@ static void readNativePack(Pack &pack, const json &manifest, bool recovering) {
   }
   if (const auto opacity = manifest.find("desktopOpacityControl"); opacity != manifest.end()) {
     const auto id = opacity->get<std::string>();
-    if (!pack.usesD3D12 || pack.settings.empty() || id.empty() || id.size() > 64 ||
+    if (pack.settings.empty() || id.empty() || id.size() > 64 ||
         !std::all_of(id.begin(), id.end(), [](unsigned char c) {
           return (c < 128 && std::isalnum(c)) || c == '_' || c == '-';
         }))
@@ -135,9 +135,10 @@ static void readNativePack(Pack &pack, const json &manifest, bool recovering) {
       for (const auto &control : group.at("controls")) {
         if (control.at("id") != id)
           continue;
-        if (control.at("type") != "slider" || control.at("min") != 0 || control.at("max") != 100 ||
-            control.at("default") != 100)
-          throw std::runtime_error("Desktop opacity requires a 0-100 slider defaulting to 100");
+        const int opaque = pack.usesD3D12 ? 100 : 1;
+        if (control.at("type") != "slider" || control.at("min") != 0 ||
+            control.at("max") != opaque || control.at("default") != opaque)
+          throw std::runtime_error("Invalid opacity slider range for the wallpaper backend");
         ++matches;
       }
     }

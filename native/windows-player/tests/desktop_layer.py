@@ -32,7 +32,7 @@ def process(args, root, desktop):
         win.close(proc.thread)
         win.close(proc.handle)
 
-def exercise(root, layout, presentation):
+def exercise(root, layout, presentation, pack_id="tidal-signal", control="desktop", opaque=100):
     name="Action75MemQA-"+uuid.uuid4().hex
     desktop=win.checked(win.create_desktop(name,None,None,0,0x1ff,None))
     try:
@@ -69,7 +69,7 @@ def exercise(root, layout, presentation):
                     assert reply["ok"]!=fail,reply
                     return reply.get("result",reply)
                 call("testMonitor",device="A",width=640,height=360)
-                active=call("selectPack",id="tidal-signal")
+                active=call("selectPack",id=pack_id)
                 worker=active["nativeWorkerPid"]
                 assert worker and not active["desktopLayerActive"],active
                 host=top("Action75NativeWindow")[0]
@@ -94,7 +94,7 @@ def exercise(root, layout, presentation):
                 win.wait_for(lambda:win.visible(keyboard_bar()),"Explorer re-showing the taskbar")
                 check_taskbars(True)
                 def opacity(value,fail=False):
-                    return call("setPackSettings",fail=fail,id="tidal-signal",values={"desktop":value})
+                    return call("setPackSettings",fail=fail,id=pack_id,values={control:value})
                 def check_session_lock(surface):
                     win.post(host,0x02B1,7,0)  # WM_WTSSESSION_CHANGE / WTS_SESSION_LOCK
                     win.wait_for(lambda:not call("status")["outputReady"],"locked output")
@@ -110,18 +110,18 @@ def exercise(root, layout, presentation):
                     check_taskbars(True)
                 check_session_lock(host)
                 if presentation=="shared":
-                    opacity(50,True)
-                    assert call("getPackSettings",id="tidal-signal")["values"]["desktop"]==100
+                    opacity(opaque/2,True)
+                    assert call("getPackSettings",id=pack_id)["values"][control]==opaque
                     assert win.visible(host) and call("status")["nativeWorkerPid"]==worker
                 else:
-                    for value in (50,0,100,70):
+                    for value in (opaque/2,0,opaque,opaque*0.7):
                         opacity(value)
                         status=call("status")
-                        assert status["nativeWorkerPid"]==worker and status["desktopLayerActive"]==(value<100),status
+                        assert status["nativeWorkerPid"]==worker and status["desktopLayerActive"]==(value<opaque),status
                         check_taskbars(True)
                         layers=child(parent_window,"Action75DesktopSurface")
-                        assert bool(win.visible(host))==(value==100)
-                        if value==100:
+                        assert bool(win.visible(host))==(value==opaque)
+                        if value==opaque:
                             assert not layers
                         else:
                             assert len(layers)==1 and win.visible(layers[0]) and parent(layers[0])==parent_window,layers
@@ -147,7 +147,8 @@ def exercise(root, layout, presentation):
                     win.wait_for(lambda:call("status")["graphicsSuspended"],"detached graphics release")
                     restored=call("testMonitor",device="A",width=640,height=360,firstKey=True)
                     assert restored["nativeWorkerPid"]!=worker and restored["keyHandle"]>0 and restored["desktopLayerActive"],restored
-                    assert call("getPackSettings",id="tidal-signal")["values"]["desktop"]==70
+                    saved=call("getPackSettings",id=pack_id)["values"][control]
+                    assert abs(saved-opaque*0.7)<0.001,saved
                     if layout=="modern":
                         # Restart only our mock shell. The IPC window must outlive its Explorer child.
                         assert win.terminate(shell.handle,0) and not win.wait(shell.handle,5000)
@@ -193,3 +194,7 @@ with tempfile.TemporaryDirectory(prefix="a75-desktop-qa-") as temp:
     for layout,presentation in (("modern","native"),("classic","native"),("modern","shared")):
         exercise(root,layout,presentation)
         print(layout,presentation,"passed",flush=True)
+    legacy="patatap-custom-7535a978"
+    shutil.copytree(repo/"wallpapers-native"/legacy, root/"wallpapers-native"/legacy)
+    exercise(root,"modern","native",legacy,"backgroundOpacity",1)
+    print("modern D3D11 wallpaper passed",flush=True)

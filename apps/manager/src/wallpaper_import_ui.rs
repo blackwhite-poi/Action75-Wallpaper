@@ -10,7 +10,7 @@ use std::{
     thread,
 };
 
-use crate::folder_picker;
+use crate::{folder_picker, online_wallpapers};
 
 enum Outcome {
     Published(Receipt),
@@ -44,6 +44,7 @@ pub struct ImportFlow {
     phase: Phase,
     media: Option<Arc<MediaProgress>>,
     notice: Option<Result<String, String>>,
+    downloading: bool,
     pub reveal: Option<String>,
 }
 
@@ -56,6 +57,45 @@ impl Drop for ImportFlow {
 }
 
 impl ImportFlow {
+    pub fn choose(&mut self, kind: folder_picker::Selection) {
+        if !self.busy() {
+            self.phase = Phase::Choose(kind);
+            self.notice = None;
+        }
+    }
+
+    pub fn online(
+        &mut self,
+        root: &Path,
+        ctx: &egui::Context,
+        package: online_wallpapers::Package,
+    ) {
+        if self.busy() {
+            return;
+        }
+        self.notice = None;
+        self.downloading = true;
+        let root = root.to_owned();
+        self.run(ctx, move || {
+            let scratch = tempfile::tempdir().map_err(|e| format!("无法创建临时目录，{e}"))?;
+            let zip = scratch.path().join("wallpaper.zip");
+            package.download(&zip)?;
+            Self::finish(wallpaper_import::prepare_catalog_zip(
+                &root,
+                &zip,
+                &package.id,
+            )?)
+        });
+    }
+
+    fn finish(preparation: Preparation) -> Result<Outcome, String> {
+        match preparation {
+            Preparation::Installed(receipt) => Ok(Outcome::AlreadyInstalled(receipt)),
+            Preparation::Ready(pack) if pack.update_names().is_some() => Ok(Outcome::Confirm(pack)),
+            Preparation::Ready(pack) => pack.publish().map(Outcome::Published),
+        }
+    }
+
     pub fn busy(&self) -> bool {
         !matches!(self.phase, Phase::Idle)
     }
@@ -117,8 +157,7 @@ impl ImportFlow {
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
-                        self.phase = Phase::Choose(kind);
-                        self.notice = None;
+                        self.choose(kind);
                         ui.close();
                     }
                 }
@@ -180,15 +219,7 @@ impl ImportFlow {
                             {
                                 return Ok(Outcome::Cancelled);
                             }
-                            match preparation? {
-                                Preparation::Installed(receipt) => {
-                                    Ok(Outcome::AlreadyInstalled(receipt))
-                                }
-                                Preparation::Ready(pack) if pack.update_names().is_some() => {
-                                    Ok(Outcome::Confirm(pack))
-                                }
-                                Preparation::Ready(pack) => pack.publish().map(Outcome::Published),
-                            }
+                            Self::finish(preparation?)
                         });
                     }
                     Ok(None) => {}
@@ -204,6 +235,7 @@ impl ImportFlow {
                     }
                 };
                 self.phase = Phase::Idle;
+                self.downloading = false;
                 self.media = None;
                 match result {
                     Ok(Outcome::Published(receipt)) => {
@@ -248,6 +280,7 @@ impl ImportFlow {
 
     fn failed(&mut self, error: String) {
         self.phase = Phase::Idle;
+        self.downloading = false;
         self.media = None;
         self.notice = Some(Err(error));
     }
@@ -265,7 +298,7 @@ impl ImportFlow {
                             100. * copied as f64 / total as f64
                         ));
                     } else {
-                        ui.label("正在检查媒体并生成封面…");
+                        ui.label("正在准备壁纸并生成封面…");
                     }
                     if ui
                         .add_enabled(
@@ -278,6 +311,8 @@ impl ImportFlow {
                     }
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(150));
+                } else if self.downloading {
+                    ui.label("正在下载并导入壁纸…");
                 } else {
                     ui.label("正在检查并试播壁纸…");
                 }
@@ -321,7 +356,7 @@ impl ImportFlow {
             ui.label(if proposed == installed {
                 format!("「{installed}」已在壁纸库中。是否导入新版本？")
             } else {
-                format!("「{proposed}」与库中的「{installed}」使用相同的 ID。是否更新？")
+                format!("壁纸库已有「{installed}」。要用「{proposed}」更新这款壁纸吗？")
             });
             ui.label("兼容的参数会保留，新版本会在重新选择或重启后使用。");
             ui.add_space(12.);

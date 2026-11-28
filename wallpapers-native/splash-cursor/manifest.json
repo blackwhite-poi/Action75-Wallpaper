@@ -9,5 +9,6 @@
   "settings": "settings.json",
   "preview": "preview.png",
   "packVersion": "1.0.0",
-  "renderer": "d3d11"
+  "renderer": "d3d11",
+  "desktopOpacityControl": "backgroundOpacity"
 }

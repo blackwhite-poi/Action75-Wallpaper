@@ -79,10 +79,13 @@ private:
 class PlayerOutput : public NativeRenderer {
 public:
   Dx12Output *dx12() const { return dx12_.get(); }
+  bool retargetDesktop11(HWND window, std::string &error);
+  void clearDesktop11() noexcept;
   bool initialize(HWND window, unsigned w, unsigned h, bool offscreen, std::string &error,
                   bool hardware = false, GpuPreference preference = GpuPreference::Discrete,
                   bool use12 = false, bool allowComposition = true);
   void releaseResources() noexcept {
+    clearDesktop11();
     dx12_.reset();
     NativeRenderer::releaseResources();
   }
@@ -97,7 +100,9 @@ public:
   uint64_t adapterLuid() const {
     return dx12_ ? dx12_->adapterLuid : NativeRenderer::adapterLuid();
   }
-  HANDLE frameReady() const { return dx12_ ? dx12_->frameReady : NativeRenderer::frameReady(); }
+  HANDLE frameReady() const {
+    return dx12_ ? dx12_->frameReady : desktopChain_ ? nullptr : NativeRenderer::frameReady();
+  }
   HANDLE deviceRemovedEvent() const {
     return dx12_ ? dx12_->removedEvent : NativeRenderer::deviceRemovedEvent();
   }
@@ -107,7 +112,7 @@ public:
   bool deviceLost() const { return dx12_ ? dx12_->deviceLost() : NativeRenderer::deviceLost(); }
   bool present(std::string &error);
   HRESULT lastPresentResult() const {
-    return dx12_ ? result_ : NativeRenderer::lastPresentResult();
+    return dx12_ || desktopChain_ ? result_ : NativeRenderer::lastPresentResult();
   }
   bool presentPending() const { return lastPresentResult() == DXGI_ERROR_WAS_STILL_DRAWING; }
   uint64_t presentsCompleted() const { return NativeRenderer::presentsCompleted() + completed_; }
@@ -118,6 +123,11 @@ public:
   }
 private:
   std::unique_ptr<Dx12Output> dx12_;
+  Microsoft::WRL::ComPtr<IDXGISwapChain1> desktopChain_;
+  Microsoft::WRL::ComPtr<IDCompositionDesktopDevice> desktopDevice_;
+  Microsoft::WRL::ComPtr<IDCompositionTarget> desktopTarget_;
+  HWND desktopWindow_ = nullptr;
+  unsigned desktopWidth_ = 0, desktopHeight_ = 0;
   HRESULT result_ = S_OK;
   uint64_t completed_ = 0, busy_ = 0;
 };

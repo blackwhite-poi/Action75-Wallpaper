@@ -201,7 +201,7 @@ struct DisplayGuard::Impl {
     const auto* target=resolveMonitor(displays,next.identity);
     // The player may still be handling the same display-change notification.
     if(!target || target->device!=next.target) {
-      deactivate("disconnected","键盘屏未连接或正在重新识别");return;
+      deactivate("disconnected","键盘副屏未连接或正在重新识别");return;
     }
     if(displays.size()>32) {deactivate("unsupported","Too many displays");return;}
     std::vector<dg::Monitor> geometry;

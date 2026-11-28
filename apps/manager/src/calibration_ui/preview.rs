@@ -147,7 +147,7 @@ pub(super) fn show(
             RichText::new(if action75 {
                 "ViPi Action75"
             } else {
-                "键盘屏预览"
+                "键盘副屏预览"
             })
             .size(17.),
         );

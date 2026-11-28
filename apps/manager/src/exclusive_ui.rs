@@ -50,7 +50,7 @@ impl State {
             self.acknowledged = value;
             self.error.clear();
         } else {
-            self.error = "主机未确认副屏专用设置".into();
+            self.error = "未能应用鼠标锁定设置，请重试".into();
         }
         true
     }
@@ -66,7 +66,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut State) -> (egui::Response, Option<Req
     let mut value = state.acknowledged;
     let response = ui.add_enabled(
         state.supported && state.pending.is_none(),
-        egui::Checkbox::new(&mut value, "键盘副屏专用"),
+        egui::Checkbox::new(&mut value, "防止鼠标移入键盘副屏"),
     );
     let request = if response.changed() {
         state.begin(value)

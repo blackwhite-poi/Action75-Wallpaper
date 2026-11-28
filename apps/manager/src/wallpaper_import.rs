@@ -2,7 +2,7 @@
 //! a revision directory, so the player can keep its loaded version during an update.
 mod archive;
 mod media;
-pub use archive::prepare_zip;
+pub use archive::{prepare_catalog_zip, prepare_zip};
 mod trial;
 pub use media::{media_filter_pattern, prepare_media};
 
@@ -396,10 +396,7 @@ fn validate_manifest(manifest: &Value, package: &Path) -> Result<(), String> {
             }
             "abi" | "entry" | "renderer" => kind == "native",
             "desktopOpacityControl" => {
-                kind == "native"
-                    && manifest["abi"] == 2
-                    && manifest["renderer"] == "d3d12"
-                    && manifest[key].is_string()
+                kind == "native" && supported_native_backend(manifest) && manifest[key].is_string()
             }
             _ => false,
         };
@@ -470,6 +467,7 @@ fn validate_manifest(manifest: &Value, package: &Path) -> Result<(), String> {
             return Err("原生壁纸参数文件需要 version 1 和 groups".into());
         }
         if let Some(id) = manifest["desktopOpacityControl"].as_str() {
+            let opaque = if manifest["abi"] == 2 { 100. } else { 1. };
             let mut controls = schema["groups"]
                 .as_array()
                 .into_iter()
@@ -487,13 +485,13 @@ fn validate_manifest(manifest: &Value, package: &Path) -> Result<(), String> {
                 || !slider.is_some_and(|c| {
                     c["type"] == "slider"
                         && c["min"].as_f64() == Some(0.)
-                        && c["max"].as_f64() == Some(100.)
-                        && c["default"].as_f64() == Some(100.)
+                        && c["max"].as_f64() == Some(opaque)
+                        && c["default"].as_f64() == Some(opaque)
                 })
             {
-                return Err(
-                    "desktopOpacityControl 需要引用默认 100、范围 0 到 100 的不透明度滑块".into(),
-                );
+                return Err(format!(
+                    "desktopOpacityControl 需要引用默认 {opaque}、范围 0 到 {opaque} 的不透明度滑块"
+                ));
             }
         }
     }
@@ -1567,7 +1565,7 @@ mod wallpaper_library_regression {
     }
 
     #[test]
-    fn desktop_opacity_requires_a_dx12_percentage_slider() {
+    fn desktop_opacity_requires_the_slider_range_of_each_backend() {
         let fixture = Fixture::new();
         let source = fixture.root.join("author");
         let mut manifest = native_author(&source);
@@ -1584,8 +1582,15 @@ mod wallpaper_library_regression {
         };
         set_controls(json!([slider]));
         assert!(validate_manifest(&manifest, &source).is_err());
+        let mut normalized = slider.clone();
+        normalized["max"] = json!(1);
+        normalized["default"] = json!(1);
+        set_controls(json!([normalized]));
+        validate_manifest(&manifest, &source).unwrap();
         manifest["abi"] = json!(2);
         manifest["renderer"] = json!("d3d12");
+        assert!(validate_manifest(&manifest, &source).is_err());
+        set_controls(json!([slider]));
         validate_manifest(&manifest, &source).unwrap();
         set_controls(json!([slider, slider]));
         assert!(validate_manifest(&manifest, &source).is_err());

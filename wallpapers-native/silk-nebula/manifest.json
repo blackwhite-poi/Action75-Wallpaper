@@ -8,5 +8,6 @@
   "entry": "wallpaper.dll",
   "abi": 2,
   "renderer": "d3d12",
-  "desktopOpacityControl": "backgroundOpacity"
+  "desktopOpacityControl": "backgroundOpacity",
+  "description": "青蓝色的墨纹像潮水一样铺开，按键激起流动的涟漪。"
 }

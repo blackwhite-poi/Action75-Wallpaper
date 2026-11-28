@@ -31,7 +31,7 @@ pub fn report(controller_renderer: &str, status: &Value, error: &str) -> String 
             let _ = write!(report, " · 工作集 {memory:.1} MiB");
         }
         if status["monitorConnected"] == true {
-            report.push_str("\n键盘屏 已连接");
+            report.push_str("\n键盘副屏 已连接");
             if let (Some(width), Some(height)) = (
                 status["outputWidth"].as_u64(),
                 status["outputHeight"].as_u64(),
@@ -42,7 +42,7 @@ pub fn report(controller_renderer: &str, status: &Value, error: &str) -> String 
                 let _ = write!(report, " · {fps} FPS");
             }
         } else {
-            report.push_str("\n键盘屏 未连接");
+            report.push_str("\n键盘副屏 未连接");
         }
         if let Some(id) = status["packId"].as_str().filter(|id| !id.is_empty()) {
             let _ = write!(report, "\n壁纸 {id}");

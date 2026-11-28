@@ -17,10 +17,11 @@ use std::{
 };
 
 const DEFAULT_REPO: &str = "blackwhite-poi/Action75-Wallpaper";
-#[cfg(not(feature = "update-qa"))]
 const GITEE_REPO: &str = "black_and_white_poi/Action75-Wallpaper";
 #[cfg(not(feature = "update-qa"))]
 const GITEE_MANIFEST: &str = "Action75-Wallpaper-Update.json";
+pub const INSTALLER_VERIFICATION_FAILED: &str = "安装包长度或 SHA-256 校验失败";
+
 const METADATA_LIMIT: u64 = 2 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const TEMP_PREFIX: &str = "Action75-update-";
@@ -35,6 +36,19 @@ pub struct Release {
     mirror_url: Option<String>,
     size: u64,
     digest: [u8; 32],
+}
+
+pub fn manual_links(version: Option<&str>) -> (String, String) {
+    let gitee = format!("https://gitee.com/{GITEE_REPO}/releases");
+    let github = format!("https://github.com/{DEFAULT_REPO}/releases");
+    match version.and_then(|version| Version::parse(version).ok()) {
+        Some(version) if version.pre.is_empty() && version.build.is_empty() => {
+            let asset = format!("Action75-Wallpaper-Setup-{version}-x64.exe");
+            let path = format!("download/v{version}/{asset}");
+            (format!("{gitee}/{path}"), format!("{github}/{path}"))
+        }
+        _ => (gitee, github),
+    }
 }
 
 #[derive(Deserialize)]
@@ -398,7 +412,7 @@ fn verify_stream(
             .map_err(|_| "写入安装包失败，请检查剩余空间")?;
     }
     if written != release.size || <[u8; 32]>::from(hash.finalize()) != release.digest {
-        return Err("安装包长度或 SHA-256 校验失败".into());
+        return Err(INSTALLER_VERIFICATION_FAILED.into());
     }
     Ok(())
 }
@@ -509,6 +523,20 @@ pub fn cleanup_downloads() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_download_uses_fixed_official_sites_and_the_validated_version() {
+        let (gitee, github) = manual_links(Some("0.4.3"));
+        assert_eq!(
+            gitee,
+            "https://gitee.com/black_and_white_poi/Action75-Wallpaper/releases/download/v0.4.3/Action75-Wallpaper-Setup-0.4.3-x64.exe"
+        );
+        assert_eq!(
+            github,
+            "https://github.com/blackwhite-poi/Action75-Wallpaper/releases/download/v0.4.3/Action75-Wallpaper-Setup-0.4.3-x64.exe"
+        );
+        assert_eq!(manual_links(Some("../other")), manual_links(None));
+    }
     use serde_json::{Value, json};
 
     const REPO: &str = "blackwhite-poi/Action75-Wallpaper";

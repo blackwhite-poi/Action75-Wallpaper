@@ -1,7 +1,7 @@
 use crate as core;
 mod ordinary;
-pub use ordinary::{open_panel, reopen, restore_playback};
 use eframe::egui;
+pub use ordinary::{check_ordinary_desktop, open_panel, reopen, restore_playback};
 use serde_json::{Value, json};
 use std::os::windows::process::CommandExt;
 use std::{

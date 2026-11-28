@@ -3,7 +3,7 @@
   "id": "meridian",
   "name": "日蚀经线 · Meridian",
   "kind": "proceduralBurst",
-  "description": "连续时间解析轨道弧：平滑生长、沿弧流光和自然淡出。保留原背景及配色。",
+  "description": "按键点亮弧形轨道，光沿轨道流动后淡出。",
   "background": "background.png",
   "effect": "burst.png",
   "columns": 6,

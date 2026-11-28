@@ -102,7 +102,7 @@ impl PerformancePage {
             } else if offline {
                 "壁纸播放器未连接"
             } else if player && current.and_then(|sample| sample.player).is_none() {
-                "壁纸播放器尚无可读数据"
+                "正在等待播放器数据…"
             } else {
                 "最近 60 秒  ·  每秒采样"
             })
@@ -199,8 +199,8 @@ impl PerformancePage {
             memory,
             |ui| {
                 if player {
-                    ui.label(RichText::new("总工作集").size(13.).weak())
-                        .on_hover_text("统计播放器及已配置的壁纸 Worker 的工作集，不含控制台。工作集包含共享内存页，多进程相加可能重复计算共享页。");
+                    ui.label(RichText::new("播放器内存占用").size(13.).weak())
+                        .on_hover_text("统计壁纸播放器及其渲染进程当前占用的物理内存，不含控制台。共享内存可能重复计算。");
                 } else {
                     ui.label(RichText::new(&system_memory).size(13.).weak());
                 }
@@ -311,16 +311,16 @@ mod tests {
             ..Default::default()
         };
         let frame = draw(&ctx, &mut page, vec![]);
-        for label in ["内存", "112", "MiB", "总工作集", "现在"] {
+        for label in ["内存", "112", "MiB", "播放器内存占用", "现在"] {
             assert!(
                 visible_text(&frame, label).is_some(),
                 "{label} must be visible"
             );
         }
-        let position = visible_text(&frame, "总工作集").unwrap().center();
+        let position = visible_text(&frame, "播放器内存占用").unwrap().center();
         draw(&ctx, &mut page, vec![egui::Event::PointerMoved(position)]);
         let hovered = draw(&ctx, &mut page, vec![]);
-        let explanation = "统计播放器及已配置的壁纸 Worker 的工作集，不含控制台。工作集包含共享内存页，多进程相加可能重复计算共享页。";
+        let explanation = "统计壁纸播放器及其渲染进程当前占用的物理内存，不含控制台。共享内存可能重复计算。";
         assert!(hovered.shapes.iter().any(|shape| matches!(&shape.shape,
             Shape::Text(text) if text.galley.text() == explanation)));
     }
@@ -336,7 +336,7 @@ mod tests {
             ..Default::default()
         };
         let frame = draw(&ctx, &mut page, vec![]);
-        assert!(visible_text(&frame, "壁纸播放器尚无可读数据").is_some());
+        assert!(visible_text(&frame, "正在等待播放器数据…").is_some());
         let missing = frame
             .shapes
             .iter()
@@ -391,7 +391,7 @@ mod tests {
             let subtitle = if current.player_pid() == 0 {
                 "壁纸播放器未连接"
             } else {
-                "壁纸播放器尚无可读数据"
+                "正在等待播放器数据…"
             };
             assert!(visible_text(&frame, subtitle).is_some());
             if current.player_pid() != 0 {

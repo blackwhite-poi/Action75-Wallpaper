@@ -114,7 +114,7 @@ begin
               Args, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
     Message := 'ACTION75 could not close its session. Close the controller and player, then retry uninstalling.';
     if ActiveLanguage = 'chinesesimp' then
-      Message := '无法退出此 ACTION75 会话。请关闭控制台和播放器后重试卸载。';
+      Message := '请完全退出 Action75 Wallpaper 后重试卸载。';
     Log(Message);
     SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
     Abort;
@@ -220,7 +220,7 @@ begin
     if not WizardSilent then begin
       Message := 'Kept your imported wallpapers with these IDs: ' + Packs;
       if ActiveLanguage = 'chinesesimp' then
-        Message := '已保留同 ID 的导入壁纸：' + Packs;
+        Message := '已保留你导入的同款壁纸：' + Packs;
       SuppressibleMsgBox(Message, mbInformation, MB_OK, IDOK);
     end;
   end;

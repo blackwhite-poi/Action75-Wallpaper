@@ -109,7 +109,8 @@
             "target": "glassShatter.duration"
           }
         }
-      ]
+      ],
+      "advancedLabel": "碎裂范围与速度"
     },
     {
       "id": "material",
@@ -238,7 +239,8 @@
             255
           ]
         }
-      ]
+      ],
+      "advancedLabel": "裂纹与折射"
     },
     {
       "id": "background",

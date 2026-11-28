@@ -140,7 +140,8 @@
           "advanced": true
         }
       ],
-      "entity": "磁流体"
+      "entity": "磁流体",
+      "advancedLabel": "形状与流动"
     },
     {
       "id": "finish",
@@ -179,7 +180,8 @@
           "advanced": true
         }
       ],
-      "entity": "磁流体"
+      "entity": "磁流体",
+      "advancedLabel": "尖峰与高光"
     },
     {
       "id": "magnet",
@@ -263,7 +265,8 @@
           "advanced": true
         }
       ],
-      "entity": "磁场"
+      "entity": "磁场",
+      "advancedLabel": "吸附与回弹"
     },
     {
       "id": "dishLook",

@@ -469,16 +469,105 @@ bool PlayerOutput::initialize(HWND window, unsigned w, unsigned h, bool offscree
   dx12_ = std::move(next);
   return true;
 }
+bool PlayerOutput::retargetDesktop11(HWND window, std::string &error) {
+  if (!device() || !IsWindow(window)) {
+    error = "Invalid D3D11 wallpaper composition window";
+    return false;
+  }
+  if (desktopChain_ && desktopWindow_ == window)
+    return true;
+  try {
+    auto composition = desktopDevice_;
+    auto chain = desktopChain_;
+    if (!chain) {
+      Microsoft::WRL::ComPtr<IDXGIDevice> adapterDevice;
+      Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+      Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+      checked(device()->QueryInterface(IID_PPV_ARGS(&adapterDevice)), "Get D3D11 DXGI device");
+      checked(adapterDevice->GetAdapter(&adapter), "Get D3D11 wallpaper adapter");
+      checked(adapter->GetParent(IID_PPV_ARGS(&factory)), "Get D3D11 wallpaper factory");
+      DXGI_SWAP_CHAIN_DESC1 desc{};
+      desc.Width = width();
+      desc.Height = height();
+      desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      desc.SampleDesc.Count = 1;
+      desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+      desc.BufferCount = 2;
+      desc.Scaling = DXGI_SCALING_STRETCH;
+      desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+      desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+      checked(factory->CreateSwapChainForComposition(device(), &desc, nullptr, &chain),
+              "Create D3D11 transparent wallpaper swap chain");
+      checked(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&composition)),
+              "Create D3D11 wallpaper composition device");
+    }
+    Microsoft::WRL::ComPtr<IDCompositionTarget> target;
+    Microsoft::WRL::ComPtr<IDCompositionVisual2> visual;
+    checked(composition->CreateTargetForHwnd(window, TRUE, &target), "Bind D3D11 wallpaper window");
+    checked(composition->CreateVisual(&visual), "Create D3D11 wallpaper visual");
+    checked(visual->SetContent(chain.Get()), "Attach D3D11 wallpaper swap chain");
+    checked(target->SetRoot(visual.Get()), "Set D3D11 wallpaper visual");
+    checked(composition->Commit(), "Commit D3D11 wallpaper visual");
+    if (desktopTarget_ && IsWindow(desktopWindow_)) {
+      desktopTarget_->SetRoot(nullptr);
+      composition->Commit();
+    }
+    if (!desktopChain_) {
+      desktopWidth_ = width();
+      desktopHeight_ = height();
+    }
+    desktopChain_ = std::move(chain);
+    desktopDevice_ = std::move(composition);
+    desktopTarget_ = std::move(target);
+    desktopWindow_ = window;
+    result_ = S_OK;
+    return true;
+  } catch (const std::exception &e) {
+    error = e.what();
+    return false;
+  }
+}
+
+void PlayerOutput::clearDesktop11() noexcept {
+  if (desktopTarget_ && IsWindow(desktopWindow_)) {
+    desktopTarget_->SetRoot(nullptr);
+    desktopDevice_->Commit();
+  }
+  desktopTarget_.Reset();
+  desktopDevice_.Reset();
+  desktopChain_.Reset();
+  desktopWindow_ = nullptr;
+}
+
 bool PlayerOutput::present(std::string &error) {
-  if (!dx12_)
+  if (!dx12_ && !desktopChain_)
     return NativeRenderer::present(error);
-  result_ = dx12_->present();
+  if (dx12_) {
+    result_ = dx12_->present();
+  } else {
+    if (desktopWidth_ != width() || desktopHeight_ != height()) {
+      result_ = desktopChain_->ResizeBuffers(0, width(), height(), DXGI_FORMAT_UNKNOWN, 0);
+      if (FAILED(result_)) {
+        error = "D3D11 wallpaper composition resize failed (" + std::to_string(result_) + ")";
+        return false;
+      }
+      desktopWidth_ = width();
+      desktopHeight_ = height();
+    }
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
+    result_ = desktopChain_->GetBuffer(0, IID_PPV_ARGS(&target));
+    if (SUCCEEDED(result_)) {
+      context()->CopyResource(target.Get(), outputTexture());
+      result_ = desktopChain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+    }
+  }
   if (presentPending()) {
     ++busy_;
     return true;
   }
   if (FAILED(result_)) {
-    error = "D3D12 present failed (" + std::to_string(result_) + ")";
+    error = std::string(dx12_ ? "D3D12" : "D3D11 wallpaper composition") +
+            " present failed (" + std::to_string(result_) + ")";
     return false;
   }
   ++completed_;

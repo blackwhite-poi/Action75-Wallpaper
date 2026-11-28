@@ -59,7 +59,8 @@
           "surface": "foreground",
           "advanced": false
         }
-      ]
+      ],
+      "advancedLabel": "触发尺寸"
     },
     {
       "id": "motion",
@@ -80,7 +81,8 @@
           "surface": "foreground",
           "advanced": false
         }
-      ]
+      ],
+      "advancedLabel": "消散时长"
     },
     {
       "id": "color",

@@ -10,5 +10,6 @@
   "preview": "preview.png",
   "packVersion": "1.0.0",
   "renderer": "d3d11",
-  "license": "Fluid Pixel Cursor reference: MIT"
+  "license": "Fluid Pixel Cursor reference: MIT",
+  "desktopOpacityControl": "backgroundOpacity"
 }

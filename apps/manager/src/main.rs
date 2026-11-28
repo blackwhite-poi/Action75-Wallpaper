@@ -7,6 +7,7 @@ mod folder_picker;
 mod gallery_previews;
 mod gallery_selection;
 mod monitor_ui;
+mod online_wallpapers;
 mod pack_ui;
 mod palette_ui;
 mod percent_ui;
@@ -27,7 +28,7 @@ use action75_manager::{
 use eframe::egui::{self, Align, Color32, FontId, RichText, Sense, Stroke, vec2};
 use serde_json::{Map, Value, json};
 use std::{
-    cell::Cell,
+    cell::RefCell,
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
@@ -50,13 +51,40 @@ const NAVIGATION: [(u8, &str, Icon); 5] = [
     (3, "设置", Icon::Settings),
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OrdinaryAction {
-    Import,
-    Update,
+    Import(folder_picker::Selection),
+    Update(String),
+    Online(String),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl OrdinaryAction {
+    fn argument(&self) -> String {
+        match self {
+            Self::Import(folder_picker::Selection::Media) => "media".into(),
+            Self::Import(folder_picker::Selection::Zip) => "zip".into(),
+            Self::Import(folder_picker::Selection::Folder) => "folder".into(),
+            Self::Update(version) => format!("update:{version}"),
+            Self::Online(id) => format!("online:{id}"),
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        use folder_picker::Selection;
+        match value {
+            "media" => Some(Self::Import(Selection::Media)),
+            "zip" => Some(Self::Import(Selection::Zip)),
+            "folder" => Some(Self::Import(Selection::Folder)),
+            _ => match value.split_once(':')? {
+                ("update", version) => Some(Self::Update(version.to_owned())),
+                ("online", id) => Some(Self::Online(id.to_owned())),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Restart {
     #[default]
     None,
@@ -76,6 +104,7 @@ fn main() -> eframe::Result {
     let mut open_settings = false;
     let mut ordinary_playback = None;
     let mut ordinary_launcher = false;
+    let mut ordinary_action = None;
     let mut switch_error = None;
     let mut background = false;
     let mut toggle_startup = false;
@@ -114,6 +143,7 @@ fn main() -> eframe::Result {
             "--settings" => open_settings = true,
             "--ordinary-playback" => ordinary_playback = args.next(),
             "--ordinary-launcher" => ordinary_launcher = true,
+            "--ordinary-action" => ordinary_action = args.next(),
             "--mode-switch-error" => switch_error = args.next(),
             "--background" => background = true,
             "--toggle-startup" => toggle_startup = true,
@@ -129,9 +159,13 @@ fn main() -> eframe::Result {
     if ordinary_launcher {
         let result = core::runtime_identity::installation_endpoint(&root).and_then(|id| {
             let marker = single_instance::manager_marker(&id);
-            game_compat::open_panel(&root, open_settings, ordinary_playback.as_deref(), |pid| {
-                single_instance::panel_ready(pid, &marker)
-            })
+            game_compat::open_panel(
+                &root,
+                open_settings,
+                ordinary_playback.as_deref(),
+                ordinary_action.as_deref(),
+                |pid| single_instance::panel_ready(pid, &marker),
+            )
         });
         return result.map_err(|error| {
             core::storage::log(&root, "ERROR", &error);
@@ -211,7 +245,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size(MIN_WINDOW_SIZE),
         ..Default::default()
     };
-    let restart_on_exit = Rc::new(Cell::new(Restart::None));
+    let restart_on_exit = Rc::new(RefCell::new(Restart::None));
     let mut create_manager = |cc: &eframe::CreationContext<'_>| -> Result<
         Box<dyn eframe::App>,
         Box<dyn std::error::Error + Send + Sync>,
@@ -242,10 +276,27 @@ fn main() -> eframe::Result {
         manager.acrylic_available = cc.wgpu_render_state.is_some();
         manager.update_acrylic();
         if updated_panel && update_failed {
-            manager.error = "更新安装失败，已重新打开控制台。".into();
+            manager
+                .updates
+                .fail("更新安装失败，已重新打开控制台。".into());
         }
         if let Some(error) = &switch_error {
-            manager.error = error.clone();
+            manager.permission_failure(
+                ordinary_action.as_deref().and_then(OrdinaryAction::parse),
+                error.clone(),
+            );
+        } else if !manager.administrator
+            && let Some(action) = ordinary_action.as_deref().and_then(OrdinaryAction::parse)
+        {
+            match action {
+                OrdinaryAction::Import(kind) => manager.wallpaper_import.choose(kind),
+                OrdinaryAction::Update(version) => manager.updates.resume(version),
+                OrdinaryAction::Online(id) => {
+                    manager
+                        .online_wallpapers
+                        .resume(id, &manager.root, &cc.egui_ctx)
+                }
+            }
         }
         manager.started_gpu_preference = gpu_preference;
         manager.controller_renderer = renderer;
@@ -260,6 +311,10 @@ fn main() -> eframe::Result {
         }
         if let Some(tab) = screenshot_tab.as_deref() {
             manager.tab = match tab {
+                "online" => {
+                    manager.online_wallpapers.open(&root, &cc.egui_ctx);
+                    0
+                }
                 "settings" => 3,
                 "devices" => 2,
                 "calibration" => 1,
@@ -308,14 +363,17 @@ fn main() -> eframe::Result {
         }
         result => result,
     }?;
-    let restart = restart_on_exit.get();
+    let restart = restart_on_exit.take();
     if restart != Restart::None {
         // Release the normal instance lock before the replacement starts.
         drop(instance);
         let mut switch_error = None;
-        let settings = restart != Restart::Ordinary(OrdinaryAction::Import);
-        if matches!(restart, Restart::Ordinary(_)) {
-            let switched = game_compat::reopen(&root, settings);
+        let settings = matches!(
+            &restart,
+            Restart::Graphics | Restart::Ordinary(OrdinaryAction::Update(_))
+        );
+        if let Restart::Ordinary(action) = &restart {
+            let switched = game_compat::reopen(&root, settings, &action.argument());
             match switched {
                 Ok(()) => return Ok(()),
                 Err(error) => {
@@ -336,6 +394,9 @@ fn main() -> eframe::Result {
             }
             if let Some(error) = switch_error {
                 command.arg("--mode-switch-error").arg(error);
+                if let Restart::Ordinary(action) = &restart {
+                    command.arg("--ordinary-action").arg(action.argument());
+                }
             }
             command.spawn()
         });
@@ -398,8 +459,11 @@ fn controller_wgpu_options(preference: GpuPreference) -> eframe::egui_wgpu::Wgpu
         }),
         ..Default::default()
     };
-    setup.instance_descriptor.backend_options.dx12.presentation_system =
-        wgpu_types::Dx12SwapchainKind::DxgiFromVisual;
+    setup
+        .instance_descriptor
+        .backend_options
+        .dx12
+        .presentation_system = wgpu_types::Dx12SwapchainKind::DxgiFromVisual;
     WgpuConfiguration {
         // The controller draws on demand and needs only one frame queued.
         desired_maximum_frame_latency: Some(1),
@@ -487,6 +551,7 @@ struct Manager {
     migrating: bool,
     folder_request: Option<(DirectoryField, mpsc::Receiver<folder_picker::Reply>)>,
     wallpaper_import: wallpaper_import_ui::ImportFlow,
+    online_wallpapers: online_wallpapers::OnlineWallpapers,
     delete_confirmation: Option<(String, String, PathBuf)>,
     deleting: bool,
     startup_state: Option<StartupState>,
@@ -497,7 +562,7 @@ struct Manager {
     graphics_adapters: Option<Result<GraphicsAdapters, String>>,
     graphics_scan_needed: bool,
     restart_pending: bool,
-    restart_on_exit: Rc<Cell<Restart>>,
+    restart_on_exit: Rc<RefCell<Restart>>,
     administrator: bool,
     ordinary_prompt: Option<OrdinaryAction>,
     controller_renderer: String,
@@ -683,6 +748,7 @@ impl Manager {
             migrating: false,
             folder_request: None,
             wallpaper_import: wallpaper_import_ui::ImportFlow::default(),
+            online_wallpapers: online_wallpapers::OnlineWallpapers::default(),
             delete_confirmation: None,
             deleting: false,
             startup_state: None,
@@ -693,7 +759,7 @@ impl Manager {
             graphics_adapters: None,
             graphics_scan_needed: true,
             restart_pending: false,
-            restart_on_exit: Rc::new(Cell::new(Restart::None)),
+            restart_on_exit: Rc::new(RefCell::new(Restart::None)),
             administrator: false,
             ordinary_prompt: None,
             controller_renderer: String::new(),
@@ -813,7 +879,7 @@ impl Manager {
         if !self.refreshing_devices {
             self.refreshing_devices = self.tx.send(job).is_ok();
             if !self.refreshing_devices {
-                self.error = "控制线程已退出".into();
+                self.error = "操作失败，请重新打开软件后重试".into();
             }
         }
     }
@@ -1077,7 +1143,7 @@ impl Manager {
                 }
                 Event::RestartPrepared(result) => match result {
                     Ok(()) => {
-                        self.restart_on_exit.set(Restart::Graphics);
+                        self.restart_on_exit.replace(Restart::Graphics);
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(error) => {
@@ -1105,7 +1171,7 @@ impl Manager {
             })
             .is_ok();
         if !self.preview_in_flight {
-            self.error = "控制线程已退出".into();
+            self.error = "操作失败，请重新打开软件后重试".into();
         }
     }
     fn flush_settings(&mut self, ctx: &egui::Context) {
@@ -1167,7 +1233,7 @@ impl Manager {
         {
             self.profile
                 .fail(&self.profile.selected.clone(), self.profile.selection, edit);
-            self.profile_write_failed("控制线程已退出".into());
+            self.profile_write_failed("操作失败，请重新打开软件后重试".into());
         }
     }
     fn reset_profile(&mut self) {
@@ -1191,7 +1257,7 @@ impl Manager {
         {
             self.profile
                 .fail(&self.profile.selected.clone(), self.profile.selection, edit);
-            self.profile_write_failed("控制线程已退出".into());
+            self.profile_write_failed("操作失败，请重新打开软件后重试".into());
         }
     }
     fn profile_recovery_button(&mut self, ui: &mut egui::Ui) -> Option<egui::Response> {
@@ -1216,7 +1282,7 @@ impl Manager {
         if response.clicked() {
             self.profile_recovery_pending = self.tx.send(Job::RecoverPack(id.clone())).is_ok();
             if !self.profile_recovery_pending {
-                self.error = "控制线程已退出".into();
+                self.error = "操作失败，请重新打开软件后重试".into();
             }
         }
         Some(response)
@@ -1234,15 +1300,12 @@ impl Manager {
         egui::TopBottomPanel::top("chrome")
             .exact_height(50.)
             .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .inner_margin(egui::Margin {
-                        left: 28,
-                        right: if custom_frame { 10 } else { 28 },
-                        top: 9,
-                        bottom: 9,
-                    }),
-            )
+            .frame(egui::Frame::new().inner_margin(egui::Margin {
+                left: 28,
+                right: if custom_frame { 10 } else { 28 },
+                top: 9,
+                bottom: 9,
+            }))
             .show(ctx, |ui| {
                 if self.restart_pending {
                     ui.disable();
@@ -1392,7 +1455,8 @@ impl Manager {
     }
 
     fn controls(&mut self, ctx: &egui::Context) {
-        let opened = self.tab == 0 && self.panel_open;
+        let online = self.tab == 0 && self.online_wallpapers.visible();
+        let opened = self.tab == 0 && !online && self.panel_open;
         let progress = ui_style::animate(
             ctx,
             egui::Id::new("inspector-reveal"),
@@ -1400,7 +1464,7 @@ impl Manager {
             ui_style::PANEL,
         );
         // Keep the reveal advancing through rapid switches, even when hidden.
-        if progress <= 0. || matches!(self.tab, 2 | 3 | PERFORMANCE_TAB) {
+        if progress <= 0. || online || matches!(self.tab, 2 | 3 | PERFORMANCE_TAB) {
             return;
         }
         let available = ctx.available_rect();
@@ -1538,9 +1602,9 @@ impl Manager {
                 if ui
                     .add(
                         egui::Button::new(if paused {
-                            "继续播放"
+                            "恢复互动"
                         } else {
-                            "暂停播放"
+                            "暂停互动"
                         })
                         .frame(false),
                     )
@@ -1699,14 +1763,16 @@ impl Manager {
                 self.panel_open = true;
                 self.remember_interface();
             }
-            ui.scope(|ui| {
-                ui.visuals_mut().hyperlink_color = ui.visuals().weak_text_color();
-                ui.hyperlink_to(
-                    RichText::new("获取壁纸 ↗").size(13.),
-                    "https://github.com/blackwhite-poi/Action75-Wallpaper-Library",
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("在线壁纸").size(13.))
+                        .frame_when_inactive(false)
+                        .min_size(vec2(0., 30.)),
                 )
-                .on_hover_text("在浏览器中打开壁纸仓库");
-            });
+                .clicked()
+            {
+                self.online_wallpapers.open(&self.root, ui.ctx());
+            }
             if self.wallpaper_import.button(
                 ui,
                 self.setup_complete
@@ -1717,12 +1783,27 @@ impl Manager {
                     && !self.restart_pending,
                 self.administrator,
             ) {
-                self.ordinary_prompt = Some(OrdinaryAction::Import);
+                self.ordinary_prompt = Some(OrdinaryAction::Import(folder_picker::Selection::Zip));
             }
         });
     }
 
     fn gallery(&mut self, ui: &mut egui::Ui) {
+        if self.online_wallpapers.visible() {
+            let enabled = self.setup_complete && self.can_install_update();
+            self.wallpaper_import.status(ui);
+            if let Some(item) = self
+                .online_wallpapers
+                .show(ui, &self.root, &self.packs, enabled)
+            {
+                if self.administrator {
+                    self.ordinary_prompt = Some(OrdinaryAction::Online(item.id));
+                } else {
+                    self.wallpaper_import.online(&self.root, ui.ctx(), item);
+                }
+            }
+            return;
+        }
         let compact = ui.ctx().content_rect().height() < 760.;
         let stack_tools = ui.available_width() < 525.;
         ui.horizontal(|ui| {
@@ -2115,7 +2196,7 @@ impl Manager {
         let modal = egui::Modal::new(egui::Id::new("delete-wallpaper")).show(ctx, |ui| {
             ui.set_width(365.);
             ui.heading(format!("删除「{name}」？"));
-            ui.label("以下壁纸文件夹将移入回收站。");
+            ui.label("壁纸文件夹将移入回收站。");
             ui.weak(path.display().to_string());
             if self.status["packId"] == id.as_str() {
                 ui.label("这款壁纸正在播放，删除后将停止播放。");
@@ -2212,8 +2293,8 @@ impl Manager {
         settings_detail(ui, |ui| {
             if self.migrating {
                 ui.spinner();
-                ui.label("正在迁移…");
-            } else if ui.button("保存并迁移").clicked() {
+                ui.label("正在移动文件…");
+            } else if ui.button("保存并移动文件").clicked() {
                 self.error.clear();
                 self.migrating = self.tx.send(Job::Migrate(self.preferences.clone())).is_ok();
                 if !self.migrating {
@@ -2240,12 +2321,13 @@ impl Manager {
     }
 
     fn confirm_ordinary_mode(&mut self, ctx: &egui::Context) {
-        let Some(action) = self.ordinary_prompt else {
+        let Some(mut action) = self.ordinary_prompt.take() else {
             return;
         };
-        let text = match action {
-            OrdinaryAction::Import => "管理员模式下不允许导入壁纸",
-            OrdinaryAction::Update => "管理员模式下不允许安装更新",
+        let (text, confirm_label) = match &action {
+            OrdinaryAction::Import(_) => ("管理员模式下不允许导入壁纸", "继续导入"),
+            OrdinaryAction::Update(_) => ("管理员模式下不允许安装更新", "继续更新"),
+            OrdinaryAction::Online(_) => ("管理员模式下不允许下载壁纸", "继续下载"),
         };
         let ready = self.can_install_update();
         let frame = egui::Frame::popup(&ctx.style()).inner_margin(20);
@@ -2256,20 +2338,33 @@ impl Manager {
                 ui.horizontal_top(|ui| {
                     let (icon, _) = ui.allocate_exact_size(vec2(26., 26.), Sense::hover());
                     ui_chrome::paint_icon(
-                        ui, Icon::Shield, icon.center(), 24., ui.visuals().weak_text_color(),
+                        ui,
+                        Icon::Shield,
+                        icon.center(),
+                        24.,
+                        ui.visuals().weak_text_color(),
                     );
                     ui.vertical(|ui| {
                         ui.label(RichText::new(text).font(ui_style::display_font(20.)));
                         ui.add_space(3.);
-                        ui.weak("将以普通权限重开控制台，当前壁纸会短暂重载。");
+                        ui.weak("继续后将关闭管理员模式。壁纸会短暂停止，然后恢复。");
                     });
                 });
                 ui.add_space(14.);
+                if let OrdinaryAction::Import(kind) = &mut action {
+                    use folder_picker::Selection;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(kind, Selection::Zip, "ZIP 压缩包");
+                        ui.selectable_value(kind, Selection::Folder, "壁纸文件夹");
+                        ui.selectable_value(kind, Selection::Media, "视频或图片");
+                    });
+                    ui.add_space(8.);
+                }
                 ui.separator();
                 ui.add_space(8.);
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().button_padding = vec2(11., 6.);
-                    let confirm = egui::Button::new("关闭管理员模式")
+                    let confirm = egui::Button::new(confirm_label)
                         .min_size(vec2(130., 34.))
                         .fill(ui.visuals().selection.bg_fill);
                     let confirm = ui.add_enabled(ready, confirm).clicked();
@@ -2282,11 +2377,28 @@ impl Manager {
             });
         let (confirm, cancel) = modal.inner;
         if confirm {
-            self.ordinary_prompt = None;
-            self.restart_on_exit.set(Restart::Ordinary(action));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if cancel || modal.should_close() {
-            self.ordinary_prompt = None;
+            match game_compat::check_ordinary_desktop() {
+                Ok(()) => {
+                    self.restart_on_exit.replace(Restart::Ordinary(action));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(error) => {
+                    self.permission_failure(Some(action), format!("无法关闭管理员模式，{error}"))
+                }
+            }
+        } else if !cancel && !modal.should_close() {
+            self.ordinary_prompt = Some(action);
+        }
+    }
+
+    fn permission_failure(&mut self, action: Option<OrdinaryAction>, error: String) {
+        core::storage::log(&self.root, "WARN", &error);
+        let message = "无法以普通权限重新打开软件。请从开始菜单打开后重试。";
+        match action {
+            Some(OrdinaryAction::Update(version)) => {
+                self.updates.permission_failure(message.into(), version)
+            }
+            _ => self.error = message.into(),
         }
     }
 
@@ -2331,8 +2443,8 @@ impl Manager {
         });
         let ready = self.can_install_update();
         setting_row(ui, "版本更新", |ui, _| {
-            if self.updates.row(ui, ready) {
-                self.ordinary_prompt = Some(OrdinaryAction::Update);
+            if let Some(version) = self.updates.row(ui, ready) {
+                self.ordinary_prompt = Some(OrdinaryAction::Update(version));
             }
         });
     }
@@ -2469,7 +2581,7 @@ impl Manager {
             settings_detail(ui, |ui| {
                 if self.restart_pending {
                     ui.spinner();
-                    ui.weak("正在重启…");
+                    ui.weak("正在重启软件…");
                 } else {
                     ui.weak("重启软件生效");
                     let can_restart = !self.gpu_save_pending
@@ -2505,7 +2617,7 @@ impl Manager {
                 self.pending = None;
                 self.restart_pending = true;
             }
-            Err(_) => self.error = "无法重启软件，控制线程已退出".into(),
+            Err(_) => self.error = "无法自动重启，请重新打开软件".into(),
         }
     }
 
@@ -2591,13 +2703,13 @@ impl Manager {
                             .inner_margin(egui::Margin::symmetric(5, 1))
                             .show(ui, |ui| ui.label(RichText::new(key).strong()));
                     }
-                    ui.label("选择「扩展」，再在下方选择键盘屏。");
+                    ui.label("选择「扩展」，再在下方选择键盘副屏。");
                 });
                 ui.add_space(3.);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
-                    ui.strong("如下方没有「键盘屏候选」，");
-                    ui.label("请检查键盘屏连接，再点「刷新设备」。");
+                    ui.strong("如下方没有「键盘副屏候选」，");
+                    ui.label("请检查键盘副屏连接，再点「刷新设备」。");
                 });
             });
         let rect = card.response.rect;
@@ -2610,7 +2722,7 @@ impl Manager {
         );
         ui.add_space(3.);
         if !self.monitors.iter().any(monitor_ui::keyboard_resolution) {
-            ui.weak("当前未检测到 1920 × 720 的可选副屏。");
+            ui.weak("未找到分辨率为 1920 × 720 的键盘副屏。");
         }
         let label = if self.refreshing_devices {
             "正在刷新…"
@@ -2675,7 +2787,7 @@ impl Manager {
                 });
                 ui.add_space(5.);
                 if let Some(monitor) = &current {
-                    ui.label("所选屏幕的分辨率与 Action75 键盘屏不一致。");
+                    ui.label("所选屏幕的分辨率与 Action75 键盘副屏不一致。");
                     ui.add_space(9.);
                     ui.columns(2, |col| {
                         col[0].weak("所选屏幕");
@@ -2683,11 +2795,11 @@ impl Manager {
                             RichText::new(format!("{} × {}", monitor["width"], monitor["height"]))
                                 .size(17.),
                         );
-                        col[1].weak("Action75 键盘屏");
+                        col[1].weak("Action75 键盘副屏");
                         col[1].label(RichText::new("1920 × 720").size(17.));
                     });
                     ui.add_space(9.);
-                    ui.label("启用键盘副屏专用模式后，鼠标将无法进入这块屏幕。");
+                    ui.label("开启鼠标锁定后，鼠标无法移入这块屏幕。");
                 } else {
                     ui.label("屏幕连接或分辨率已改变，请刷新后重新选择。");
                 }
@@ -2742,7 +2854,7 @@ impl Manager {
             ui.set_width(440.);
             ui.heading("连接 Action75");
             ui.add_space(18.);
-            ui.label("键盘屏");
+            ui.label("键盘副屏");
             self.monitor_guide(ui);
             let mut clicked = None;
             for monitor in self
@@ -2803,13 +2915,15 @@ impl Manager {
                     .is_err()
                 {
                     self.selecting = false;
-                    self.error = "控制线程已退出".into();
+                    self.error = "操作失败，请重新打开软件后重试".into();
                 }
             }
             if !self.error.is_empty() {
                 ui.colored_label(ui.visuals().error_fg_color, &self.error);
             }
-            if self.status["running"] != true && ui.button("重新连接").clicked() {
+            if (self.status["running"] != true || self.error == core::SETUP_PLAYER_TIMEOUT)
+                && ui.button("重新连接").clicked()
+            {
                 self.request_player_start();
             }
         });
@@ -2841,7 +2955,7 @@ impl Manager {
         let result = match self.compat.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(result)) => result,
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                Err("管理员模式交接已中断，请重试".into())
+                Err("切换管理员模式失败，请重试".into())
             }
             _ => return,
         };
@@ -2897,11 +3011,11 @@ impl Manager {
                     .is_err()
                 {
                     self.exclusive
-                        .fail(request.generation, "控制线程已退出".into());
+                        .fail(request.generation, "操作失败，请重新打开软件后重试".into());
                 }
             }
             ui.label(
-                RichText::new("开启并生效后，鼠标无法进入键盘副屏。校准时会暂时解除保护。")
+                RichText::new("开启后，鼠标无法移入键盘副屏。校准时会临时解除。")
                     .small()
                     .weak(),
             );
@@ -2929,12 +3043,12 @@ impl Manager {
                 );
             }
             ui.label(
-                RichText::new("运行期间隐藏所选键盘副屏的 Windows 任务栏。")
+                RichText::new("壁纸运行时隐藏键盘副屏上的 Windows 任务栏。")
                     .small()
                     .weak(),
             );
             if self.status["keyboardTaskbarFailed"] == true {
-                ui.colored_label(ui.visuals().error_fg_color, "暂时无法隐藏副屏任务栏。");
+                ui.colored_label(ui.visuals().error_fg_color, "暂时无法隐藏键盘副屏上的任务栏。");
             }
         });
         ui.add_space(14.);
@@ -2999,12 +3113,12 @@ impl eframe::App for Manager {
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if single_instance::full_exit_requested() {
-            self.restart_on_exit.set(Restart::None);
+            self.restart_on_exit.replace(Restart::None);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
         self.events(ctx);
-        if self.restart_on_exit.get() != Restart::None {
+        if *self.restart_on_exit.borrow() != Restart::None {
             return;
         }
         if self.restart_pending && ctx.input(|input| input.viewport().close_requested()) {
@@ -3016,11 +3130,20 @@ impl eframe::App for Manager {
             return;
         }
         self.poll_folder();
+        self.online_wallpapers.poll(ctx);
+        if !self.administrator
+            && self.setup_complete
+            && self.can_install_update()
+            && let Some(item) = self.online_wallpapers.take_resumed(&self.packs)
+        {
+            self.wallpaper_import.online(&self.root, ctx, item);
+        }
         if let Some(receipt) = self.wallpaper_import.poll(&self.root, ctx) {
             if receipt.updated {
                 self.previews.forget(&receipt.id);
             }
             self.wallpaper_import.reveal = Some(receipt.id);
+            self.online_wallpapers.close();
             self.tab = 0;
             self.search.clear();
             self.gallery_category = GalleryCategory::All;
@@ -3076,7 +3199,12 @@ impl eframe::App for Manager {
                     }
                 }
             }
-            if !self.screenshot_requested && self.created.elapsed() > Duration::from_secs(2) {
+            if !self.screenshot_requested
+                && self.created.elapsed() > Duration::from_secs(2)
+                && (!self.online_wallpapers.visible()
+                    || !self.online_wallpapers.loading()
+                    || self.created.elapsed() > Duration::from_secs(20))
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
                 self.screenshot_requested = true;
             }
@@ -3096,7 +3224,8 @@ impl eframe::App for Manager {
             }
         }
         if !idle_minimized {
-            self.shell.paint(ctx, self.preferences.interface.theme, self.acrylic);
+            self.shell
+                .paint(ctx, self.preferences.interface.theme, self.acrylic);
             self.top_bar(ctx);
             self.header(ctx);
         }
@@ -3123,8 +3252,8 @@ impl eframe::App for Manager {
         if self.updates.has_update() && self.tab != 3 {
             egui::TopBottomPanel::bottom("available_update").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if self.updates.row(ui, ready) {
-                        self.ordinary_prompt = Some(OrdinaryAction::Update);
+                    if let Some(version) = self.updates.row(ui, ready) {
+                        self.ordinary_prompt = Some(OrdinaryAction::Update(version));
                     }
                 });
             });
@@ -3245,6 +3374,7 @@ impl eframe::App for Manager {
         self.wallpaper_import.open_picker(frame, ctx);
         self.wallpaper_import.confirm(ctx);
         self.confirm_ordinary_mode(ctx);
+        self.updates.show_failure(ctx);
         self.updates.protect_handoff(ctx);
         self.confirm_delete(ctx);
         if self.monitor_warning.is_none() {
@@ -3254,7 +3384,7 @@ impl eframe::App for Manager {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.calibration.shutdown();
-        if self.compat_replaced || self.restart_on_exit.get() == Restart::Graphics {
+        if self.compat_replaced || *self.restart_on_exit.borrow() == Restart::Graphics {
             // The handoff or restart has already settled the profile writes.
             let _ = self.tx.send(Job::Quit);
             return;
@@ -3791,7 +3921,7 @@ mod manager_tests {
         assert!(m.compat.is_none());
         assert!(!m.compat_replaced);
         assert!(m.can_game_compat());
-        assert!(m.error.contains("交接已中断"));
+        assert!(m.error.contains("切换管理员模式失败"));
         let mut input = egui::RawInput::default();
         input
             .viewports
@@ -3909,8 +4039,10 @@ mod manager_tests {
         (Manager::with_channels(PathBuf::new(), tx, rx), events, jobs)
     }
     #[test]
-    fn empty_gallery_can_open_the_wallpaper_library() {
+    fn empty_gallery_can_open_the_online_wallpaper_library() {
         let (mut manager, _, _) = fixture();
+        let scratch = tempfile::tempdir().unwrap();
+        manager.root = scratch.path().to_owned();
         let ctx = egui::Context::default();
         ui_style::install_fonts(&ctx);
         let mut frame = |events| {
@@ -3933,7 +4065,7 @@ mod manager_tests {
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.text().contains("获取壁纸") => {
+                egui::Shape::Text(t) if t.galley.text().contains("在线壁纸") => {
                     Some(t.visual_bounding_rect().center())
                 }
                 _ => None,
@@ -3947,8 +4079,8 @@ mod manager_tests {
             modifiers: egui::Modifiers::NONE,
         };
         frame(vec![press(true)]);
-        let result = frame(vec![press(false)]);
-        assert!(result.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::OpenUrl(u) if u.url == "https://github.com/blackwhite-poi/Action75-Wallpaper-Library")));
+        frame(vec![press(false)]);
+        assert!(manager.online_wallpapers.visible());
     }
 
     #[test]
@@ -4720,7 +4852,7 @@ mod calibration_lock_tests {
         assert!(m.profile.selected.is_empty());
         m.calibration.test_set_active(false);
         click(&ctx, &mut m, "壁纸库");
-        click(&ctx, &mut m, "继续播放");
+        click(&ctx, &mut m, "恢复互动");
         assert!(matches!(jobs.try_recv().unwrap(),Job::Request(v) if v["action"]=="resume"));
         click(&ctx, &mut m, "设备与输出");
         assert_eq!(m.tab, 2);
@@ -4747,4 +4879,17 @@ fn primary_display_has_double_scale() -> bool {
     let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let (mut x, mut y) = (0, 0);
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok() && x == 2 * 96
+}
+#[test]
+fn ordinary_relaunch_preserves_the_requested_operation() {
+    for action in [
+        OrdinaryAction::Import(folder_picker::Selection::Zip),
+        OrdinaryAction::Import(folder_picker::Selection::Media),
+        OrdinaryAction::Import(folder_picker::Selection::Folder),
+        OrdinaryAction::Update("0.4.4".into()),
+        OrdinaryAction::Online("meniscus-ferrofluid-v1".into()),
+    ] {
+        assert_eq!(OrdinaryAction::parse(&action.argument()), Some(action));
+    }
+    assert_eq!(OrdinaryAction::parse("unrecognized"), None);
 }

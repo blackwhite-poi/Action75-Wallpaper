@@ -174,7 +174,8 @@
           ]
         }
       ],
-      "entity": "涟漪"
+      "entity": "涟漪",
+      "advancedLabel": "涟漪的范围与传播"
     },
     {
       "id": "water",
@@ -336,7 +337,8 @@
           "unit": "°"
         }
       ],
-      "entity": "水面"
+      "entity": "水面",
+      "advancedLabel": "水面纹理与光影"
     }
   ]
 }

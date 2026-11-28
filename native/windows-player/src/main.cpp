@@ -670,6 +670,8 @@ private:
       (GetTickCount64() << 16) ^ GetCurrentProcessId() ^ 0x9e3779b97f4a7c15ull;
   bool runtimeControls_ = false;
   uint64_t framesRendered_ = 0;
+  LARGE_INTEGER diagnosticTriggerTicks_{}, diagnosticFrameTicks_{};
+  uint64_t diagnosticFrameNumber_ = 0;
   uint64_t effectsEvicted_ = 0;
   Dx12PresentCounters dx12PresentCounters_;
   FramePacer pacer_;
@@ -844,7 +846,7 @@ json Player::listMonitors(const std::vector<Monitor> &displays) const {
                     {"monitorIdentity", utf8(m.identity.path)},
                     {"monitorSerial", utf8(m.identity.serial)},
                     {"label", std::string(m.primary ? "主屏"
-                                                    : (width == 1920 && height == 720 ? "键盘屏候选"
+                                                    : (width == 1920 && height == 720 ? "键盘副屏候选"
                                                                                       : "显示器")) +
                                   " · " + std::to_string(width) + " × " + std::to_string(height)},
                     {"width", width},
@@ -1086,16 +1088,16 @@ bool Player::validateUniforms(const std::vector<int> &ids, const PackAppearance 
 }
 // A new scene receives its initial values at creation. For an existing scene,
 // wait for the worker before publishing the new profile or writing it to disk.
-static bool usesDesktopAlpha(const std::string &control,const json &values) {
-  return !control.empty() && values.at(control).get<double>() < 100.;
+static bool usesDesktopAlpha(const std::string &control, const json &values, bool d3d12) {
+  return !control.empty() && values.at(control).get<double>() < (d3d12 ? 100. : 1.);
 }
 
 bool Player::setDesktopMode(bool transparent,std::string &error) {
   if (options_.importTrial || !usesOutputWindow()) return true;
   auto *output=renderer_.dx12();
   if (transparent) {
-    if (!output || !output->composes() || !hasMonitor_) {
-      error="当前输出不支持桌面透明显示，请连接键盘屏并启用支持桌面合成的渲染模式。";
+    if (!hasMonitor_ || (output ? !output->composes() : !renderer_.device())) {
+      error="当前输出不支持桌面透明显示，请连接键盘副屏并启用支持桌面合成的渲染模式。";
       return false;
     }
     HWND progman=FindWindowW(L"Progman",nullptr);
@@ -1103,12 +1105,16 @@ bool Player::setDesktopMode(bool transparent,std::string &error) {
     if (!options_.headless && (!GetShellWindow() ||
         shellWindowPid(progman)!=shellWindowPid(GetShellWindow()))) progman=nullptr;
     if (!desktopLayer_.place(window_,progman,!options_.headless,error,
-                             [&](HWND target) {return output->retargetComposition(target,error);})) {
+                             [&](HWND target) {
+                               return output ? output->retargetComposition(target, error)
+                                             : renderer_.retargetDesktop11(target, error);
+                             })) {
       if (!desktopActive_) desktopLayer_.reset();
       return false;
     }
   } else if (desktopActive_) {
     if (output && output->composes() && !output->retargetComposition(window_,error)) return false;
+    renderer_.clearDesktop11();
     desktopLayer_.reset();
   }
   if (!desktopError_.empty() && error_==desktopError_) error_.clear();
@@ -1138,7 +1144,7 @@ void Player::updateProfile(PackSettingsCandidate &profile, const PackAppearance 
   const bool notify = active && scene_.plugin && activeProfile_->values != profile.values;
   const bool wasDesktop=desktopActive_;
   const bool changeDesktop=active && !graphicsSuspended_ && !activeDesktopControl_.empty() &&
-      wasDesktop!=usesDesktopAlpha(activeDesktopControl_,profile.values);
+      wasDesktop!=usesDesktopAlpha(activeDesktopControl_, profile.values, renderer_.dx12() != nullptr);
   std::string failure;
   if (changeDesktop && !setDesktopMode(!wasDesktop,failure))
     throw std::runtime_error(failure);
@@ -1242,8 +1248,8 @@ void Player::chooseMonitor(bool persistBinding, const std::vector<Monitor> &list
     }
   } else if (!chosen && !options_.headless) {
     monitorError_ = monitorIdentity_.empty() && !storedMonitorDevice_.empty()
-                        ? "请重新选择键盘屏以确认原有显示设置。"
-                        : "无法确认键盘屏，请重新连接或选择显示器。";
+                        ? "请重新选择键盘副屏以确认原有显示设置。"
+                        : "无法确认键盘副屏，请重新连接或选择显示器。";
   }
   if (!hasMonitor_ || offscreenOnly()) {
     outputRetryAt_.reset();
@@ -1265,7 +1271,7 @@ void Player::chooseMonitor(bool persistBinding, const std::vector<Monitor> &list
     const bool alreadyRetrying = outputRetryAt_.has_value();
     outputRetryAt_ = FramePacer::Clock::now() +
                      std::chrono::milliseconds(alreadyRetrying ? 1000 : 250);
-    monitorError_ = "无法在键盘屏上建立输出，正在重试。";
+    monitorError_ = "暂时无法在键盘副屏显示壁纸，正在重试。";
     if (!alreadyRetrying) {
       diagnostics_.write("WARN", error);
       stopEffects();
@@ -1746,7 +1752,8 @@ bool Player::activateOnCurrentOutput(const Pack *found, std::string &error, bool
   bool ready = false;
   const bool wasDesktop=desktopActive_;
   try {
-    if (prepareFirstFrame() && setDesktopMode(usesDesktopAlpha(found->desktopOpacityControl,profile.values),error)) {
+    if (prepareFirstFrame() && setDesktopMode(
+        usesDesktopAlpha(found->desktopOpacityControl, profile.values, found->usesD3D12), error)) {
       if (!restoringDevice) {
         settings_.commit(profile, !options_.importTrial);
         profile.stored = !options_.importTrial;
@@ -1995,6 +2002,14 @@ json Player::dispatch(const json &request) {
           !renderer_.saveFrame(options_.stateDir / L"test-frame.png", error))
         throw std::runtime_error(error.empty() ? "No offscreen frame is available" : error);
       result = {{"framesRendered", framesRendered_}};
+      if (diagnosticFrameNumber_) {
+        LARGE_INTEGER frequency{};
+        QueryPerformanceFrequency(&frequency);
+        result["firstFrameAfterTrigger"] = {
+            {"frameNumber", diagnosticFrameNumber_},
+            {"milliseconds", (diagnosticFrameTicks_.QuadPart - diagnosticTriggerTicks_.QuadPart) *
+                                 1000.0 / frequency.QuadPart}};
+      }
     } else if ((action == "perfReset" || action == "perfRead") && options_.headless && perf_) {
       if (action == "perfReset")
         perf_->reset();
@@ -2237,6 +2252,12 @@ json Player::dispatch(const json &request) {
         throw std::runtime_error("Diagnostic count must be between 1 and 128");
       int handle = -1;
       int accepted = 0;
+      LARGE_INTEGER triggerTicks{};
+      if (options_.perfStats) {
+        diagnosticFrameNumber_ = 0;
+        diagnosticTriggerTicks_ = {};
+        QueryPerformanceCounter(&triggerTicks);
+      }
       for (int i = 0; i < count; ++i) {
         const auto triggered = trigger(key->x, key->y, key->code);
         if (triggered == SkippedTrigger)
@@ -2246,6 +2267,8 @@ json Player::dispatch(const json &request) {
         handle = triggered;
         ++accepted;
       }
+      if (accepted > 0)
+        diagnosticTriggerTicks_ = triggerTicks;
       result = {{"handle", handle},
                 {"x", key->x * renderer_.width()},
                 {"y", key->y * renderer_.height()},
@@ -2636,10 +2659,10 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
       TrayMenu appearance(point, graphite);
       const HMENU menu = appearance.root();
       if (!menu) return 0;
-      appearance.append(menu, 1, L"打开主界面");
+      appearance.append(menu, 1, L"打开控制台");
       const bool resumeInteraction = temporaryPauseOwner_ ? persistedPaused_ : paused_;
       appearance.append(menu, 2, resumeInteraction ? L"恢复互动" : L"暂停互动");
-      appearance.append(menu, 3, visible_ ? L"隐藏副屏" : L"显示副屏");
+      appearance.append(menu, 3, visible_ ? L"隐藏壁纸" : L"显示壁纸");
       std::vector<std::string> packChoices;
       const HMENU themes = appearance.createPopup();
       if (themes) {
@@ -2664,7 +2687,7 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
       }
       appearance.append(menu, 24, L"开机运行", autostart);
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-      appearance.append(menu, 4, L"退出");
+      appearance.append(menu, 4, L"完全退出");
       activeTrayMenu_ = &appearance;
       const auto customChoice = appearance.show(h, point);
       UINT choice = 0;
@@ -2877,8 +2900,13 @@ void Player::render() {
   if (perf_)
     perf_->end(renderer_.context(), frameMs_);
   dirty_ = false;
-  if (submitted)
+  if (submitted) {
     ++framesRendered_;
+    if (diagnosticTriggerTicks_.QuadPart && !diagnosticFrameNumber_) {
+      QueryPerformanceCounter(&diagnosticFrameTicks_);
+      diagnosticFrameNumber_ = framesRendered_;
+    }
+  }
   pacer_.rendered(now, renderFps(), hasMotion(), phaseReset);
 }
 
@@ -3053,7 +3081,7 @@ int Player::run() {
   wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
   RegisterClassExW(&wc);
   window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
-                            wc.lpszClassName, L"Action75 Wallpaper · 键盘屏", WS_POPUP, 0, 0,
+                            wc.lpszClassName, L"Action75 Wallpaper · 键盘副屏", WS_POPUP, 0, 0,
                             1920, 720,
                             nullptr, nullptr, wc.hInstance, this);
   if (!window_)

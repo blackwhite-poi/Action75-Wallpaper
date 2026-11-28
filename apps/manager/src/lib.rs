@@ -30,6 +30,8 @@ mod wallpaper_library;
 pub use player_control::command;
 use player_control::command_timeout;
 
+pub const SETUP_PLAYER_TIMEOUT: &str = "播放器未及时响应，请点「重新连接」后重试。";
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -642,15 +644,27 @@ pub fn worker(
                         Ok::<Value, String>(playback)
                     })()
                     .inspect_err(|error| storage::log(&root, "ERROR", error));
-                    let _ = reply.send(Event::SetupFinished(
-                        result.as_ref().map(|_| ()).map_err(Clone::clone),
-                    ));
+                    let setup = result.as_ref().map(|_| ()).map_err(|error| {
+                        if error.contains(pipe_client::PLAYER_RESPONSE_TIMEOUT) {
+                            SETUP_PLAYER_TIMEOUT.to_owned()
+                        } else {
+                            error.clone()
+                        }
+                    });
+                    let _ = reply.send(Event::SetupFinished(setup));
                     repaint.request_repaint();
                     if let Ok(playback) = result
                         && playback["packId"].as_str() == Some("")
                         && let Err(error) = load_first_run_wallpaper(&root, &playback)
                     {
                         storage::log(&root, "WARN", &format!("默认壁纸未能加载：{error}"));
+                        let notice = if error.contains(pipe_client::PLAYER_RESPONSE_TIMEOUT) {
+                            "设备已保存，默认壁纸加载超时。你可以在壁纸库选择壁纸。"
+                        } else {
+                            "设备已保存，默认壁纸未能加载。你可以在壁纸库选择壁纸。"
+                        };
+                        let _ = reply.send(Event::Error(notice.into()));
+                        repaint.request_repaint();
                     }
                     // Setup canceled any pending scan; complete its replacement
                     // even when setup failed, without acknowledging another job.
@@ -1333,11 +1347,11 @@ fn configure_first_run(
         "settings":settings,
         "requireConnectedKeyboard":true
     }))
-    .map_err(|error| format!("应用副屏和键盘设置失败：{error}"))?;
+    .map_err(|error| format!("无法保存键盘副屏和键盘设置：{error}"))?;
     if applied["selectedKeyboardDevices"].as_u64() == Some(0) {
         return Err("所选键盘已断开，请连接后刷新设备，或选择其他键盘。".into());
     }
-    request(json!({"action":"show"})).map_err(|error| format!("开启副屏播放失败：{error}"))
+    request(json!({"action":"show"})).map_err(|error| format!("无法在键盘副屏播放壁纸：{error}"))
 }
 
 fn load_first_run_wallpaper(root: &Path, playback: &Value) -> Result<(), String> {
@@ -2515,7 +2529,7 @@ mod tests {
         };
         assert_eq!(
             submit(&mut requests, None).unwrap_err(),
-            "应用副屏和键盘设置失败：keyboard is offline"
+            "无法保存键盘副屏和键盘设置：keyboard is offline"
         );
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0]["requireConnectedKeyboard"], true);

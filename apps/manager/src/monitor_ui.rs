@@ -28,9 +28,9 @@ pub fn show(ui: &mut egui::Ui, monitor: &Value) -> egui::Response {
     let key = selection_key(monitor);
     let name = monitor["label"].as_str().unwrap_or("显示器");
     let label = if primary {
-        format!("{name} · 不可作为键盘屏")
+        format!("{name} · 不可作为键盘副屏")
     } else if key.is_none() {
-        format!("{name} · 无法确认显示身份")
+        format!("{name} · 无法识别此屏幕，请重新连接后刷新设备")
     } else {
         name.to_owned()
     };

@@ -1,6 +1,6 @@
 {
   "abi" : 2,
-  "description" : "\u8fde\u7eed\u65f6\u95f4\u89e3\u6790\u8f68\u9053\u5f27\uff1a\u5e73\u6ed1\u751f\u957f\u3001\u6cbf\u5f27\u6d41\u5149\u548c\u81ea\u7136\u6de1\u51fa\u3002\u4fdd\u7559\u539f\u80cc\u666f\u53ca\u914d\u8272\u3002",
+  "description" : "按键点亮弧形轨道，光沿轨道流动后淡出。",
   "entry" : "wallpaper.dll",
   "id" : "meridian",
   "kind" : "native",

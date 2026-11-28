@@ -8,5 +8,6 @@
   "entry": "wallpaper.dll",
   "abi": 2,
   "renderer": "d3d12",
-  "desktopOpacityControl": "backgroundOpacity"
+  "desktopOpacityControl": "backgroundOpacity",
+  "description": "按键点亮细密的金色脉络，光沿纹路向外扩散，再渐渐暗下。"
 }

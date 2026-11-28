@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 #[cfg(test)]
 use std::collections::BTreeMap;
 
+mod action_previews;
 mod variant_playback;
 
 #[derive(Default)]
@@ -60,7 +61,10 @@ pub fn show(
                 variant_playback::regular_controls(g).map(move |c| (section(g, c), c))
             })
         };
-        let mut titles = vec!["前景", "背景"];
+        let mut titles = vec!["前景"];
+        if !groups.iter().any(|group| group["entity"] == "背景") {
+            titles.push("背景");
+        }
         for group in groups {
             if let Some(title) = group["entity"].as_str().filter(|s| !s.trim().is_empty()) {
                 if !titles.contains(&title) {
@@ -74,12 +78,11 @@ pub fn show(
             let mut basic: Vec<_> = layer().filter(|c| appearance_rank(c).is_some()).collect();
             basic.sort_by_key(|c| appearance_rank(c));
             let has_basic = basic.iter().any(|c| control_visible(c, values));
-            let effects = layer().filter(|c| appearance_rank(c).is_none());
             let playback = groups
                 .iter()
                 .filter(|g| variant_playback::is_group(g) && section(g, g) == title);
             let has_advanced = playback.clone().next().is_some()
-                || effects.clone().any(|c| control_visible(c, values));
+                || layer().any(|c| appearance_rank(c).is_none() && control_visible(c, values));
             if !has_basic && !has_advanced {
                 continue;
             }
@@ -104,7 +107,21 @@ pub fn show(
                                 out.errors.push(error.into());
                             }
                         }
-                        show_controls(ui, effects, values, palettes, &mut out);
+                        for group in groups {
+                            let controls = variant_playback::regular_controls(group).filter(|c| {
+                                section(group, c) == title && appearance_rank(c).is_none()
+                            });
+                            if !controls.clone().any(|c| control_visible(c, values)) {
+                                continue;
+                            }
+                            if let Some(label) =
+                                group["advancedLabel"].as_str().filter(|s| !s.is_empty())
+                            {
+                                ui.add_space(4.);
+                                ui.weak(label);
+                            }
+                            show_controls(ui, controls, values, palettes, &mut out);
+                        }
                     });
             }
         }
@@ -138,9 +155,18 @@ pub fn show(
 }
 
 fn appearance_rank(control: &Value) -> Option<usize> {
-    ["style", "brightness", "opacity", "hue", "saturation", "color"]
-        .iter()
-        .position(|role| Some(*role) == control["appearance"].as_str())
+    [
+        "enabled",
+        "style",
+        "brightness",
+        "opacity",
+        "glow",
+        "hue",
+        "saturation",
+        "color",
+    ]
+    .iter()
+    .position(|role| Some(*role) == control["appearance"].as_str())
 }
 
 fn control_visible(control: &Value, values: &Map<String, Value>) -> bool {
@@ -220,11 +246,25 @@ fn show_controls<'a>(
                         }
                         let mut number = value.as_f64().ok_or("slider 当前值不是数字")?;
                         let unit = control["unit"].as_str().unwrap_or("");
-                        let formatted = if step >= 1. {
-                            format!("{number:.0}{unit}")
+                        let normalized_opacity =
+                            control["appearance"] == "opacity" && min == 0. && max == 1.;
+                        let (display, display_step, unit) = if normalized_opacity {
+                            (number * 100., step * 100., "%")
                         } else {
-                            format!("{number:.2}{unit}")
+                            (number, step, unit)
                         };
+                        let decimals = (0..=6)
+                            .find(|places| {
+                                let ticks = display_step * 10_f64.powi(*places);
+                                (ticks - ticks.round()).abs() < 1e-8 && ticks.round() > 0.
+                            })
+                            .unwrap_or(6) as usize;
+                        let decimals = if normalized_opacity || decimals == 0 {
+                            decimals
+                        } else {
+                            decimals.max(2)
+                        };
+                        let formatted = format!("{display:.decimals$}{unit}");
                         let response = super::percent_ui::slider_row(ui, label, formatted, |ui| {
                             ui.spacing_mut().interact_size.y = 12.;
                             ui.style_mut()
@@ -271,6 +311,114 @@ fn show_controls<'a>(
                         }
                     }
                     "select" => {
+                        if let Some(checklist) = control.get("checklist") {
+                            let path = checklist["path"].as_str().ok_or("缺少特效选择路径")?;
+                            let selected = value
+                                .pointer_mut(path)
+                                .and_then(Value::as_array_mut)
+                                .ok_or("特效选择格式无效")?;
+                            let groups = checklist["groups"].as_array().ok_or("缺少特效分组")?;
+                            let heading = format!("{label} · 已选 {} 项", selected.len());
+                            let has_previews = checklist["previewSet"] == "patatap-126";
+                            let viewer = ui.make_persistent_id("action-preview");
+                            let _response = egui::CollapsingHeader::new(heading)
+                                .id_salt("checklist")
+                                .show(ui, |ui| {
+                                    let thumbnails = has_previews
+                                        .then(|| action_previews::thumbnails(ui.ctx()))
+                                        .flatten();
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.small_button("全选").clicked() {
+                                            selected.clear();
+                                            selected.extend(
+                                                groups
+                                                    .iter()
+                                                    .filter_map(|group| group["items"].as_array())
+                                                    .flatten()
+                                                    .map(|item| item["value"].clone()),
+                                            );
+                                            changed = true;
+                                        }
+                                        if ui.small_button("清空").clicked() && !selected.is_empty()
+                                        {
+                                            selected.clear();
+                                            changed = true;
+                                        }
+                                    });
+                                    for group in groups {
+                                        let name = group["label"].as_str().unwrap_or("特效");
+                                        let Some(items) = group["items"].as_array() else {
+                                            continue;
+                                        };
+                                        egui::CollapsingHeader::new(name).show(ui, |ui| {
+                                            for item in items {
+                                                let effect = &item["value"];
+                                                let name = item["label"].as_str().unwrap_or("特效");
+                                                let mut enabled = selected.contains(effect);
+                                                let checked = if let (Some(atlas), Some(index)) =
+                                                    (&thumbnails, effect.as_u64())
+                                                {
+                                                    ui.push_id(index, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            let toggle =
+                                                                ui.checkbox(&mut enabled, "");
+                                                            toggle.widget_info(|| {
+                                                                egui::WidgetInfo::selected(
+                                                                    egui::WidgetType::Checkbox,
+                                                                    toggle.enabled(),
+                                                                    enabled,
+                                                                    name,
+                                                                )
+                                                            });
+                                                            action_previews::button(
+                                                                ui,
+                                                                atlas,
+                                                                index as usize,
+                                                                name,
+                                                                viewer,
+                                                            );
+                                                            let name_clicked =
+                                                                ui
+                                                                    .add(
+                                                                        egui::Label::new(name)
+                                                                            .wrap()
+                                                                            .sense(
+                                                                                egui::Sense::click(
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                    .clicked();
+                                                            if name_clicked {
+                                                                enabled = !enabled;
+                                                            }
+                                                            toggle.changed() || name_clicked
+                                                        })
+                                                        .inner
+                                                    })
+                                                    .inner
+                                                } else {
+                                                    ui.checkbox(&mut enabled, name).changed()
+                                                };
+                                                if checked {
+                                                    if enabled {
+                                                        selected.push(effect.clone());
+                                                    } else {
+                                                        selected.retain(|entry| entry != effect);
+                                                    }
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            if has_previews {
+                                action_previews::viewer(ui.ctx(), viewer);
+                            }
+                            #[cfg(test)]
+                            out.rendered
+                                .insert(id.into(), _response.header_response.rect);
+                            return Ok(changed);
+                        }
                         ui.label(label);
                         let options = control["options"].as_array().ok_or("select 缺少 options")?;
                         let caption = options
@@ -374,6 +522,82 @@ fn show_controls<'a>(
 mod tests {
     use super::*;
     use egui::{Pos2, RawInput, vec2};
+
+    #[test]
+    fn clicking_a_rendered_action_thumbnail_plays_without_editing_the_checklist() {
+        use egui::{Event, Modifiers, PointerButton, Shape};
+        let schema = json!({"version":1,"presentation":"layered","groups":[{
+            "id":"actions","label":"动作","controls":[{
+                "id":"profile","label":"自选按键特效","type":"select","appearance":"style",
+                "default":{"settings":{"selectedActions":[0]}},
+                "checklist":{"path":"/settings/selectedActions","previewSet":"patatap-126",
+                    "groups":[{"label":"基础造型","items":[{"value":0,"label":"细线圆环"}]}]}
+            }]
+        }]});
+        let ctx = egui::Context::default();
+        ctx.memory_mut(|memory| memory.set_everything_is_visible(true));
+        let mut values = action75_manager::pack_model::defaults(&schema);
+        let mut draw = |time, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let outcome = show(ui, &schema, &mut values, &[]);
+                        assert!(outcome.changed_fields.is_empty());
+                        assert!(outcome.errors.is_empty());
+                    });
+                },
+            )
+        };
+        let initial = draw(0., vec![]);
+        let thumbs = action_previews::thumbnails(&ctx).unwrap().id();
+        let position = initial
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Rect(rect)
+                    if rect
+                        .brush
+                        .as_ref()
+                        .is_some_and(|b| b.fill_texture_id == thumbs) =>
+                {
+                    Some(rect.rect.center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let click = |pressed| Event::PointerButton {
+            pos: position,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(0.02, vec![Event::PointerMoved(position), click(true)]);
+        draw(0.04, vec![click(false)]);
+        let opened = draw(0.07, vec![]);
+        let advanced = draw(0.19, vec![]);
+        let animation_uv = |frame: &egui::FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Rect(rect) => rect
+                        .brush
+                        .as_ref()
+                        .filter(|brush| brush.fill_texture_id != thumbs)
+                        .map(|brush| brush.uv),
+                    _ => None,
+                })
+                .expect("preview modal did not paint its animation texture")
+        };
+        assert_ne!(animation_uv(&opened), animation_uv(&advanced));
+        assert_eq!(values["profile"]["settings"]["selectedActions"], json!([0]));
+    }
 
     #[test]
     fn bundled_controls_fit_a_narrow_inspector_with_advanced_sections_open() {

@@ -15,7 +15,7 @@ def write_json(path, value):
 
 
 @contextmanager
-def session(player, host_root, pack, hardware=False):
+def session(player, host_root, pack, hardware=False, *, perf_stats=False):
     with tempfile.TemporaryDirectory(prefix="Action75-frames-") as scratch:
         root = Path(scratch)
         state = root / "test-state"
@@ -31,7 +31,8 @@ def session(player, host_root, pack, hardware=False):
         write_json(state / "native-player.json", {"version": 1, "packId": pack_id})
         cli = [str(player.resolve(strict=True)), "--root", str(root), "--pipe", "Author-" + uuid.uuid4().hex]
         process = subprocess.Popen(cli + ["--headless-test", "--state-dir", str(state)] +
-                                   (["--headless-hardware"] if hardware else []),
+                                   (["--headless-hardware"] if hardware else []) +
+                                   (["--perf-stats"] if perf_stats else []),
                                    creationflags=subprocess.CREATE_NO_WINDOW)
         def call(action, **fields):
             reply = subprocess.run(cli + ["--command", json.dumps(dict(action=action, **fields))],

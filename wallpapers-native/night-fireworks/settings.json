@@ -668,7 +668,8 @@
           "unit": "×"
         }
       ],
-      "entity": "烟花"
+      "entity": "烟花",
+      "advancedLabel": "烟花运动与细节"
     },
     {
       "id": "night",
@@ -810,7 +811,8 @@
           "unit": "×"
         }
       ],
-      "entity": "夜景与水面"
+      "entity": "夜景与水面",
+      "advancedLabel": "倒影与地平线"
     }
   ]
 }
