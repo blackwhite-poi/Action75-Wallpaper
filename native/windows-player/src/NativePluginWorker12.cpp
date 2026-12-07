@@ -2,15 +2,18 @@
 
 namespace action75::worker {
 HRESULT WorkerTarget12::initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter, HANDLE targetHandle,
-                                   HANDLE syncHandle, unsigned width, unsigned height, CompositionMode mode) {
+                                   HANDLE syncHandle, unsigned width, unsigned height, CompositionMode mode, Mailbox &msg) {
   const bool composition = mode != CompositionMode::Off;
+  tracePhase(msg, WorkerPhase::D3D12Device);
   HRESULT hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
   if (FAILED(hr))
     return hr;
+  tracePhase(msg, WorkerPhase::D3D12Queue);
   D3D12_COMMAND_QUEUE_DESC queueDesc{};
   if (FAILED(hr = device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_))))
     return hr;
   if (composition) {
+    tracePhase(msg, WorkerPhase::D3D12SwapChain);
     ComPtr<IDXGIFactoryMedia> media;
     ComPtr<IDXGISwapChain1> chain;
     DXGI_SWAP_CHAIN_DESC1 desc{};
@@ -38,8 +41,11 @@ HRESULT WorkerTarget12::initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter
       if (FAILED(hr = chain_->GetBuffer(index, IID_PPV_ARGS(&buffers_[index]))))
         return hr;
   } else {
-    if (FAILED(hr = device_->OpenSharedHandle(targetHandle, IID_PPV_ARGS(&target_))) ||
-        FAILED(hr = device_->OpenSharedHandle(syncHandle, IID_PPV_ARGS(&fence_))))
+    tracePhase(msg, WorkerPhase::D3D12SharedTexture);
+    if (FAILED(hr = device_->OpenSharedHandle(targetHandle, IID_PPV_ARGS(&target_))))
+      return hr;
+    tracePhase(msg, WorkerPhase::D3D12SharedFence);
+    if (FAILED(hr = device_->OpenSharedHandle(syncHandle, IID_PPV_ARGS(&fence_))))
       return hr;
     const auto desc = target_->GetDesc();
     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != width ||
@@ -50,6 +56,7 @@ HRESULT WorkerTarget12::initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter
   }
   width_ = width;
   height_ = height;
+  tracePhase(msg, WorkerPhase::D3D12Commands);
   D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, composition ? 2u : 1u};
   if (FAILED(hr = device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap_))) ||
       FAILED(hr = device_->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator_))) ||
@@ -101,6 +108,7 @@ HRESULT WorkerTarget12::finish() {
 HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *state) {
   if (!chain_ && (msg.waitValue < submitted_ || msg.signalValue <= msg.waitValue || msg.signalValue == UINT64_MAX))
     return E_INVALIDARG;
+  tracePhase(msg, WorkerPhase::RenderAcquire);
   HRESULT hr = finish();
   if (FAILED(hr) || FAILED(hr = allocator_->Reset()) ||
       FAILED(hr = commands_->Reset(allocator_.Get(), nullptr)))
@@ -120,9 +128,11 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
   commands_->RSSetViewports(1, &viewport);
   commands_->RSSetScissorRects(1, &scissor);
   const A75Frame12 frame{sizeof(frame), width_, height_, msg.seconds, commands_.Get(), target, rtv};
+  tracePhase(msg, WorkerPhase::PluginRender);
   msg.delay = api.render(state, &frame);
   if (msg.delay < -1)
     return E_FAIL;
+  tracePhase(msg, WorkerPhase::RenderSubmit);
   std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
   commands_->ResourceBarrier(1, &barrier);
   if (FAILED(hr = commands_->Close()) || (!chain_ && FAILED(hr = queue_->Wait(fence_.Get(), msg.waitValue))))
@@ -136,8 +146,12 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
   if (chain_) {
     if (msg.waitForFrame) {
       msg.presentResult = S_OK;
-      return finish();
+      tracePhase(msg, WorkerPhase::RenderGpuWait);
+      hr = finish();
+      if (FAILED(hr) || !msg.presentPreparedFrame)
+        return hr;
     }
+    tracePhase(msg, WorkerPhase::RenderPresent);
     msg.presentResult = chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
     if (FAILED(msg.presentResult) && msg.presentResult != DXGI_ERROR_WAS_STILL_DRAWING)
       return msg.presentResult;

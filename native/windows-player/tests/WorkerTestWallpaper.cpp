@@ -1,4 +1,5 @@
 #include "Action75Wallpaper.h"
+#include "Action75Wallpaper12.h"
 #include <string>
 #include <filesystem>
 struct State {
@@ -9,6 +10,8 @@ struct State {
   explicit State(const A75Create &create) : host(create) {}
 };
 static void *__cdecl create(const A75Create *args) {
+  if (std::string(args->settings_json) == "{\"hangInitialize\":true}")
+    Sleep(30000);
   // Check the actual effective token and the package's read-only ACL.
   HANDLE token = nullptr;
   DWORD ac = 0, bytes = 0;
@@ -55,4 +58,39 @@ extern "C" const A75Wallpaper *__cdecl Action75GetWallpaper(uint32_t abi) {
   static const A75Wallpaper api{sizeof(api), ACTION75_WALLPAPER_ABI, create, event, render, destroy,
                                 hit};
   return abi == ACTION75_WALLPAPER_ABI ? &api : nullptr;
+}
+
+namespace {
+struct State12 {
+  bool failFirstFrame;
+};
+void *__cdecl create12(const A75Create12 *args) {
+  const std::filesystem::path root(args->pack_dir);
+  action75::InitTrace12 trace(args);
+  if (std::filesystem::exists(root / L"slow-init")) {
+    action75::InitTrace12::Phase pipeline(A75_INIT12_PIPELINE);
+    Sleep(6500);
+  }
+  if (std::filesystem::exists(root / L"hang-init")) {
+    action75::InitTrace12::Phase wait(A75_INIT12_GPU_WAIT);
+    Sleep(30000);
+  }
+  return new State12{std::filesystem::exists(root / L"no-frame")};
+}
+int32_t __cdecl render12(void *state, const A75Frame12 *frame) {
+  if (static_cast<State12 *>(state)->failFirstFrame)
+    return -2;
+  const float color[]{0.25f, 0.5f, 0.75f, 1.0f};
+  frame->commands->ClearRenderTargetView(frame->rtv, color, 0, nullptr);
+  return 70;
+}
+} // namespace
+
+#pragma comment(linker, "/export:Action75GetWallpaper12")
+extern "C" const A75Wallpaper12 *__cdecl Action75GetWallpaper12(uint32_t abi) {
+  static const auto api = action75::withInitTrace12({
+      sizeof(A75Wallpaper12), ACTION75_WALLPAPER_ABI12, create12,
+      [](void *, const A75Event *) {}, render12,
+      [](void *state) { delete static_cast<State12 *>(state); }, nullptr});
+  return abi == ACTION75_WALLPAPER_ABI12 ? &api.api : nullptr;
 }

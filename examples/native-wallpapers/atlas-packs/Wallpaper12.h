@@ -90,13 +90,14 @@ private:
 
 template <class Layer> const A75Wallpaper12* api12(uint32_t abi) {
   using State = Wallpaper12<Layer>;
-  static const A75Wallpaper12 table{
+  static const auto table = action75::withInitTrace12({
       sizeof(A75Wallpaper12), ACTION75_WALLPAPER_ABI12,
       [](const A75Create12* c) -> void* {
         if (!c || c->size < sizeof(*c) || !c->device || !c->pack_dir || !c->settings_json ||
             !c->width || !c->height)
           return nullptr;
         try {
+          action75::InitTrace12 trace(c);
           return new State(*c);
         } catch (const std::exception& error) {
           OutputDebugStringA(error.what());
@@ -122,7 +123,7 @@ template <class Layer> const A75Wallpaper12* api12(uint32_t abi) {
       },
       [](void* s) { delete static_cast<State*>(s); },
       nullptr,
-  };
-  return abi == ACTION75_WALLPAPER_ABI12 ? &table : nullptr;
+  });
+  return abi == ACTION75_WALLPAPER_ABI12 ? &table.api : nullptr;
 }
 } // namespace atlas_packs

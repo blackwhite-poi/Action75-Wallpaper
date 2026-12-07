@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 pub(crate) const PLAYER_RESPONSE_TIMEOUT: &str = "播放器响应超时";
+pub const PLAYER_ACCESS_DENIED: &str = "播放器权限不匹配（5）";
 
 const MAX_MESSAGE: usize = 65_536;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
@@ -80,6 +81,9 @@ mod windows {
     const FILE_NOT_FOUND: u32 = 2;
     const WAIT_OBJECT: u32 = 0;
     const WAIT_TIMEOUT: u32 = 258;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
     #[repr(C)]
     struct Overlapped {
@@ -165,7 +169,7 @@ mod windows {
                     0,
                     ptr::null(),
                     3,
-                    0x4000_0000,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     ptr::null_mut(),
                 )
             };
@@ -175,7 +179,7 @@ mod windows {
             let error = unsafe { GetLastError() };
             if error != PIPE_BUSY && error != FILE_NOT_FOUND {
                 return Err(if error == 5 {
-                    "播放器权限不匹配（5）：请重新连接管理员播放器。".into()
+                    PLAYER_ACCESS_DENIED.into()
                 } else {
                     format!("无法联系播放器（{error}）")
                 });
@@ -449,6 +453,19 @@ mod windows {
             replies: Vec<Option<Value>>,
             mut received: impl FnMut(&Value) + Send + 'static,
         ) -> thread::JoinHandle<Vec<Value>> {
+            let count = replies.len();
+            let mut replies = replies.into_iter();
+            spawn_responses(name, count, move |request| {
+                received(request);
+                replies.next().unwrap()
+            })
+        }
+
+        pub fn spawn_responses(
+            name: String,
+            count: usize,
+            mut response: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+        ) -> thread::JoinHandle<Vec<Value>> {
             let (ready, receiver) = mpsc::channel();
             let handle = thread::spawn(move || {
                 let path: Vec<u16> = format!(r"\\.\pipe\{name}")
@@ -456,7 +473,7 @@ mod windows {
                     .chain(Some(0))
                     .collect();
                 let mut requests = Vec::new();
-                for (index, reply) in replies.into_iter().enumerate() {
+                for index in 0..count {
                     let pipe = Handle(unsafe {
                         CreateNamedPipeW(path.as_ptr(), 3, 8, 1, 65536, 65536, 0, ptr::null())
                     });
@@ -486,7 +503,7 @@ mod windows {
                         }
                     }
                     let request = serde_json::from_slice(&request).unwrap();
-                    received(&request);
+                    let reply = response(&request);
                     requests.push(request);
                     if let Some(reply) = reply {
                         let mut bytes = serde_json::to_vec(&reply).unwrap();

@@ -15,11 +15,11 @@ import uuid
 import winreg
 
 from release_payload import (
-    ROOT, DEFAULT_COMPILER, MANAGER, PLAYER, WORKER,
+    ROOT, DEFAULT_COMPILER, GAME_INPUT, MANAGER, PLAYER, WORKER,
     build_installer, digest, inventory, release_asset, release_files,
 )
 from release_qa_gui import (KERNEL, api, checked, import_wallpaper, installer_on_desktop,
-                            manager_session, screenshot, wait_for, wait_for_process)
+                            manager_session, screenshot, use_ordinary_privileges, wait_for, wait_for_process)
 
 
 UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
@@ -198,6 +198,11 @@ def verify_resize_recovery(call, library):
     call("listPacks")
 
 
+def settled_playback(call):
+    status = call("status")
+    return status if not status.get("restoringWallpaper") else None
+
+
 def verify_runtime(run, app, preferences, report, options):
     pipe = "Action75ReleaseQA-" + uuid.uuid4().hex
     (app / "data/player-pipe.txt").write_text(pipe, encoding="ascii")
@@ -219,7 +224,7 @@ def verify_runtime(run, app, preferences, report, options):
             "--headless-test", "--headless-hardware", "--perf-stats",
         ], stdout=stdout, stderr=stderr, creationflags=FLAGS)
         try:
-            status = call("status")
+            status = wait_for(lambda: settled_playback(call), "initial wallpaper restore", seconds=42)
             assert status["playerPid"] == process.pid and status["headless"] and not status["rawInputRegistered"]
             assert status["fps"] == 60
             for rate in (30, 120):
@@ -354,7 +359,8 @@ def verify_install(run, installer, qa_id, report, options):
         assert installed and Path(installed["InstallLocation"][0]) == app
         assert all(link.is_file() for link in test_links)
         assert production_snapshot() == before, "QA install affected the production registration or shortcuts"
-        assert all((app / binary).is_file() for binary in (MANAGER, PLAYER, WORKER))
+        assert all((app / binary).is_file() for binary in (MANAGER, PLAYER, WORKER, GAME_INPUT))
+        assert not (app / GAME_INPUT.with_name("Action75GameInputSetup.exe")).exists()
         report["installedRoot"] = str(app)
         report["packs"] = verify_inventory(app, options.wallpapers)
         report["checks"].append(f"Test registration and shortcuts are isolated; exactly {len(report['packs'])} bundles")
@@ -423,8 +429,10 @@ def headless_playback(run, app, pack_id, paused=False):
                                     "--pipe", pipe, "--headless-test"],
                                    stdout=log, stderr=subprocess.STDOUT, creationflags=FLAGS)
         try:
-            status = pipe_request(pipe, "status")
+            status = wait_for(lambda: settled_playback(partial(pipe_request, pipe)),
+                              "saved wallpaper restore", seconds=42)
             assert status["playerPid"] == process.pid and status["headless"], status
+            assert status["gameInputAvailable"], status
             assert status["packId"] == pack_id and status["paused"] == paused, status
             assert status["nativeWorkerPid"] > 0, status
             yield process, status
@@ -571,4 +579,5 @@ def main():
 
 
 if __name__ == "__main__":
+    use_ordinary_privileges()
     main()

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import ctypes as C
 from ctypes import wintypes as W
 import subprocess
+import sys
 import time
 import uuid
 
@@ -58,6 +59,53 @@ wait = api(KERNEL, "WaitForSingleObject", W.DWORD, W.HANDLE, W.DWORD)
 terminate = api(KERNEL, "TerminateProcess", W.BOOL, W.HANDLE, W.UINT)
 close = api(KERNEL, "CloseHandle", W.BOOL, W.HANDLE)
 exit_code = api(KERNEL, "GetExitCodeProcess", W.BOOL, W.HANDLE, C.POINTER(W.DWORD))
+
+
+def use_ordinary_privileges():
+    """Run installer QA under the same account with ordinary permissions."""
+    import win32api
+    import win32event
+    import win32process
+    import win32security as security
+
+    current = win32api.GetCurrentProcess()
+    token = security.OpenProcessToken(current, security.TOKEN_QUERY)
+    try:
+        if not security.GetTokenInformation(token, security.TokenElevation):
+            return
+    finally:
+        token.Close()
+    access = (security.TOKEN_QUERY | security.TOKEN_DUPLICATE |
+              security.TOKEN_ASSIGN_PRIMARY | security.TOKEN_ADJUST_DEFAULT)
+    token = security.OpenProcessToken(current, access)
+    try:
+        limited = security.CreateRestrictedToken(token, 0x5, [], [], [])  # LUA_TOKEN | DISABLE_MAX_PRIVILEGE
+    finally:
+        token.Close()
+    try:
+        user, _ = security.GetTokenInformation(limited, security.TokenUser)
+        system = security.CreateWellKnownSid(security.WinLocalSystemSid, None)
+        acl = security.ACL()
+        for sid in (user, system):
+            acl.AddAccessAllowedAce(security.ACL_REVISION, 0x10000000, sid)  # GENERIC_ALL
+        security.SetTokenInformation(limited, security.TokenOwner, user)
+        security.SetTokenInformation(limited, security.TokenDefaultDacl, acl)
+        medium = security.CreateWellKnownSid(67, None)  # WinMediumLabelSid
+        security.SetTokenInformation(limited, security.TokenIntegrityLevel, (medium, 0x20))
+        if security.GetTokenInformation(limited, security.TokenElevation):
+            raise RuntimeError("Windows did not create an ordinary token for installer QA")
+        command = subprocess.list2cmdline([sys.executable, *sys.orig_argv[1:]])
+        process, thread, _, _ = win32process.CreateProcessAsUser(
+            limited, sys.executable, command, None, None, False, 0, None, None, win32process.STARTUPINFO()
+        )
+    finally:
+        limited.Close()
+    try:
+        win32event.WaitForSingleObject(process, win32event.INFINITE)
+        raise SystemExit(win32process.GetExitCodeProcess(process))
+    finally:
+        process.Close()
+        thread.Close()
 
 
 def wait_for(callback, condition, seconds=12):

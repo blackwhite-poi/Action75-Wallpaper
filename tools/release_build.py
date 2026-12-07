@@ -1,4 +1,4 @@
-"""Build and verify a receipt for the three programs in a distribution."""
+"""Build and verify a receipt for the programs in a distribution."""
 
 import argparse
 import ctypes as c
@@ -10,13 +10,14 @@ import shutil
 import subprocess
 import tempfile
 
-from release_payload import MANAGER, PLAYER, ROOT, WORKER, digest, version
+from release_payload import GAME_INPUT, MANAGER, PLAYER, ROOT, WORKER, digest, version
 
 
 OUTPUTS = {
     MANAGER: Path("cargo/release") / MANAGER.name,
     PLAYER: Path("native") / PLAYER,
     WORKER: Path("native") / WORKER,
+    GAME_INPUT: Path("native") / GAME_INPUT,
 }
 
 
@@ -61,7 +62,7 @@ def validate_receipt(root, receipt, qa_id=None):
         raise ValueError("A test update build can only be packaged for its own QA identity")
     binaries = {relative: receipt.parent / path for relative, path in OUTPUTS.items()}
     if set(build["sha256"]) != {relative.as_posix() for relative in binaries}:
-        raise ValueError("Build receipt must cover the controller, player and worker")
+        raise ValueError("Build receipt must cover all distribution executables")
     for relative, binary in binaries.items():
         if not binary.is_file() or digest(binary) != build["sha256"][relative.as_posix()]:
             raise ValueError(f"Missing or mismatched build output: {binary}")

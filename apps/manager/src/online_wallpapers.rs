@@ -336,7 +336,6 @@ pub struct OnlineWallpapers {
     source: Option<Source>,
     error: Option<String>,
     worker: Option<mpsc::Receiver<Message>>,
-    resumed: Option<String>,
 }
 
 impl OnlineWallpapers {
@@ -350,7 +349,6 @@ impl OnlineWallpapers {
 
     pub fn close(&mut self) {
         self.visible = false;
-        self.resumed = None;
     }
 
     pub fn open(&mut self, root: &Path, ctx: &egui::Context) {
@@ -358,11 +356,6 @@ impl OnlineWallpapers {
         if self.entries.is_empty() && self.worker.is_none() {
             self.refresh(root, ctx);
         }
-    }
-
-    pub fn resume(&mut self, id: String, root: &Path, ctx: &egui::Context) {
-        self.resumed = Some(id);
-        self.open(root, ctx);
     }
 
     fn refresh(&mut self, root: &Path, ctx: &egui::Context) {
@@ -414,24 +407,6 @@ impl OnlineWallpapers {
                     break;
                 }
             }
-        }
-    }
-
-    pub fn take_resumed(&mut self, installed: &[Value]) -> Option<Package> {
-        let id = self.resumed.as_ref()?;
-        if let Some(entry) = self.entries.iter().find(|entry| entry.id == *id) {
-            self.resumed = None;
-            if in_library(installed, &entry.id) {
-                return None;
-            }
-            Some(self.package(entry))
-        } else {
-            if self.worker.is_none() {
-                self.resumed = None;
-                self.error
-                    .get_or_insert_with(|| "这款壁纸已从在线壁纸库下架".into());
-            }
-            None
         }
     }
 

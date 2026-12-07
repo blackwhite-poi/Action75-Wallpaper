@@ -244,7 +244,7 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
                 procs=own_processes(app,PLAYER)
                 return len(procs)==1 and procs[0].pid!=worker.pid
             wait_for(restored,"single restarted player",40)
-            status=call("status")
+            status=wait_for(lambda: qa.settled_playback(call), "saved wallpaper restore", 42)
             require(status["headless"] and status["paused"]==(not playing) and status["packId"]==pack_id and status["playerPid"]!=worker.pid,status)
             require(call("getPackSettings",id=pack_id)["values"]==values,"Parameter values changed")
             require(read(data/"app-settings.json").items()>=prefs.items(),"App preferences changed")
@@ -464,6 +464,8 @@ if __name__=="__main__":
     p.add_argument("--playing",action="store_true",help="Upgrade during playback and check input after restore")
     p.add_argument("--simulate-lock",action="store_true",help="Deny replacement of the QA manager to exercise installer rollback")
     args=p.parse_args()
+    if args.mode != "build":
+        qa.use_ordinary_privileges()
     if args.mode=="build":
         previous,current=upgrade_versions(args.from_version,args.to_version)
         prepare(args.work.resolve(),args.cargo,previous,current,args.wallpapers)

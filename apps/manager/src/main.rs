@@ -51,48 +51,17 @@ const NAVIGATION: [(u8, &str, Icon); 5] = [
     (3, "设置", Icon::Settings),
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum OrdinaryAction {
-    Import(folder_picker::Selection),
-    Update(String),
-    Online(String),
-}
-
-impl OrdinaryAction {
-    fn argument(&self) -> String {
-        match self {
-            Self::Import(folder_picker::Selection::Media) => "media".into(),
-            Self::Import(folder_picker::Selection::Zip) => "zip".into(),
-            Self::Import(folder_picker::Selection::Folder) => "folder".into(),
-            Self::Update(version) => format!("update:{version}"),
-            Self::Online(id) => format!("online:{id}"),
-        }
-    }
-
-    fn parse(value: &str) -> Option<Self> {
-        use folder_picker::Selection;
-        match value {
-            "media" => Some(Self::Import(Selection::Media)),
-            "zip" => Some(Self::Import(Selection::Zip)),
-            "folder" => Some(Self::Import(Selection::Folder)),
-            _ => match value.split_once(':')? {
-                ("update", version) => Some(Self::Update(version.to_owned())),
-                ("online", id) => Some(Self::Online(id.to_owned())),
-                _ => None,
-            },
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Restart {
     #[default]
     None,
     Graphics,
-    Ordinary(OrdinaryAction),
 }
 
 fn main() -> eframe::Result {
+    if let Some(code) = game_compat::legacy_recovery_mode() {
+        std::process::exit(code);
+    }
     if let Some(code) = core::update_install::helper_mode() {
         std::process::exit(code);
     }
@@ -104,13 +73,8 @@ fn main() -> eframe::Result {
     let mut open_settings = false;
     let mut ordinary_playback = None;
     let mut ordinary_launcher = false;
-    let mut ordinary_action = None;
-    let mut switch_error = None;
     let mut background = false;
     let mut toggle_startup = false;
-    let mut game_compatible = false;
-    let mut handoff_directory = None;
-    let mut handoff_token = None;
     let mut check = false;
     let mut screenshot: Option<PathBuf> = None;
     let mut initial_size = None;
@@ -143,13 +107,8 @@ fn main() -> eframe::Result {
             "--settings" => open_settings = true,
             "--ordinary-playback" => ordinary_playback = args.next(),
             "--ordinary-launcher" => ordinary_launcher = true,
-            "--ordinary-action" => ordinary_action = args.next(),
-            "--mode-switch-error" => switch_error = args.next(),
             "--background" => background = true,
             "--toggle-startup" => toggle_startup = true,
-            "--game-compatible" => game_compatible = true,
-            "--handoff" => handoff_directory = args.next().map(PathBuf::from),
-            "--handoff-token" => handoff_token = args.next(),
             "--updated-panel" => updated_panel = true,
             "--update-failed" => update_failed = true,
             "--check" => check = true,
@@ -162,8 +121,8 @@ fn main() -> eframe::Result {
             game_compat::open_panel(
                 &root,
                 open_settings,
+                background,
                 ordinary_playback.as_deref(),
-                ordinary_action.as_deref(),
                 |pid| single_instance::panel_ready(pid, &marker),
             )
         });
@@ -181,24 +140,26 @@ fn main() -> eframe::Result {
         println!("{result}");
         return Ok(());
     }
-    let handoff = game_compat::Handoff::from_args(handoff_directory, handoff_token)
-        .map_err(|e| eframe::Error::AppCreation(e.into()))?;
-    let mut prepared = if game_compatible {
-        if !game_compat::is_elevated().map_err(|e| eframe::Error::AppCreation(e.into()))? {
-            return game_compat::elevate_and_wait(&root)
-                .map_err(|e| eframe::Error::AppCreation(e.into()));
+    if game_compat::is_elevated().map_err(|e| eframe::Error::AppCreation(e.into()))? {
+        if let Err(error) = game_compat::reopen(&root, open_settings, background) {
+            use windows::{
+                Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW},
+                core::{HSTRING, w},
+            };
+            core::storage::log(&root, "ERROR", &format!("无法启动普通权限控制台，{error}"));
+            let message = HSTRING::from(format!(
+                "Action75 Wallpaper 需要普通权限的 Windows 桌面。请从开始菜单正常打开。\n\n{error}"
+            ));
+            unsafe {
+                MessageBoxW(None, &message, w!("Action75 Wallpaper"), MB_OK | MB_ICONWARNING);
+            }
         }
-        Some(
-            game_compat::prepare(&root, handoff)
-                .map_err(|e| eframe::Error::AppCreation(e.into()))?,
-        )
-    } else {
-        None
-    };
+        return Ok(());
+    }
     core::storage::bootstrap(&root).map_err(|e| eframe::Error::AppCreation(e.into()))?;
     core::storage::log(&root, "INFO", "管理界面启动");
     if background
-        && !game_compatible
+        && ordinary_playback.is_none()
         && matches!(
             startup::update(&root, StartupAction::Inspect),
             Ok(StartupState {
@@ -214,11 +175,14 @@ fn main() -> eframe::Result {
         );
         return Ok(());
     }
-    if background && !game_compatible && core::storage::Preferences::load(&root).setup_complete {
-        core::start_player(&root).map_err(|e| eframe::Error::AppCreation(e.into()))?;
-        return Ok(());
+    if background && core::storage::Preferences::load(&root).setup_complete {
+        let result = match ordinary_playback {
+            Some(playback) => game_compat::restore_playback(&root, &playback),
+            None => core::start_player(&root),
+        };
+        return result.map_err(|e| eframe::Error::AppCreation(e.into()));
     }
-    let Some(instance) = single_instance::acquire(&root, game_compatible)
+    let Some(instance) = single_instance::acquire(&root)
         .map_err(|e| eframe::Error::AppCreation(e.into()))?
     else {
         return Ok(());
@@ -280,24 +244,6 @@ fn main() -> eframe::Result {
                 .updates
                 .fail("更新安装失败，已重新打开控制台。".into());
         }
-        if let Some(error) = &switch_error {
-            manager.permission_failure(
-                ordinary_action.as_deref().and_then(OrdinaryAction::parse),
-                error.clone(),
-            );
-        } else if !manager.administrator
-            && let Some(action) = ordinary_action.as_deref().and_then(OrdinaryAction::parse)
-        {
-            match action {
-                OrdinaryAction::Import(kind) => manager.wallpaper_import.choose(kind),
-                OrdinaryAction::Update(version) => manager.updates.resume(version),
-                OrdinaryAction::Online(id) => {
-                    manager
-                        .online_wallpapers
-                        .resume(id, &manager.root, &cc.egui_ctx)
-                }
-            }
-        }
         manager.started_gpu_preference = gpu_preference;
         manager.controller_renderer = renderer;
         manager.restart_on_exit = Rc::clone(&restart_on_exit);
@@ -324,11 +270,6 @@ fn main() -> eframe::Result {
         }
         manager.screenshot = screenshot.take();
         manager.exit_after_screenshot = exit_after_screenshot;
-        if let Some(prepared) = prepared.take() {
-            prepared
-                .ready()
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
-        }
         Ok(Box::new(manager))
     };
     // Apply the hook to each launch option after cloning.
@@ -367,37 +308,9 @@ fn main() -> eframe::Result {
     if restart != Restart::None {
         // Release the normal instance lock before the replacement starts.
         drop(instance);
-        let mut switch_error = None;
-        let settings = matches!(
-            &restart,
-            Restart::Graphics | Restart::Ordinary(OrdinaryAction::Update(_))
-        );
-        if let Restart::Ordinary(action) = &restart {
-            let switched = game_compat::reopen(&root, settings, &action.argument());
-            match switched {
-                Ok(()) => return Ok(()),
-                Err(error) => {
-                    let message = format!("无法关闭管理员模式，{error}");
-                    core::storage::log(&root, "ERROR", &message);
-                    switch_error = Some(message);
-                }
-            }
-        }
-        let result = std::env::current_exe().and_then(|exe| {
+            let result = std::env::current_exe().and_then(|exe| {
             let mut command = Command::new(exe);
-            command.arg("--root").arg(&root);
-            if settings {
-                command.arg("--settings");
-            }
-            if game_compatible {
-                command.arg("--game-compatible");
-            }
-            if let Some(error) = switch_error {
-                command.arg("--mode-switch-error").arg(error);
-                if let Restart::Ordinary(action) = &restart {
-                    command.arg("--ordinary-action").arg(action.argument());
-                }
-            }
+            command.arg("--root").arg(&root).arg("--settings");
             command.spawn()
         });
         if let Err(error) = result {
@@ -519,7 +432,7 @@ struct Manager {
     calibration: calibration_ui::Controller,
     closing: bool,
     compat: Option<mpsc::Receiver<Result<(), String>>>,
-    compat_replaced: bool,
+    legacy_recovery: Option<mpsc::Receiver<Result<(), String>>>,
     selecting: bool,
     tab: u8,
     error: String,
@@ -563,8 +476,6 @@ struct Manager {
     graphics_scan_needed: bool,
     restart_pending: bool,
     restart_on_exit: Rc<RefCell<Restart>>,
-    administrator: bool,
-    ordinary_prompt: Option<OrdinaryAction>,
     controller_renderer: String,
     diagnostics_copied: Option<Instant>,
     updates: update_ui::Updates,
@@ -708,8 +619,7 @@ impl Manager {
         let (tx, rx) = core::worker(root.clone(), cc.egui_ctx.clone());
         let _ = tx.send(if updated_panel { Job::Full } else { Job::Start });
         let mut manager = Self::with_channels(root, tx, rx);
-        manager.administrator = game_compat::is_elevated().unwrap_or(false);
-        manager.updates.enable(&manager.root, manager.administrator);
+        manager.updates.enable(&manager.root);
         manager.window_frame = window_frame::WindowFrame::attach(cc);
         if manager.window_frame.is_none() {
             cc.egui_ctx
@@ -760,8 +670,6 @@ impl Manager {
             graphics_scan_needed: true,
             restart_pending: false,
             restart_on_exit: Rc::new(RefCell::new(Restart::None)),
-            administrator: false,
-            ordinary_prompt: None,
             controller_renderer: String::new(),
             diagnostics_copied: None,
             updates: update_ui::Updates::default(),
@@ -791,8 +699,8 @@ impl Manager {
             calibration,
             closing: false,
             compat: None,
-            compat_replaced: false,
-            selecting: false,
+            legacy_recovery: None,
+                    selecting: false,
             tab: 0,
             error: String::new(),
             message: String::new(),
@@ -808,7 +716,7 @@ impl Manager {
         }
     }
     fn send(&mut self, v: Value) {
-        if self.calibration.has_session() || self.compat.is_some() {
+        if self.calibration.has_session() {
             return;
         }
         self.error.clear();
@@ -889,7 +797,7 @@ impl Manager {
         }
     }
     fn open_profile(&mut self, id: String, activate: bool) {
-        if activate && (self.calibration.has_session() || self.compat.is_some()) {
+        if activate && (self.calibration.has_session()) {
             return;
         }
         let selection = self.profile.select(id.clone());
@@ -1373,8 +1281,7 @@ impl Manager {
                 ui.add_space(if compact { 32. } else { 51. });
                 ui.spacing_mut().item_spacing.y = if compact { 7. } else { 17. };
                 for (tab, name, icon) in NAVIGATION {
-                    let enabled =
-                        (!calibrating || tab == 1) && self.compat.is_none() && !self.migrating;
+                    let enabled = (!calibrating || tab == 1) && !self.migrating;
                     if ui_chrome::navigation(ui, name, icon, self.tab == tab, enabled, item_height)
                         .clicked()
                     {
@@ -1533,11 +1440,7 @@ impl Manager {
                 ui.set_clip_rect(visible.intersect(host.clip_rect()));
                 ui.set_width(body.width());
                 ui.multiply_opacity(progress);
-                if !opened
-                    || self.calibration.has_session()
-                    || self.compat.is_some()
-                    || self.migrating
-                {
+                if !opened || self.calibration.has_session() || self.migrating {
                     ui.disable();
                 }
                 self.inspector_body(&mut ui, body);
@@ -1720,7 +1623,6 @@ impl Manager {
         self.deleting
             || self.migrating
             || self.calibration.has_session()
-            || self.compat.is_some()
             || self.profile_recovery_pending
     }
 
@@ -1773,18 +1675,14 @@ impl Manager {
             {
                 self.online_wallpapers.open(&self.root, ui.ctx());
             }
-            if self.wallpaper_import.button(
+            self.wallpaper_import.button(
                 ui,
                 self.setup_complete
                     && !self.deleting
                     && !self.migrating
-                    && self.compat.is_none()
                     && self.folder_request.is_none()
                     && !self.restart_pending,
-                self.administrator,
-            ) {
-                self.ordinary_prompt = Some(OrdinaryAction::Import(folder_picker::Selection::Zip));
-            }
+            );
         });
     }
 
@@ -1796,11 +1694,7 @@ impl Manager {
                 .online_wallpapers
                 .show(ui, &self.root, &self.packs, enabled)
             {
-                if self.administrator {
-                    self.ordinary_prompt = Some(OrdinaryAction::Online(item.id));
-                } else {
-                    self.wallpaper_import.online(&self.root, ui.ctx(), item);
-                }
+                self.wallpaper_import.online(&self.root, ui.ctx(), item);
             }
             return;
         }
@@ -2308,6 +2202,7 @@ impl Manager {
     fn can_install_update(&self) -> bool {
         !self.wallpaper_selection_blocked()
             && !self.wallpaper_import.busy()
+            && self.legacy_recovery.is_none()
             && !self.restart_pending
             && !self.gpu_save_pending
             && !self.startup_pending
@@ -2318,88 +2213,6 @@ impl Manager {
             && !self.profile.writing()
             && !self.profile.dirty()
             && self.folder_request.is_none()
-    }
-
-    fn confirm_ordinary_mode(&mut self, ctx: &egui::Context) {
-        let Some(mut action) = self.ordinary_prompt.take() else {
-            return;
-        };
-        let (text, confirm_label) = match &action {
-            OrdinaryAction::Import(_) => ("管理员模式下不允许导入壁纸", "继续导入"),
-            OrdinaryAction::Update(_) => ("管理员模式下不允许安装更新", "继续更新"),
-            OrdinaryAction::Online(_) => ("管理员模式下不允许下载壁纸", "继续下载"),
-        };
-        let ready = self.can_install_update();
-        let frame = egui::Frame::popup(&ctx.style()).inner_margin(20);
-        let modal = egui::Modal::new("ordinary-mode".into())
-            .frame(frame)
-            .show(ctx, |ui| {
-                ui.set_width(400.);
-                ui.horizontal_top(|ui| {
-                    let (icon, _) = ui.allocate_exact_size(vec2(26., 26.), Sense::hover());
-                    ui_chrome::paint_icon(
-                        ui,
-                        Icon::Shield,
-                        icon.center(),
-                        24.,
-                        ui.visuals().weak_text_color(),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(text).font(ui_style::display_font(20.)));
-                        ui.add_space(3.);
-                        ui.weak("继续后将关闭管理员模式。壁纸会短暂停止，然后恢复。");
-                    });
-                });
-                ui.add_space(14.);
-                if let OrdinaryAction::Import(kind) = &mut action {
-                    use folder_picker::Selection;
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(kind, Selection::Zip, "ZIP 压缩包");
-                        ui.selectable_value(kind, Selection::Folder, "壁纸文件夹");
-                        ui.selectable_value(kind, Selection::Media, "视频或图片");
-                    });
-                    ui.add_space(8.);
-                }
-                ui.separator();
-                ui.add_space(8.);
-                ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = vec2(11., 6.);
-                    let confirm = egui::Button::new(confirm_label)
-                        .min_size(vec2(130., 34.))
-                        .fill(ui.visuals().selection.bg_fill);
-                    let confirm = ui.add_enabled(ready, confirm).clicked();
-                    let cancel = ui
-                        .add(egui::Button::new("取消").min_size(vec2(68., 34.)))
-                        .clicked();
-                    (confirm, cancel)
-                })
-                .inner
-            });
-        let (confirm, cancel) = modal.inner;
-        if confirm {
-            match game_compat::check_ordinary_desktop() {
-                Ok(()) => {
-                    self.restart_on_exit.replace(Restart::Ordinary(action));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                Err(error) => {
-                    self.permission_failure(Some(action), format!("无法关闭管理员模式，{error}"))
-                }
-            }
-        } else if !cancel && !modal.should_close() {
-            self.ordinary_prompt = Some(action);
-        }
-    }
-
-    fn permission_failure(&mut self, action: Option<OrdinaryAction>, error: String) {
-        core::storage::log(&self.root, "WARN", &error);
-        let message = "无法以普通权限重新打开软件。请从开始菜单打开后重试。";
-        match action {
-            Some(OrdinaryAction::Update(version)) => {
-                self.updates.permission_failure(message.into(), version)
-            }
-            _ => self.error = message.into(),
-        }
     }
 
     fn diagnostics_setting(&mut self, ui: &mut egui::Ui) {
@@ -2443,9 +2256,7 @@ impl Manager {
         });
         let ready = self.can_install_update();
         setting_row(ui, "版本更新", |ui, _| {
-            if let Some(version) = self.updates.row(ui, ready) {
-                self.ordinary_prompt = Some(OrdinaryAction::Update(version));
-            }
+            self.updates.row(ui, ready);
         });
     }
 
@@ -2587,8 +2398,7 @@ impl Manager {
                     let can_restart = !self.gpu_save_pending
                         && !self.selecting
                         && self.profile_save_error.is_none()
-                        && self.queued_wallpaper.is_none()
-                        && self.compat.is_none();
+                        && self.queued_wallpaper.is_none();
                     if ui
                         .add_enabled(can_restart, egui::Button::new("立即重启"))
                         .clicked()
@@ -2934,70 +2744,93 @@ impl Manager {
         self.calibration.show_page(ui, &self.status, &self.monitors);
     }
     fn can_game_compat(&self) -> bool {
-        !self.wallpaper_selection_blocked()
-            && !self.wallpaper_import.busy()
-            && !self.restart_pending
-            && !self.gpu_save_pending
-            && !self.startup_pending
-            && self.folder_request.is_none()
-            && self.exclusive.pending.is_none()
-            && !self.selecting
-            && self.queued_wallpaper.is_none()
-            && self.pending.is_none()
-            && !self.profile.writing()
-            && !self.profile.dirty()
-            && self.status["inputElevated"] != true
+        self.compat.is_none()
+            && self.status["gameInputSupported"] == true
+            && self.status["gameInputPending"] != true
+            && (self.status["gameInputActive"] == true || self.status["gameInputAvailable"] != false)
     }
     fn poll_game_compat(&mut self, ctx: &egui::Context) {
-        if self.compat_replaced {
-            return;
-        }
         let result = match self.compat.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(result)) => result,
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                Err("切换管理员模式失败，请重试".into())
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err("游戏输入操作中断，请重试".into()),
+            _ => {
+                if self.status["gameInputPending"] == true {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+                return;
             }
-            _ => return,
         };
-        match result {
-            Ok(()) => {
-                self.compat_replaced = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            Err(error) => {
-                self.compat = None;
-                self.error = error;
-            }
+        self.compat = None;
+        self.last_poll = Instant::now() - Duration::from_secs(4);
+        if let Err(error) = result {
+            self.error = error;
         }
     }
-    fn protect_game_compat_close(&self, ctx: &egui::Context) {
-        if self.compat.is_some()
-            && !self.compat_replaced
-            && ctx.input(|i| i.viewport().close_requested())
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+
+    fn needs_legacy_recovery(&self) -> bool {
+        self.connection_error
+            .contains(core::pipe_client::PLAYER_ACCESS_DENIED)
+    }
+
+    fn poll_legacy_recovery(&mut self) {
+        let result = match self.legacy_recovery.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(result)) => result,
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Err("播放器恢复操作中断，请重试".into()),
+            _ => return,
+        };
+        self.legacy_recovery = None;
+        match result {
+            Ok(()) => {
+                // A catalog refresh may have been queued while Windows was
+                // waiting for consent. Queue start behind it either way.
+                if self.tx.send(Job::Start).is_ok() {
+                    self.catalog_loading = true;
+                } else {
+                    self.error = "无法启动播放器，请重新打开软件后重试".into();
+                }
+            }
+            Err(error) => self.error = error,
         }
     }
     fn devices_page(&mut self, ui: &mut egui::Ui) {
-        if self.compat.is_some() {
-            ui.disable();
-        }
         ui.set_max_width(760.);
         ui.label(RichText::new("设备与输出").font(ui_style::display_font(32.)));
         ui.add_space(20.);
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 4.;
-            if game_compat::button(ui, self.can_game_compat()).clicked() {
-                self.error.clear();
-                self.compat = Some(game_compat::begin(self.root.clone(), ui.ctx().clone()));
-            }
-            ui.label(
-                RichText::new("游戏中看不到按键特效时，可尝试开启。")
-                    .small()
-                    .weak(),
-            );
-            if self.compat.is_some() {
-                ui.spinner();
+            let active = self.status["gameInputActive"] == true;
+            let label = if active {
+                "关闭游戏输入兼容"
+            } else {
+                "开启游戏输入兼容"
+            };
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.can_game_compat(), egui::Button::new(label)).clicked() {
+                    self.error.clear();
+                    self.compat = Some(game_compat::begin(
+                        self.root.clone(), ui.ctx().clone(), !active,
+                    ));
+                }
+                if self.compat.is_some() || self.status["gameInputPending"] == true {
+                    ui.spinner();
+                } else if active {
+                    ui.weak("已开启");
+                }
+            });
+            let hint = if active {
+                "管理员游戏中的 Action75 按键可触发特效。"
+            } else if self.status["gameInputSupported"] == false {
+                "此功能适用于 Action75 键盘。"
+            } else if self.status["gameInputAvailable"] == false {
+                "当前副本缺少内置的游戏输入组件，请更新软件。"
+            } else {
+                "游戏中没有按键特效时，可开启并确认 Windows 授权。"
+            };
+            ui.label(RichText::new(hint).small().weak());
+            if self.compat.is_none()
+                && let Some(error) = game_compat::input_error(&self.status)
+            {
+                ui.weak(error);
             }
             ui.add_space(14.);
 
@@ -3118,6 +2951,7 @@ impl eframe::App for Manager {
             return;
         }
         self.events(ctx);
+        self.poll_legacy_recovery();
         if *self.restart_on_exit.borrow() != Restart::None {
             return;
         }
@@ -3131,13 +2965,6 @@ impl eframe::App for Manager {
         }
         self.poll_folder();
         self.online_wallpapers.poll(ctx);
-        if !self.administrator
-            && self.setup_complete
-            && self.can_install_update()
-            && let Some(item) = self.online_wallpapers.take_resumed(&self.packs)
-        {
-            self.wallpaper_import.online(&self.root, ctx, item);
-        }
         if let Some(receipt) = self.wallpaper_import.poll(&self.root, ctx) {
             if receipt.updated {
                 self.previews.forget(&receipt.id);
@@ -3158,7 +2985,6 @@ impl eframe::App for Manager {
             self.error = "请等待目录迁移完成".into();
         }
         self.poll_game_compat(ctx);
-        self.protect_game_compat_close(ctx);
         self.calibration.poll(ctx);
         if self.calibration.take_close_cancelled() {
             self.closing = false;
@@ -3252,14 +3078,13 @@ impl eframe::App for Manager {
         if self.updates.has_update() && self.tab != 3 {
             egui::TopBottomPanel::bottom("available_update").show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(version) = self.updates.row(ui, ready) {
-                        self.ordinary_prompt = Some(OrdinaryAction::Update(version));
-                    }
+                    self.updates.row(ui, ready);
                 });
             });
         }
         if !self.error.is_empty()
             || !self.connection_error.is_empty()
+            || self.legacy_recovery.is_some()
             || self.profile_save_error.is_some()
             || self.profile_recovery.is_some()
         {
@@ -3277,6 +3102,27 @@ impl eframe::App for Manager {
                     };
                     if !error.is_empty() {
                         ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    if self.legacy_recovery.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.weak("正在恢复普通权限播放…");
+                        });
+                    } else if self.needs_legacy_recovery() {
+                        ui.weak("如果旧版播放器以管理员权限运行，可以授权将它关闭并恢复播放。");
+                        if ui
+                            .add_enabled(
+                                self.can_install_update() && !self.catalog_loading,
+                                egui::Button::new("恢复普通权限播放"),
+                            )
+                            .clicked()
+                        {
+                            self.error.clear();
+                            self.legacy_recovery = Some(game_compat::begin_legacy_recovery(
+                                self.root.clone(),
+                                ctx.clone(),
+                            ));
+                        }
                     }
                     if let Some(error) = &self.profile_save_error {
                         ui.colored_label(
@@ -3313,17 +3159,6 @@ impl eframe::App for Manager {
                         });
                     }
                     let _ = self.profile_recovery_button(ui);
-                    if self.connection_error.contains("（5）")
-                        && ui
-                            .add_enabled(
-                                self.can_game_compat(),
-                                egui::Button::new("重新连接管理员播放器"),
-                            )
-                            .clicked()
-                    {
-                        self.error.clear();
-                        self.compat = Some(game_compat::begin(self.root.clone(), ui.ctx().clone()));
-                    }
                 });
         }
         let changed = std::mem::replace(&mut self.last_tab, self.tab) != self.tab;
@@ -3373,7 +3208,6 @@ impl eframe::App for Manager {
         self.calibration.show_viewport(ctx);
         self.wallpaper_import.open_picker(frame, ctx);
         self.wallpaper_import.confirm(ctx);
-        self.confirm_ordinary_mode(ctx);
         self.updates.show_failure(ctx);
         self.updates.protect_handoff(ctx);
         self.confirm_delete(ctx);
@@ -3384,8 +3218,8 @@ impl eframe::App for Manager {
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         self.calibration.shutdown();
-        if self.compat_replaced || *self.restart_on_exit.borrow() == Restart::Graphics {
-            // The handoff or restart has already settled the profile writes.
+        if *self.restart_on_exit.borrow() == Restart::Graphics {
+            // The graphics restart has already settled the profile writes.
             let _ = self.tx.send(Job::Quit);
             return;
         }
@@ -3785,168 +3619,59 @@ mod manager_tests {
         }
     }
     #[test]
-    fn pending_admin_handoff_blocks_native_close_until_ready_or_failure() {
+    fn game_compat_stays_available_without_handing_off_the_manager() {
         let (mut m, _, _) = fixture();
-        let (_tx, rx) = mpsc::channel();
-        m.compat = Some(rx);
-        let ctx = egui::Context::default();
-        for (pending, replaced, blocked) in [
-            (true, false, true),
-            (true, true, false),
-            (false, false, false),
-        ] {
-            if !pending {
-                m.compat = None;
-            }
-            m.compat_replaced = replaced;
-            let mut input = egui::RawInput::default();
-            input
-                .viewports
-                .get_mut(&egui::ViewportId::ROOT)
-                .unwrap()
-                .events
-                .push(egui::ViewportEvent::Close);
-            let output = ctx.run(input, |ctx| m.protect_game_compat_close(ctx));
-            assert_eq!(
-                output.viewport_output[&egui::ViewportId::ROOT]
-                    .commands
-                    .iter()
-                    .any(|c| matches!(c, egui::ViewportCommand::CancelClose)),
-                blocked
-            );
-        }
-    }
-    #[test]
-    fn game_compat_waits_until_calibration_and_settings_are_clean() {
-        let (mut m, _, _) = fixture();
-        m.status = json!({"inputElevated":false});
+        m.status = json!({"gameInputSupported":true,"gameInputActive":true});
         assert!(m.can_game_compat());
-        m.pending = Some(Instant::now());
+        assert!(m.can_install_update());
+        assert!(!m.wallpaper_selection_blocked());
+        m.status["gameInputPending"] = json!(true);
         assert!(!m.can_game_compat());
-        m.pending = None;
-        m.exclusive.pending = Some(1);
+        assert!(m.can_install_update());
+    }
+    #[test]
+    fn bundled_input_component_is_required_only_to_enable_compatibility() {
+        let (mut m, _, _) = fixture();
+        m.status = json!({"gameInputSupported":true,"gameInputAvailable":false});
         assert!(!m.can_game_compat());
-        m.exclusive.pending = None;
-        m.calibration.test_set_active(true);
-        assert!(!m.can_game_compat());
-        m.calibration.test_set_active(false);
-        let selection = m.profile.select("a".into());
-        m.profile.load("a", selection, bundle("a", 50));
-        m.profile.values.insert("any".into(), json!(60));
-        assert!(!m.can_game_compat());
-        m.profile.values.insert("any".into(), json!(50));
+        m.status["gameInputActive"] = json!(true);
         assert!(m.can_game_compat());
-        m.profile.begin_write();
-        assert!(!m.can_game_compat());
     }
     #[test]
-    fn game_compat_waits_for_mutating_background_operations_and_folder_picker() {
+    fn interrupted_game_compat_can_be_retried() {
         let (mut m, _, _) = fixture();
-        assert!(m.can_game_compat());
-        let operations: [fn(&mut Manager, bool); 5] = [
-            |m, value| m.migrating = value,
-            |m, value| m.deleting = value,
-            |m, value| m.restart_pending = value,
-            |m, value| m.gpu_save_pending = value,
-            |m, value| m.startup_pending = value,
-        ];
-        for operation in operations {
-            operation(&mut m, true);
-            assert!(!m.can_game_compat());
-            operation(&mut m, false);
-            assert!(m.can_game_compat());
-        }
-        let (_send, receive) = mpsc::channel();
-        m.folder_request = Some((DirectoryField::Wallpapers, receive));
-        assert!(!m.can_game_compat());
-        m.folder_request = None;
-        m.queued_wallpaper = Some("wallpaper".into());
-        assert!(!m.can_game_compat());
-    }
-    #[test]
-    fn starting_import_blocks_game_compat_before_opening_the_native_picker() {
-        let (mut m, _, _) = fixture();
-        let ctx = egui::Context::default();
-        let mut frame = |events| {
-            ctx.run(
-                egui::RawInput {
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| m.wallpaper_import.button(ui, true, false));
-                },
-            )
-        };
-        for label in ["导入", "视频或图片"] {
-            let output = frame(vec![]);
-            let position = output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.text() == label => {
-                        Some(text.pos + text.galley.rect.center().to_vec2())
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            frame(vec![egui::Event::PointerMoved(position)]);
-            for pressed in [true, false] {
-                frame(vec![egui::Event::PointerButton {
-                    pos: position,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: egui::Modifiers::NONE,
-                }]);
-            }
-        }
-        assert!(m.wallpaper_import.busy());
-        assert!(!m.can_game_compat());
-    }
-    #[test]
-    fn interrupted_game_compat_releases_the_close_and_navigation_lock() {
-        let (mut m, _, _) = fixture();
+        m.status = json!({"gameInputSupported":true});
         let (send, receive) = mpsc::channel();
         m.compat = Some(receive);
         let ctx = egui::Context::default();
         m.poll_game_compat(&ctx);
-        assert!(
-            m.compat.is_some(),
-            "an empty channel still owns the handoff"
-        );
         assert!(!m.can_game_compat());
         drop(send);
         m.poll_game_compat(&ctx);
-        assert!(m.compat.is_none());
-        assert!(!m.compat_replaced);
         assert!(m.can_game_compat());
-        assert!(m.error.contains("切换管理员模式失败"));
-        let mut input = egui::RawInput::default();
-        input
-            .viewports
-            .get_mut(&egui::ViewportId::ROOT)
-            .unwrap()
-            .events
-            .push(egui::ViewportEvent::Close);
-        let output = ctx.run(input, |ctx| m.protect_game_compat_close(ctx));
-        assert!(
-            !output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .iter()
-                .any(|command| matches!(command, egui::ViewportCommand::CancelClose))
-        );
+        assert!(m.error.contains("游戏输入操作中断"));
     }
     #[test]
-    fn completed_admin_handoff_never_replays_cached_profile_on_exit() {
+    fn legacy_recovery_is_offered_for_access_denied_and_only_restarts_after_success() {
         let (mut m, _, jobs) = fixture();
-        let selection = m.profile.select("a".into());
-        m.profile.load("a", selection, bundle("a", 50));
-        m.profile.values.insert("any".into(), json!(60));
-        m.compat_replaced = true;
-        eframe::App::on_exit(&mut m, None);
-        assert!(matches!(jobs.try_recv().unwrap(), Job::Quit));
+        m.connection_error = "播放器响应超时".into();
+        assert!(!m.needs_legacy_recovery());
+        m.connection_error = core::pipe_client::PLAYER_ACCESS_DENIED.into();
+        assert!(m.needs_legacy_recovery());
+
+        let (send, receive) = mpsc::channel();
+        m.legacy_recovery = Some(receive);
+        assert!(!m.can_install_update());
+        send.send(Err("已取消管理员授权".into())).unwrap();
+        m.poll_legacy_recovery();
         assert!(jobs.try_recv().is_err());
+        assert_eq!(m.error, "已取消管理员授权");
+
+        let (send, receive) = mpsc::channel();
+        m.legacy_recovery = Some(receive);
+        send.send(Ok(())).unwrap();
+        m.poll_legacy_recovery();
+        assert!(matches!(jobs.try_recv().unwrap(), Job::Start));
     }
     fn bundle(id: &str, value: i32) -> core::pack_model::Bundle {
         serde_json::from_value(json!({"packId":id,"schema":{"version":1,"groups":[]},"values":{"any":value},"revision":value})).unwrap()
@@ -4879,17 +4604,4 @@ fn primary_display_has_double_scale() -> bool {
     let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let (mut x, mut y) = (0, 0);
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok() && x == 2 * 96
-}
-#[test]
-fn ordinary_relaunch_preserves_the_requested_operation() {
-    for action in [
-        OrdinaryAction::Import(folder_picker::Selection::Zip),
-        OrdinaryAction::Import(folder_picker::Selection::Media),
-        OrdinaryAction::Import(folder_picker::Selection::Folder),
-        OrdinaryAction::Update("0.4.4".into()),
-        OrdinaryAction::Online("meniscus-ferrofluid-v1".into()),
-    ] {
-        assert_eq!(OrdinaryAction::parse(&action.argument()), Some(action));
-    }
-    assert_eq!(OrdinaryAction::parse("unrecognized"), None);
 }

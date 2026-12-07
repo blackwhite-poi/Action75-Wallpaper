@@ -77,6 +77,7 @@ struct Instance {
 void * __cdecl createInstance(const A75Create12 *c) noexcept {
   try {
     if (!c || c->size < sizeof(*c) || !c->device || !c->pack_dir) return nullptr;
+    action75::InitTrace12 trace(c);
     return new Instance(*c);
   } catch (...) { return nullptr; }
 }
@@ -99,9 +100,10 @@ int32_t __cdecl hitTest(void *ptr,float x,float y,uint32_t w,uint32_t h) noexcep
   const auto &s = *static_cast<const Instance *>(ptr);
   return !s.paused && (s.drag || s.scene.covers({x,y},w,h));
 }
-const A75Wallpaper12 api{sizeof(A75Wallpaper12),ACTION75_WALLPAPER_ABI12,createInstance,onEvent,render,destroy,hitTest};
+const auto api = action75::withInitTrace12(
+    {sizeof(A75Wallpaper12), ACTION75_WALLPAPER_ABI12, createInstance, onEvent, render, destroy, hitTest});
 }
 
 extern "C" const A75Wallpaper12 *__cdecl Action75GetWallpaper12(uint32_t abi) {
-  return abi == ACTION75_WALLPAPER_ABI12 ? &api : nullptr;
+  return abi == ACTION75_WALLPAPER_ABI12 ? &api.api : nullptr;
 }

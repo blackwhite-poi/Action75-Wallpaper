@@ -25,6 +25,7 @@ set(surface_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${surface_shader_dir}")
 
 add_library(action75_surface_gpu STATIC Gpu.cpp)
+target_include_directories(action75_surface_gpu PRIVATE "${ACTION75_SURFACE_SDK}")
 target_compile_features(action75_surface_gpu PUBLIC cxx_std_17)
 target_compile_definitions(action75_surface_gpu PUBLIC WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(action75_surface_gpu PUBLIC /utf-8)

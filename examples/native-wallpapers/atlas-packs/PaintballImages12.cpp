@@ -14,6 +14,7 @@ PaintballImageUploads::PaintballImageUploads(ID3D12Device* device, ID3D12Command
     : device_(device), queue_(queue), type_(queue->GetDesc().Type) {}
 
 ComPtr<ID3D12Resource> PaintballImageUploads::loadDds(const std::filesystem::path& file) {
+  action75::InitTrace12::Phase trace(A75_INIT12_UPLOAD_PREPARE);
   std::ifstream input(file, std::ios::binary);
   std::array<uint32_t, 32> header{};
   input.read(reinterpret_cast<char*>(header.data()), sizeof(header));
@@ -92,7 +93,10 @@ void PaintballImageUploads::submit() {
   ID3D12CommandList* lists[]{commands_.Get()};
   queue_->ExecuteCommandLists(1, lists);
   check(queue_->Signal(fence_.Get(), ++fenceValue_), "Signal Paintball image copies");
-  check(fence_->SetEventOnCompletion(fenceValue_, nullptr), "Wait for Paintball image copies");
+  {
+    action75::InitTrace12::Phase trace(A75_INIT12_GPU_WAIT);
+    check(fence_->SetEventOnCompletion(fenceValue_, nullptr), "Wait for Paintball image copies");
+  }
   check(device_->GetDeviceRemovedReason(), "Complete Paintball image copies");
   check(allocator_->Reset(), "Reuse Paintball image copy allocator");
   check(commands_->Reset(allocator_.Get(), nullptr), "Reuse Paintball image copy list");

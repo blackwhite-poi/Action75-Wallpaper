@@ -77,7 +77,8 @@ int wmain(int argc, wchar_t **argv) {
                      error))
     return fail(11);
   if (session.render(out.Get(), 2, delay, error) || session.active() ||
-      error.find("timed out") == std::string::npos)
+      error.find("timed out") == std::string::npos ||
+      error.find("last_phase=PluginRender") == std::string::npos)
     return fail(12);
   if (!session.start(device.Get(), dll.parent_path(), dll.filename(), 32, 16, "{\"exit\":true}",
                      error))
@@ -85,6 +86,14 @@ int wmain(int argc, wchar_t **argv) {
   if (session.render(out.Get(), 3, delay, error) || session.active() ||
       error.find("exited (83)") == std::string::npos)
     return fail(14);
+
+  if (session.start(device.Get(), dll.parent_path(), dll.filename(), 32, 16,
+                    "{\"hangInitialize\":true}", error) ||
+      error.find("operation=Initialize") == std::string::npos ||
+      error.find("last_phase=PluginCreate") == std::string::npos ||
+      error.find("LoadDll:") == std::string::npos)
+    return fail(18);
+  std::cout << error << '\n';
 
   namespace fs = std::filesystem;
   const auto root = fs::temp_directory_path() /

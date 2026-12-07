@@ -288,7 +288,7 @@ RawKeyboard::Devices RawKeyboard::enumerate(const std::string& group) {
     return devices;
 }
 
-bool RawKeyboard::attach(HWND window) {
+bool RawKeyboard::attach(HWND window, bool requireConsumerControl) {
     if (!window) { error_ = "Raw Input requires a window"; return false; }
     detach();
     const RAWINPUTDEVICE devices[] = {
@@ -296,7 +296,7 @@ bool RawKeyboard::attach(HWND window) {
         {0x0C, 0x01, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY, window},
     };
     if (!RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE)) &&
-        !RegisterRawInputDevices(devices, 1, sizeof(RAWINPUTDEVICE))) {
+        (requireConsumerControl || !RegisterRawInputDevices(devices, 1, sizeof(RAWINPUTDEVICE)))) {
         error_ = "RegisterRawInputDevices failed: " + std::to_string(GetLastError());
         return false;
     }
@@ -360,7 +360,7 @@ void RawKeyboard::emit(const KeyMapping& key, bool down) {
     callback_({key.code, key.usage, down, key.x, key.y, static_cast<std::uint64_t>(now.QuadPart)});
 }
 
-void RawKeyboard::releaseAll() {
+void RawKeyboard::releaseAll(bool emitReleases) {
     if (altTimer_) KillTimer(window_, AltReleaseTimer);
     altTimer_ = false;
     shortcutStarts_ = {};
@@ -368,7 +368,15 @@ void RawKeyboard::releaseAll() {
     recentEdges_ = {};
     nextEdge_ = 0;
     shortcutMatched_ = false;
-    for (const auto usage : state_.clear()) release(usage);
+    const auto held = state_.clear();
+    if (emitReleases)
+        for (const auto usage : held) release(usage);
+    updateAltTimer();
+}
+
+void RawKeyboard::resetInput(bool emitReleases) {
+    releaseAll(emitReleases);
+    fnCollections_.clear();
 }
 
 void RawKeyboard::updateAltTimer() {

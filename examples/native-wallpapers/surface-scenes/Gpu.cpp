@@ -1,4 +1,5 @@
 #include "Gpu.h"
+#include "Action75Wallpaper12.h"
 
 #include <array>
 #include <cstring>
@@ -143,6 +144,7 @@ ComPtr<ID3D12PipelineState> Gpu::graphics(D3D12_SHADER_BYTECODE vs, D3D12_SHADER
   desc.RTVFormats[0] = format;
   desc.SampleDesc.Count = 1;
   ComPtr<ID3D12PipelineState> pipeline;
+  action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
   check(device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline)), "Create surface graphics PSO");
   return pipeline;
 }
@@ -152,6 +154,7 @@ ComPtr<ID3D12PipelineState> Gpu::compute(D3D12_SHADER_BYTECODE cs) {
   desc.pRootSignature = root_.Get();
   desc.CS = cs;
   ComPtr<ID3D12PipelineState> pipeline;
+  action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
   check(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipeline)), "Create surface compute PSO");
   return pipeline;
 }
@@ -204,6 +207,7 @@ View Gpu::uav(ID3D12Resource *resource, DXGI_FORMAT format, unsigned mip) {
 
 void Gpu::texture(Texture &out, unsigned width, unsigned height, DXGI_FORMAT format,
                   D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initial, unsigned mips) {
+  action75::InitTrace12::Phase trace(A75_INIT12_GPU_RESOURCES);
   D3D12_RESOURCE_DESC desc{};
   desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   desc.Width = width;

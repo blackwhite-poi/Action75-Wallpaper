@@ -1,4 +1,4 @@
-use super::win;
+use super::{identity, win};
 use crate::update_install::{Resume, status};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,15 +18,21 @@ use windows::{
     Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
         Security::{
-            EqualSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+            ACL, ACL_REVISION, AddAccessAllowedAce, CreateRestrictedToken, CreateWellKnownSid,
+            DISABLE_MAX_PRIVILEGE, EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount,
+            GetTokenInformation, InitializeAcl, LUA_TOKEN, PSID, SID_AND_ATTRIBUTES,
+            SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL,
+            TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+            TokenDefaultDacl, TokenElevation, TokenIntegrityLevel, TokenOwner, TokenUser,
+            WinLocalSystemSid, WinMediumLabelSid,
         },
         System::Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, DeleteProcThreadAttributeList,
-            EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess,
             InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcess,
             OpenProcessToken, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, PROCESS_CREATE_PROCESS,
             PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, ResumeThread, STARTUPINFOEXW,
-            TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+            STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
         },
         UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
     },
@@ -48,8 +54,8 @@ fn token(process: HANDLE) -> windows::core::Result<OwnedHandle> {
     Ok(owned(handle))
 }
 
-fn verify_ordinary(process: HANDLE) -> Result<(), String> {
-    let verify = || -> windows::core::Result<bool> {
+pub(super) fn same_account_ordinary(process: HANDLE) -> Result<bool, String> {
+    let verify = || -> windows::core::Result<(bool, bool)> {
         let desktop = token(process)?;
         let current = token(unsafe { GetCurrentProcess() })?;
         let mut elevated = 0u32;
@@ -73,37 +79,117 @@ fn verify_ordinary(process: HANDLE) -> Result<(), String> {
                 )?;
             }
             let sid = |user: &[usize; 16]| (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-            Ok(elevated == 0 && EqualSid(sid(&desktop_user), sid(&current_user)).is_ok())
+            Ok((elevated == 0, EqualSid(sid(&desktop_user), sid(&current_user)).is_ok()))
         }
     };
-    if !verify().map_err(|e| e.to_string())? {
-        return Err("当前桌面没有此账户的普通权限会话".into());
+    let (ordinary, same_account) = verify().map_err(|e| e.to_string())?;
+    if !same_account {
+        return Err("Windows 桌面使用的是另一个账户，请从该账户的开始菜单正常打开。".into());
     }
-    Ok(())
+    Ok(ordinary)
 }
 
-fn desktop_shell() -> Result<OwnedHandle, String> {
+fn desktop_shell() -> Result<Option<OwnedHandle>, String> {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(GetShellWindow(), Some(&mut pid)) };
     if pid == 0 {
-        return Err("无法定位 Windows 桌面会话".into());
+        return Ok(None);
     }
     let shell = owned(
-        unsafe {
-            OpenProcess(
-                PROCESS_CREATE_PROCESS | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                pid,
-            )
-        }
-        .map_err(|e| e.to_string())?,
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+            .map_err(|e| e.to_string())?,
     );
-    verify_ordinary(raw(&shell))?;
-    Ok(shell)
+    if !same_account_ordinary(raw(&shell))? {
+        return Ok(None);
+    }
+    // The shell handle pins its identity while we obtain the parent-process
+    // handle. If that access is denied, the same-account fallback still works.
+    Ok(unsafe { OpenProcess(PROCESS_CREATE_PROCESS, false, pid) }
+        .ok()
+        .map(owned))
 }
 
-pub fn check_ordinary_desktop() -> Result<(), String> {
-    desktop_shell().map(drop)
+fn restricted_token() -> windows::core::Result<OwnedHandle> {
+    let mut current = HANDLE::default();
+    let mut restricted = HANDLE::default();
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
+            &mut current,
+        )?;
+        let current = owned(current);
+        CreateRestrictedToken(
+            raw(&current), LUA_TOKEN | DISABLE_MAX_PRIVILEGE, None, None, None, &mut restricted,
+        )?;
+    }
+    let restricted = owned(restricted);
+    let mut user_info = [0usize; 16];
+    let mut system_info = [0usize; 16];
+    let mut acl_info = [0usize; 32];
+    let system = PSID(system_info.as_mut_ptr().cast());
+    let acl = acl_info.as_mut_ptr().cast::<ACL>();
+    let default_dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+    let mut sid_length = size_of::<[usize; 16]>() as u32;
+    let handle = raw(&restricted);
+    unsafe {
+        GetTokenInformation(
+            handle, TokenUser, Some(user_info.as_mut_ptr().cast()),
+            size_of::<[usize; 16]>() as u32, &mut 0,
+        )?;
+        let user = (*user_info.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let owner = TOKEN_OWNER { Owner: user };
+        CreateWellKnownSid(WinLocalSystemSid, None, system, &mut sid_length)?;
+        // Some elevated tokens create objects owned by Administrators with no
+        // access for the user SID. Rebuild the default ACL for ordinary IPC.
+        InitializeAcl(acl, size_of::<[usize; 32]>() as u32, ACL_REVISION)?;
+        for sid in [user, system] {
+            AddAccessAllowedAce(acl, ACL_REVISION, 0x10000000, sid)?; // GENERIC_ALL
+        }
+        SetTokenInformation(
+            handle, TokenOwner, (&owner as *const TOKEN_OWNER).cast(), size_of::<TOKEN_OWNER>() as u32,
+        )?;
+        SetTokenInformation(
+            handle, TokenDefaultDacl, (&default_dacl as *const TOKEN_DEFAULT_DACL).cast(),
+            size_of::<TOKEN_DEFAULT_DACL>() as u32,
+        )?;
+    }
+    // LUA_TOKEN removes administrative group rights. The integrity label is
+    // independent and must also be lowered before starting any application code.
+    let mut storage = [0usize; 16];
+    let sid = PSID(storage.as_mut_ptr().cast());
+    let mut length = size_of::<[usize; 16]>() as u32;
+    unsafe { CreateWellKnownSid(WinMediumLabelSid, None, sid, &mut length)? };
+    let label = TOKEN_MANDATORY_LABEL {
+        Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 }, // SE_GROUP_INTEGRITY
+    };
+    unsafe {
+        SetTokenInformation(
+            raw(&restricted), TokenIntegrityLevel, (&label as *const TOKEN_MANDATORY_LABEL).cast(),
+            size_of::<TOKEN_MANDATORY_LABEL>() as u32 + length,
+        )?;
+    }
+    Ok(restricted)
+}
+
+fn verify_child(process: HANDLE) -> Result<(), String> {
+    if !same_account_ordinary(process)? {
+        return Err("Windows 未能为控制台创建普通权限进程。".into());
+    }
+    let token = token(process).map_err(|e| e.to_string())?;
+    let mut storage = [0usize; 16];
+    unsafe {
+        GetTokenInformation(
+            raw(&token), TokenIntegrityLevel, Some(storage.as_mut_ptr().cast()),
+            size_of::<[usize; 16]>() as u32, &mut 0,
+        ).map_err(|e| e.to_string())?;
+        let sid = (*storage.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 || *GetSidSubAuthority(sid, u32::from(count - 1)) > 0x2000 {
+            return Err("控制台进程的完整性级别仍高于普通桌面。".into());
+        }
+    }
+    Ok(())
 }
 
 struct Attributes(LPPROC_THREAD_ATTRIBUTE_LIST);
@@ -119,7 +205,7 @@ struct Launch {
 }
 
 impl Launch {
-    fn suspended(shell: &OwnedHandle, command: &Command) -> Result<Self, String> {
+    fn suspended(shell: Option<&OwnedHandle>, command: &Command) -> Result<Self, String> {
         let wide = |value: &OsStr| value.encode_wide().chain(Some(0)).collect::<Vec<_>>();
         let exe = wide(command.get_program());
         let args = std::iter::once(command.get_program())
@@ -132,53 +218,70 @@ impl Launch {
         let folder = directory
             .as_ref()
             .map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr()));
-        let mut bytes = 0;
         let mut info = PROCESS_INFORMATION::default();
-        let parent = raw(shell);
-        unsafe {
-            let _ = InitializeProcThreadAttributeList(
-                LPPROC_THREAD_ATTRIBUTE_LIST::default(),
-                1,
-                0,
-                &mut bytes,
-            );
-            let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
-            let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
-            InitializeProcThreadAttributeList(list, 1, 0, &mut bytes).map_err(|e| e.to_string())?;
-            let attributes = Attributes(list);
-            UpdateProcThreadAttribute(
-                attributes.0,
-                0,
-                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
-                Some((&parent as *const HANDLE).cast()),
-                size_of::<HANDLE>(),
-                None,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-            let mut startup = STARTUPINFOEXW::default();
-            startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-            startup.lpAttributeList = attributes.0;
-            // Start from the desktop shell's token and verify the child before running any code.
-            CreateProcessW(
-                PCWSTR(exe.as_ptr()),
-                PWSTR(line.as_mut_ptr()),
-                None,
-                None,
-                false,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
-                None,
-                folder,
-                &startup.StartupInfo,
-                &mut info,
-            )
-            .map_err(|e| e.to_string())?;
+        if let Some(shell) = shell {
+            let parent = raw(shell);
+            let mut bytes = 0;
+            unsafe {
+                let _ = InitializeProcThreadAttributeList(
+                    LPPROC_THREAD_ATTRIBUTE_LIST::default(),
+                    1,
+                    0,
+                    &mut bytes,
+                );
+                let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+                let list = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+                InitializeProcThreadAttributeList(list, 1, 0, &mut bytes).map_err(|e| e.to_string())?;
+                let attributes = Attributes(list);
+                UpdateProcThreadAttribute(
+                    attributes.0,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                    Some((&parent as *const HANDLE).cast()),
+                    size_of::<HANDLE>(),
+                    None,
+                    None,
+                )
+                .map_err(|e| e.to_string())?;
+                let mut startup = STARTUPINFOEXW::default();
+                startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+                startup.lpAttributeList = attributes.0;
+                // Start from the desktop shell's token and verify the child before running any code.
+                CreateProcessW(
+                    PCWSTR(exe.as_ptr()),
+                    PWSTR(line.as_mut_ptr()),
+                    None,
+                    None,
+                    false,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                    None,
+                    folder,
+                    &startup.StartupInfo,
+                    &mut info,
+                )
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            // High-only desktops have no ordinary Explorer token to reuse.
+            // Start with a Windows limited-user token from this same account.
+            let token = restricted_token().map_err(|e| format!("无法创建受限权限令牌，{e}"))?;
+            let startup = STARTUPINFOW {
+                cb: size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            unsafe {
+                CreateProcessAsUserW(
+                    raw(&token), PCWSTR(exe.as_ptr()), PWSTR(line.as_mut_ptr()), None, None, false,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW, None, folder, &startup, &mut info,
+                )
+            }
+            .map_err(|e| format!("无法用受限权限启动控制台，{e}"))?;
         }
         let child = Self {
             process: owned(info.hProcess),
             thread: owned(info.hThread),
         };
-        verify_ordinary(raw(&child.process))?;
+        verify_child(raw(&child.process))?;
         Ok(child)
     }
 
@@ -189,9 +292,9 @@ impl Launch {
         Ok(())
     }
 
-    fn wait_ready(&self) -> Result<(), String> {
+    fn wait_ready(&self, timeout: Duration) -> Result<(), String> {
         let handle = raw(&self.process);
-        match unsafe { WaitForSingleObject(handle, 25_000) } {
+        match unsafe { WaitForSingleObject(handle, timeout.as_millis() as u32) } {
             WAIT_OBJECT_0 => {
                 let mut code = 0;
                 unsafe { GetExitCodeProcess(handle, &mut code) }.map_err(|e| e.to_string())?;
@@ -265,8 +368,8 @@ pub fn restore_playback(root: &Path, encoded: &str) -> Result<(), String> {
 pub fn open_panel(
     root: &Path,
     settings: bool,
+    background: bool,
     playback: Option<&str>,
-    action: Option<&str>,
     panel_ready: impl Fn(u32) -> bool,
 ) -> Result<(), String> {
     if win::is_elevated()? {
@@ -278,16 +381,25 @@ pub fn open_panel(
     if settings {
         command.arg("--settings");
     }
+    if background {
+        command.arg("--background");
+    }
     if let Some(playback) = playback {
         command.arg("--ordinary-playback").arg(playback);
     }
-    if let Some(action) = action {
-        command.arg("--ordinary-action").arg(action);
-    }
     let mut panel = command.spawn().map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut timeout = Duration::from_secs(20);
+    if playback.is_some() {
+        timeout += crate::player_control::SELECT_LOAD_TIMEOUT;
+    }
+    let deadline = Instant::now() + timeout;
     loop {
-        if panel.try_wait().map_err(|e| e.to_string())?.is_some() {
+        if let Some(result) = panel.try_wait().map_err(|e| e.to_string())? {
+            // A configured background launch exits after the player responds.
+            // First-run background launches can still open the setup window.
+            if result.success() && (background || (playback.is_none() && panel_ready(0))) {
+                return Ok(());
+            }
             return Err("普通权限控制台在就绪前退出".into());
         }
         if panel_ready(panel.id()) {
@@ -303,7 +415,7 @@ pub fn open_panel(
 }
 
 /// Called after the original panel releases its single-instance lock.
-pub fn reopen(root: &Path, settings: bool, action: &str) -> Result<(), String> {
+pub fn reopen(root: &Path, settings: bool, background: bool) -> Result<(), String> {
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
     let shell = desktop_shell()?;
     let current = status(&root)?;
@@ -311,6 +423,10 @@ pub fn reopen(root: &Path, settings: bool, action: &str) -> Result<(), String> {
         .as_ref()
         .filter(|status| status["inputElevated"] == true)
         .map(|status| {
+            let pid = identity(&root, status)?;
+            if win::validate_process(pid, &crate::player(&root))?.verify_peer(pid)? {
+                return Err("播放器权限状态已变化，请重试".into());
+            }
             Resume::capture(&root, status).map(|session| Playback {
                 session,
                 expected: playback_state(status),
@@ -322,25 +438,30 @@ pub fn reopen(root: &Path, settings: bool, action: &str) -> Result<(), String> {
     command
         .current_dir(&root)
         .arg("--ordinary-launcher")
-        .arg("--ordinary-action")
-        .arg(action)
         .arg("--root")
         .arg(&root);
     if settings {
         command.arg("--settings");
+    }
+    if background {
+        command.arg("--background");
     }
     if let Some(original) = &original {
         command
             .arg("--ordinary-playback")
             .arg(serde_json::to_string(original).map_err(|e| e.to_string())?);
     }
-    let panel = Launch::suspended(&shell, &command)?;
+    let panel = Launch::suspended(shell.as_ref(), &command)?;
     let switched = (|| {
         if let Some(original) = &original {
             original.session.stop(&root)?;
         }
         panel.resume()?;
-        panel.wait_ready()?;
+        let mut timeout = Duration::from_secs(25);
+        if original.is_some() {
+            timeout += crate::player_control::SELECT_LOAD_TIMEOUT;
+        }
+        panel.wait_ready(timeout)?;
         Ok(())
     })();
     if let Err(error) = switched {
@@ -354,4 +475,27 @@ pub fn reopen(root: &Path, settings: bool, action: &str) -> Result<(), String> {
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an administrator test process to exercise a high-only desktop"]
+fn high_only_desktop_can_start_a_verified_ordinary_process() {
+    assert!(win::is_elevated().unwrap());
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "game_compat::ordinary::ordinary_child_fixture", "--ignored"]);
+    let child = Launch::suspended(None, &command).unwrap();
+    child.resume().unwrap();
+    child.wait_ready(Duration::from_secs(25)).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "executed as the restricted child of the administrator test"]
+fn ordinary_child_fixture() {
+    assert!(!win::is_elevated().unwrap());
+    // Captured stdout exercises creation of an anonymous pipe with the new DACL.
+    let output = Command::new("cmd.exe").args(["/d", "/c", "echo ordinary"]).output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stdout.starts_with(b"ordinary"));
 }

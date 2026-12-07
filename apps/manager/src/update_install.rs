@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -179,11 +180,32 @@ impl Resume {
         root: &Path,
         check: impl Fn(&Value) -> Result<(), String>,
     ) -> Result<(), String> {
-        if let Some(existing) = status(root)? {
+        let load_timeout = crate::player_control::SELECT_LOAD_TIMEOUT;
+        if let Some(mut existing) = status(root)? {
+            let pid = existing["playerPid"]
+                .as_u64()
+                .ok_or("播放器未提供有效实例身份")?;
+            let deadline = Instant::now() + load_timeout;
+            while existing["restoringWallpaper"] == true {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("恢复壁纸超时".into());
+                }
+                thread::sleep(remaining.min(Duration::from_millis(100)));
+                existing = crate::player_control::command_timeout(
+                    root,
+                    json!({"action":"status","expectedPlayerPid":pid}),
+                    deadline.saturating_duration_since(Instant::now()),
+                )?;
+                if existing["playerPid"].as_u64() != Some(pid) {
+                    return Err("恢复期间播放器实例已发生变化".into());
+                }
+            }
             return check(&existing);
         }
         let mut child = self.launch(root).spawn().map_err(|e| e.to_string())?;
-        restore::confirm(&mut child, Duration::from_secs(12), |remaining| {
+        let child_pid = child.id();
+        restore::confirm(&mut child, load_timeout, |remaining| {
             let status = match crate::player_control::command_timeout(
                 root,
                 json!({"action":"status"}),
@@ -193,15 +215,18 @@ impl Resume {
                 Err(error) if error == "播放器未启动" => None,
                 Err(error) => return Err(error),
             };
-            status
-                .map(|s| {
-                    check(&s)?;
-                    s["playerPid"]
-                        .as_u64()
-                        .and_then(|pid| u32::try_from(pid).ok())
-                        .ok_or_else(|| "播放器进程身份无效".into())
-                })
-                .transpose()
+            let Some(status) = status else { return Ok(None) };
+            let pid = status["playerPid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .ok_or("播放器进程身份无效")?;
+            if pid == child_pid {
+                if status["restoringWallpaper"] == true {
+                    return Ok(None);
+                }
+                check(&status)?;
+            }
+            Ok(Some(pid))
         })
     }
 }

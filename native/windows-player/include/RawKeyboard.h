@@ -84,8 +84,9 @@ public:
     RawKeyboard(const RawKeyboard&) = delete;
     RawKeyboard& operator=(const RawKeyboard&) = delete;
 
-    bool attach(HWND window);
+    bool attach(HWND window, bool requireConsumerControl = false);
     void detach();
+    void resetInput(bool emitReleases = true);
     bool process(UINT message, WPARAM wParam, LPARAM lParam);
     void setConfig(const PlayerConfig& config);
     Devices refreshDevices();
@@ -97,7 +98,7 @@ public:
 private:
     void release(std::uint16_t usage);
     void emit(const KeyMapping& key, bool down);
-    void releaseAll();
+    void releaseAll(bool emitReleases = true);
     void routeKey(std::uintptr_t device, const KeyMapping& key, bool down, DWORD time);
     void updateShortcut();
     void processShortcut(std::uint16_t usage, bool down, DWORD time);

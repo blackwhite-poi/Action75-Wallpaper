@@ -5,12 +5,27 @@
 #include <wrl/client.h>
 #include <cstdint>
 #include <utility>
+#include "Action75Wallpaper12.h"
 
 namespace action75::worker {
 using Microsoft::WRL::ComPtr;
 enum class CompositionMode : uint32_t { Off, Opaque, Premultiplied };
 enum class Operation : unsigned { Initialize, Event, Render, HitTest, Exit };
 inline constexpr DWORD FrameCompletionTimeoutMs = 1500;
+inline LONG64 diagnosticMicroseconds() noexcept {
+  static const LONG64 frequency = [] {
+    LARGE_INTEGER ticks{};
+    QueryPerformanceFrequency(&ticks);
+    return ticks.QuadPart;
+  }();
+  LARGE_INTEGER ticks{};
+  QueryPerformanceCounter(&ticks);
+  return ticks.QuadPart / frequency * 1000000 +
+         ticks.QuadPart % frequency * 1000000 / frequency;
+}
+enum class WorkerPhase : LONG {
+  MailboxMapped, ComInitialize, WaitingForRequest, DxgiFactory, FindAdapter, LoadDll, ResolvePluginApi, D3D11Device, D3D11SharedTexture, D3D11RenderTarget, D3D12Device, D3D12Queue, D3D12SwapChain, D3D12SharedTexture, D3D12SharedFence, D3D12Commands, PluginCreate, InitializeReply, RenderAcquire, PluginRender, RenderSubmit, RenderGpuWait, RenderPresent, RenderReply, PluginEvent, PluginHitTest, Count
+};
 // Fixed-size mailbox. No address in this mapping is ever dereferenced by the host.
 struct Mailbox {
   Operation operation;
@@ -29,9 +44,21 @@ struct Mailbox {
   uint64_t waitValue, signalValue;
   CompositionMode composition;
   uint32_t waitForFrame;
+  uint32_t presentPreparedFrame;
   HRESULT presentResult;
   LONG compositionDeviceRemoved;
+  volatile LONG lastPhase; // Zero until the worker can access the mailbox.
+  alignas(8) volatile LONG64 phaseTicks[static_cast<size_t>(WorkerPhase::Count)];
+  struct InitTiming {
+    alignas(8) volatile LONG64 started, elapsed, longest;
+    volatile LONG calls;
+  } initTimings[A75_INIT12_PHASE_COUNT];
 };
+inline void tracePhase(Mailbox &msg, WorkerPhase phase) noexcept {
+  const auto index = static_cast<LONG>(phase);
+  InterlockedExchange64(&msg.phaseTicks[index], static_cast<LONG64>(GetTickCount64()));
+  InterlockedExchange(&msg.lastPhase, index + 1);
+}
 class Handle {
 public:
   Handle() = default;

@@ -155,7 +155,10 @@ BlackHoleDx12::BlackHoleDx12(ID3D12Device *device, const wchar_t *directory)
   require(constants_->Map(0, &noRead, &data), "Map black hole constants");
   mapped_ = static_cast<unsigned char *>(data);
 
-  const auto pixels = loadArtwork(directory);
+  const auto pixels = [&] {
+    action75::InitTrace12::Phase trace(A75_INIT12_ASSET_DECODE);
+    return loadArtwork(directory);
+  }();
   upload(artwork_, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.width, pixels.height,
          pixels.width * 4, pixels.rgba.data(), ArtworkSrv);
   const auto noise = turbulenceTexture();
@@ -209,6 +212,7 @@ void BlackHoleDx12::createRootSignature() {
 }
 
 void BlackHoleDx12::createPipelineStates(bool translucent) {
+  action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
   using namespace black_hole_dx12;
   const auto create = [&](D3D12_SHADER_BYTECODE pixel, DXGI_FORMAT format, bool additive = false,
                           bool secondOutput = false, bool accumulateCoverage = false) {
@@ -298,6 +302,7 @@ void BlackHoleDx12::bindTexture(ID3D12GraphicsCommandList *commands, UINT shader
 
 void BlackHoleDx12::upload(Upload &out, DXGI_FORMAT format, unsigned width, unsigned height,
                            unsigned rowBytes, const void *pixels, Srv slot) {
+  action75::InitTrace12::Phase trace(A75_INIT12_UPLOAD_PREPARE);
   out.texture = texture(device_, format, width, height, 1, D3D12_RESOURCE_FLAG_NONE,
                         D3D12_RESOURCE_STATE_COPY_DEST);
   const auto desc = out.texture->GetDesc();

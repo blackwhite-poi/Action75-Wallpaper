@@ -38,6 +38,7 @@ void *__cdecl create(const A75Create12 *host) noexcept {
       !host->width || !host->height)
     return nullptr;
   try {
+    action75::InitTrace12 trace(host);
     return new Wallpaper(*host);
   } catch (...) {
     return nullptr;
@@ -99,7 +100,7 @@ int32_t __cdecl hitTest(void *, float, float, uint32_t, uint32_t) noexcept { ret
 } // namespace
 
 extern "C" const A75Wallpaper12 *__cdecl Action75GetWallpaper12(uint32_t abi) {
-  static const A75Wallpaper12 api{sizeof(api), ACTION75_WALLPAPER_ABI12, create, onEvent, render,
-                                  destroy, hitTest};
-  return abi == ACTION75_WALLPAPER_ABI12 ? &api : nullptr;
+  static const auto api = action75::withInitTrace12(
+      {sizeof(A75Wallpaper12), ACTION75_WALLPAPER_ABI12, create, onEvent, render, destroy, hitTest});
+  return abi == ACTION75_WALLPAPER_ABI12 ? &api.api : nullptr;
 }

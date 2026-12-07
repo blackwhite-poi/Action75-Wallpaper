@@ -1,4 +1,5 @@
 #include "Gpu12.h"
+#include "Action75Wallpaper12.h"
 
 #include <cstring>
 #include <stdexcept>
@@ -136,6 +137,7 @@ ComPtr<ID3D12PipelineState> Graphics12::pipeline(D3D12_SHADER_BYTECODE vertex, D
   desc.RTVFormats[0] = format;
   desc.SampleDesc.Count = 1;
   ComPtr<ID3D12PipelineState> result;
+  action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
   check(device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&result)), "Create wallpaper pipeline");
   return result;
 }

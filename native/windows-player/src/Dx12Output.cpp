@@ -121,7 +121,7 @@ bool Dx12Output::initializeComposition(HWND window, unsigned w, unsigned h, GpuP
     }
     // The compositor binds the player HWND. Only the worker creates a D3D12 device.
     checked(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&composition_)), "Create desktop compositor");
-    if (!retargetComposition(window, error))
+    if (window && !retargetComposition(window, error))
       return false;
     compositionAdapter_ = desc.AdapterLuid;
     adapterName = desc.Description;
@@ -264,29 +264,59 @@ bool Dx12Output::initialize(HWND window, unsigned w, unsigned h, bool warp,
       throw std::runtime_error("Cannot create output fence events");
     checked(completion_->SetEventOnCompletion(UINT64_MAX, removedEvent),
             "Arm D3D12 removal notification");
-    if (window) {
-      DXGI_SWAP_CHAIN_DESC1 d{};
-      d.Width = w;
-      d.Height = h;
-      d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-      d.SampleDesc.Count = 1;
-      d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-      d.BufferCount = 2;
-      d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-      d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-      Ptr<IDXGISwapChain1> base;
-      checked(factory->CreateSwapChainForHwnd(queue_.Get(), window, &d, nullptr, nullptr, &base),
-              "Create D3D12 swap chain");
-      checked(base.As(&chain_), "Get D3D12 swap chain");
-      factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
-      checked(chain_->SetMaximumFrameLatency(1), "Set D3D12 frame latency");
-      frameReady = chain_->GetFrameLatencyWaitableObject();
-      if (!frameReady)
-        throw std::runtime_error("Cannot get D3D12 swap-chain frame latency event");
-    }
+    width = w;
+    height = h;
+    if (window)
+      return attachSharedWindow(window, error);
     return resize(w, h, error);
   } catch (const std::exception &e) {
     error = e.what();
+    return false;
+  }
+}
+bool Dx12Output::attachSharedWindow(HWND window, std::string &error, bool failAfterBinding) {
+  try {
+    auto preparedFrame = buffers_[0];
+    Ptr<IDXGIFactory2> factory;
+    checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create swap chain factory");
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    Ptr<IDXGISwapChain1> base;
+    checked(factory->CreateSwapChainForHwnd(queue_.Get(), window, &desc, nullptr, nullptr, &base),
+            "Create D3D12 swap chain");
+    checked(base.As(&chain_), "Get D3D12 swap chain");
+    if (failAfterBinding)
+      throw std::runtime_error("Diagnostic failure after binding wallpaper swap chain");
+    factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+    checked(chain_->SetMaximumFrameLatency(1), "Set D3D12 frame latency");
+    frameReady = chain_->GetFrameLatencyWaitableObject();
+    if (!frameReady)
+      throw std::runtime_error("Cannot get D3D12 swap-chain frame latency event");
+    if (!resize(width, height, error))
+      return false;
+    if (preparedFrame) {
+      begin();
+      inFlightSurface_ = std::move(preparedFrame);
+      auto *source = inFlightSurface_.Get();
+      auto *destination = target();
+      transition(list_.Get(), source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+      transition(list_.Get(), destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+      list_->CopyResource(destination, source);
+      transition(list_.Get(), destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+      transition(list_.Get(), source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+      submit();
+      checked(chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT), "Present prepared wallpaper frame");
+    }
+    return true;
+  } catch (const std::exception &failure) {
+    error = failure.what();
     return false;
   }
 }

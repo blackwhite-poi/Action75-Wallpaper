@@ -20,22 +20,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_resumed_check_failure_keeps_the_requested_version_for_manual_download() {
+    fn a_download_failure_keeps_the_requested_version_for_manual_download() {
         let root = tempfile::tempdir().unwrap();
         let mut updates = Updates {
             installed: true,
             checked: Some(Instant::now()),
             ..Default::default()
         };
-        updates.resume("0.4.4".into());
+        updates.expected_version = Some("0.4.4".into());
         let (send, receive) = mpsc::channel();
-        send.send(Notice::Checked(Err("无法连接更新源".into())))
+        send.send(Notice::Downloaded(Err("无法连接更新源".into())))
             .unwrap();
         updates.job = Some(receive);
         assert!(!updates.poll(root.path(), &egui::Context::default(), true));
         assert_eq!(updates.failure.as_deref(), Some("无法连接更新源"));
         assert_eq!(updates.expected_version.as_deref(), Some("0.4.4"));
-        assert!(!updates.resume_requested);
     }
 }
 
@@ -43,7 +42,6 @@ mod tests {
 pub struct Updates {
     installed: bool,
     blocked: Option<String>,
-    administrator: bool,
     preserved_wallpapers: String,
     checked: Option<Instant>,
     release: Option<Release>,
@@ -52,16 +50,14 @@ pub struct Updates {
     handing_off: bool,
     finished: bool,
     text: String,
-    resume_requested: bool,
     manual_check: bool,
     failure: Option<String>,
     expected_version: Option<String>,
 }
 
 impl Updates {
-    pub fn enable(&mut self, root: &Path, administrator: bool) {
+    pub fn enable(&mut self, root: &Path) {
         self.installed = update_install::installed(root);
-        self.administrator = administrator;
         if self.installed {
             self.blocked = update_install::check_download_permission().err();
             let path = root.join("data/preserved-wallpapers.txt");
@@ -89,28 +85,13 @@ impl Updates {
         self.run(ctx, || Notice::Checked(software_update::check()));
     }
 
-    pub fn resume(&mut self, version: String) {
-        self.expected_version = Some(version);
-        if self.installed && !self.administrator && self.blocked.is_none() {
-            self.resume_requested = true;
-        } else {
-            self.fail("当前无法自动安装，请下载安装包后覆盖安装。".into());
-        }
-    }
-
     pub fn fail(&mut self, error: String) {
-        self.resume_requested = false;
         self.text = error.clone();
         self.failure = Some(error);
     }
 
-    pub fn permission_failure(&mut self, error: String, version: String) {
-        self.expected_version = Some(version);
-        self.fail(error);
-    }
-
     fn download(&mut self, ctx: &egui::Context, release: Release) {
-        self.resume_requested = false;
+        self.expected_version = Some(release.version.clone());
         self.text = "正在下载更新…".into();
         self.run(ctx, move || {
             Notice::Downloaded(software_update::download(&release))
@@ -147,9 +128,6 @@ impl Updates {
                     }
                     self.release = release;
                     self.manual_check = false;
-                    if self.release.is_none() {
-                        self.resume_requested = false;
-                    }
                     self.text = if self.release.is_some() {
                         String::new()
                     } else {
@@ -166,7 +144,7 @@ impl Updates {
                 }
                 Notice::Checked(Err(e)) => {
                     action75_manager::storage::log(root, "WARN", &format!("软件更新：{e}"));
-                    if self.manual_check || self.resume_requested {
+                    if self.manual_check {
                         self.fail(e);
                     } else {
                         self.text = e;
@@ -186,14 +164,6 @@ impl Updates {
             }
         }
         if self.handing_off {
-            return false;
-        }
-        if self.resume_requested
-            && let Some(release) = self.release.clone()
-        {
-            if can_install {
-                self.download(ctx, release);
-            }
             return false;
         }
         if can_install
@@ -226,13 +196,11 @@ impl Updates {
         self.release.is_some()
     }
 
-    /// Returns the selected release when the operation requires ordinary privileges.
-    pub fn row(&mut self, ui: &mut egui::Ui, can_install: bool) -> Option<String> {
+    pub fn row(&mut self, ui: &mut egui::Ui, can_install: bool) {
         if !self.installed {
             ui.weak("此副本无法应用内更新。请安装正式版后再试。");
-            return None;
+            return;
         }
-        let mut requires_ordinary = None;
         let busy = self.job.is_some() || self.handing_off || self.installer.is_some();
         if let Some(release) = self.release.clone() {
             ui.label(format!("发现新版本 {}", release.version));
@@ -240,17 +208,13 @@ impl Updates {
                 .add_enabled(!busy && can_install, egui::Button::new("立即更新"))
                 .clicked()
             {
-                if self.administrator {
-                    requires_ordinary = Some(release.version);
-                } else if let Some(error) = self.blocked.clone() {
+                if let Some(error) = self.blocked.clone() {
                     self.fail(error);
                 } else {
                     self.download(ui.ctx(), release);
                 }
             }
-            if let Some(reason) = &self.blocked
-                && !self.administrator
-            {
+            if let Some(reason) = &self.blocked {
                 ui.weak(reason);
             }
         }
@@ -271,7 +235,6 @@ impl Updates {
                 self.preserved_wallpapers
             ));
         }
-        requires_ordinary
     }
 
     pub fn show_failure(&mut self, ctx: &egui::Context) {

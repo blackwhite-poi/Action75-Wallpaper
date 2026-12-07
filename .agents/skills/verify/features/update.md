@@ -19,7 +19,8 @@ Preconditions: a staged wallpaper library (`$library`), two distinct test versio
 
 - Run `python tools/verify-installed-update.py build --work $work --wallpapers $library --from-version 0.4.2 --to-version 0.4.3` to prepare the QA pair. Run `python tools/verify-installed-update.py run --work $work --playing`, then repeat with `--simulate-lock` to exercise failure. Capture the success and rollback receipts. Compare persistent playback state across the upgrade.
 - To verify the UI entry point, record 设置 before the click, the new version after rebooting the app, and the restored playback status.
-- In an elevated QA manager, click 立即更新 and then 继续更新. Require the ordinary manager to start preparing the update automatically. Exercise 取消 separately. For the failure route, use a QA feed whose advertised installer is absent. Require the fallback dialog to show both official download buttons, and verify the version in the link when one was already discovered.
+- With game input compatibility active, click 立即更新 and verify the same manager begins downloading. When the old player exits for installation, its game input process must exit. After installation, verify playback resumes at ordinary privilege.
+- For the failure route, use a QA feed whose advertised installer is absent. Require the fallback dialog to show both official download buttons, and verify the version in the link when one was already discovered.
 - To verify the live feed, record the actual source, version, and verified digest. The fixture update feed and the public feed cover distinct paths.
 
 ## Gotchas

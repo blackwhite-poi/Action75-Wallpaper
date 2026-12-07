@@ -96,7 +96,7 @@ pub fn panel_ready(pid: u32, marker: &[u16]) -> bool {
         let search = unsafe { &mut *(data as *mut Search<'_>) };
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
-        if pid == search.pid
+        if (search.pid == 0 || pid == search.pid)
             && unsafe { GetPropW(window, search.marker.as_ptr()) } != 0
             && unsafe { IsWindowVisible(window) } != 0
         {
@@ -110,7 +110,7 @@ pub fn panel_ready(pid: u32, marker: &[u16]) -> bool {
     search.found
 }
 
-pub fn acquire(root: &Path, administrator_handoff: bool) -> Result<Option<Instance>, String> {
+pub fn acquire(root: &Path) -> Result<Option<Instance>, String> {
     let endpoint = installation_endpoint(root)?;
     let name: Vec<u16> = format!("Local\\{endpoint}-Manager")
         .encode_utf16()
@@ -121,7 +121,7 @@ pub fn acquire(root: &Path, administrator_handoff: bool) -> Result<Option<Instan
     if handle == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    if unsafe { GetLastError() } == 183 && !administrator_handoff {
+    if unsafe { GetLastError() } == 183 {
         unsafe {
             CloseHandle(handle);
             EnumWindows(activate_window, marker.as_ptr() as isize);

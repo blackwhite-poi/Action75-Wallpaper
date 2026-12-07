@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <cstdio>
 #include <mutex>
+#include <iterator>
 #include <new>
 #include <sstream>
 #include <string_view>
@@ -342,6 +343,7 @@ struct NativePluginSession::Impl {
   HDESK desktop = nullptr;
   Handle process, job, request, response, mapping, shared, sharedFence;
   bool composition = false;
+  bool initializationTimedOutInPlugin = false;
   ComPtr<ID3D12Resource> surface12;
   ComPtr<ID3D12Fence> fence12;
   UINT64 handoff=0;
@@ -376,7 +378,95 @@ struct NativePluginSession::Impl {
     if (sid)
       FreeSid(sid);
   }
-  void call(Operation operation, DWORD timeout) {
+  ULONGLONG workerStart = 0;
+  std::string diagnosticSummary() const {
+    static constexpr const char *names[] = {
+      "MailboxMapped",
+      "ComInitialize",
+      "WaitingForRequest",
+      "DxgiFactory",
+      "FindAdapter",
+      "LoadDll",
+      "ResolvePluginApi",
+      "D3D11Device",
+      "D3D11SharedTexture",
+      "D3D11RenderTarget",
+      "D3D12Device",
+      "D3D12Queue",
+      "D3D12SwapChain",
+      "D3D12SharedTexture",
+      "D3D12SharedFence",
+      "D3D12Commands",
+      "PluginCreate",
+      "InitializeReply",
+      "RenderAcquire",
+      "PluginRender",
+      "RenderSubmit",
+      "RenderGpuWait",
+      "RenderPresent",
+      "RenderReply",
+      "PluginEvent",
+      "PluginHitTest"
+    };
+    static_assert(std::size(names) == static_cast<size_t>(WorkerPhase::Count));
+    if (!msg)
+      return "mailbox=unavailable";
+    const LONG phase = InterlockedCompareExchange(&msg->lastPhase, 0, 0);
+    const auto phaseName = phase > 0 && phase <= static_cast<LONG>(std::size(names))
+                            ? names[phase - 1] : "BeforeMailbox";
+    std::ostringstream out;
+    out << "worker_pid=" << GetProcessId(process.value)
+        << " route=" << (composition ? "dx12-composition" : msg->abi == 2 ? "dx12-shared" : "dx11-shared")
+        << " size=" << msg->width << 'x' << msg->height
+        << " adapter_luid=" << std::hex << static_cast<DWORD>(msg->adapter.HighPart)
+        << ':' << msg->adapter.LowPart << std::dec
+        << " last_phase=" << phaseName;
+    if (workerStart) {
+      const auto now = GetTickCount64();
+      FILETIME created{}, exited{}, kernel{}, user{};
+      if (GetProcessTimes(process.value, &created, &exited, &kernel, &user)) {
+        const auto ticks = [](FILETIME time) {
+          return (uint64_t{time.dwHighDateTime} << 32) | time.dwLowDateTime;
+        };
+        out << " worker_cpu_ms=" << (ticks(kernel) + ticks(user)) / 10000;
+      }
+      out << " worker_age_ms=" << now - workerStart << " phases_ms=[";
+      const char *separator = "";
+      for (size_t index = 0; index < std::size(names); ++index) {
+        const auto tick = static_cast<ULONGLONG>(
+            InterlockedCompareExchange64(&msg->phaseTicks[index], 0, 0));
+        if (tick && tick >= workerStart) {
+          out << separator << names[index] << ':' << tick - workerStart;
+          separator = ",";
+        }
+      }
+      out << ']';
+      if (msg->abi == 2) {
+        constexpr const char *initNames[] = {"Pipeline", "AssetDecode", "UploadPrepare", "GpuResources", "GpuWait"};
+        static_assert(std::size(initNames) == A75_INIT12_PHASE_COUNT);
+        bool traced = false;
+        for (size_t i = 0; i < std::size(initNames); ++i) {
+          auto &timing = msg->initTimings[i];
+          const auto start = InterlockedCompareExchange64(&timing.started, 0, 0);
+          const auto calls = InterlockedCompareExchange(&timing.calls, 0, 0);
+          if (!start && !calls)
+            continue;
+          out << (traced ? "," : " init_detail=[") << initNames[i] << ":calls=" << calls
+              << "/total_us=" << InterlockedCompareExchange64(&timing.elapsed, 0, 0)
+              << "/max_us=" << InterlockedCompareExchange64(&timing.longest, 0, 0);
+          if (start > 0)
+            out << "/in_progress_us=" << diagnosticMicroseconds() - start;
+          traced = true;
+        }
+        if (traced)
+          out << ']';
+        else
+          out << " init_detail=unavailable";
+      }
+    }
+    return out.str();
+  }
+  void call(Operation operation, DWORD timeout, HANDLE cancel = nullptr) {
     if (composition && (operation == Operation::Event || operation == Operation::HitTest ||
                         operation == Operation::Render)) {
       // A callback first waits for the prior submission. Validation also waits for its new frame.
@@ -384,26 +474,43 @@ struct NativePluginSession::Impl {
       if (operation == Operation::Render && msg->waitForFrame)
         timeout += FrameCompletionTimeoutMs;
     }
+    const auto started = GetTickCount64();
     msg->operation = operation;
     msg->diagnostic[0] = 0;
     msg->status = E_PENDING;
     check(SetEvent(request.value), "Signal wallpaper worker");
-    HANDLE wait[] = {response.value, process.value};
-    DWORD result = WaitForMultipleObjects(2, wait, FALSE, timeout);
-    if (result == WAIT_TIMEOUT)
-      throw std::runtime_error("Wallpaper worker timed out");
-    if (result != WAIT_OBJECT_0) {
+    HANDLE wait[] = {response.value, process.value, cancel};
+    const DWORD result = WaitForMultipleObjects(cancel ? 3 : 2, wait, FALSE, timeout);
+    if (result == WAIT_OBJECT_0 && SUCCEEDED(msg->status))
+      return;
+    const DWORD waitError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
+    constexpr const char *operations[] = {"Initialize", "Event", "Render", "HitTest", "Exit"};
+    std::ostringstream detail;
+    if (result == WAIT_TIMEOUT) {
+      initializationTimedOutInPlugin = operation == Operation::Initialize &&
+          InterlockedCompareExchange(&msg->lastPhase, 0, 0) == static_cast<LONG>(WorkerPhase::PluginCreate) + 1;
+      detail << "Wallpaper worker timed out";
+    } else if (result == WAIT_OBJECT_0 + 1) {
       DWORD code = 0;
       GetExitCodeProcess(process.value, &code);
-      throw std::runtime_error("Wallpaper worker exited (" + std::to_string(code) + ")");
+      detail << "Wallpaper worker exited (" << code << ')';
+    } else if (result == WAIT_OBJECT_0 + 2) {
+      detail << "Wallpaper selection cancelled";
+    } else if (result == WAIT_OBJECT_0) {
+      detail << std::string(msg->diagnostic, strnlen_s(msg->diagnostic, sizeof(msg->diagnostic)));
+    } else {
+      detail << "Wallpaper worker wait failed (Win32 " << waitError << ')';
     }
-    if (FAILED(msg->status))
-      throw std::runtime_error(
-          std::string(msg->diagnostic, strnlen_s(msg->diagnostic, sizeof(msg->diagnostic))));
+    detail << "; operation=" << operations[static_cast<unsigned>(operation)]
+           << " waited_ms=" << GetTickCount64() - started << " deadline_ms=" << timeout
+           << ' ' << diagnosticSummary();
+    throw std::runtime_error(detail.str());
   }
   void launch(ID3D11Device *device, ID3D12Device *device12, const fs::path &packPath, const fs::path &module,
               unsigned width, unsigned height, const std::string &json,
-              LUID compositionAdapter = {}, HANDLE compositionSurface = nullptr, bool premultipliedAlpha = false) {
+              LUID compositionAdapter = {}, HANDLE compositionSurface = nullptr,
+              bool premultipliedAlpha = false, DWORD initializeTimeout = 5000,
+              HANDLE cancel = nullptr) {
     const fs::path root = fs::absolute(packPath).lexically_normal();
     const fs::path relative =
         (module.is_absolute() ? module.lexically_relative(root) : module).lexically_normal();
@@ -600,8 +707,9 @@ struct NativePluginSession::Impl {
     msg->width = width;
     msg->height = height;
     textField(msg->settings, sizeof(msg->settings), json.c_str());
+    workerStart = GetTickCount64();
     check(ResumeThread(thread.value) != static_cast<DWORD>(-1), "Start wallpaper worker");
-    call(Operation::Initialize, 5000);
+    call(Operation::Initialize, initializeTimeout, cancel);
     this->width = width;
     this->height = height;
     hasHitTest = msg->hit >= 0;
@@ -620,6 +728,9 @@ void NativePluginSession::stop() noexcept {
   if (impl_)
     stoppedWithCompositionDeviceLoss_ = compositionDeviceLost();
   impl_.reset();
+}
+std::string NativePluginSession::diagnosticSummary() const {
+  return impl_ ? impl_->diagnosticSummary() : "worker=inactive";
 }
 DWORD NativePluginSession::workerPid() const noexcept {
   return impl_ ? GetProcessId(impl_->process.value) : 0;
@@ -641,41 +752,48 @@ bool NativePluginSession::start(ID3D11Device *device, const fs::path &root, cons
   }
 }
 bool NativePluginSession::start12(ID3D12Device *device,const fs::path &root,const fs::path &module,
-                                  unsigned width,unsigned height,const std::string &json,std::string &error) {
+                                  unsigned width,unsigned height,const std::string &json,std::string &error,
+                                  DWORD initializeTimeout, HANDLE cancel) {
   try {
     auto candidate=std::make_unique<Impl>();
-    candidate->launch(nullptr,device,root,module,width,height,json);
+    candidate->launch(nullptr,device,root,module,width,height,json,{},nullptr,false,initializeTimeout,cancel);
     impl_=std::move(candidate);
     return true;
   } catch(const std::exception &e) { error=e.what(); return false; }
 }
 bool NativePluginSession::startComposition(LUID adapter, HANDLE surface, const fs::path &root,
                                             const fs::path &module, unsigned width, unsigned height,
-                                            const std::string &json, std::string &error, bool premultipliedAlpha) {
+                                            const std::string &json, std::string &error, bool premultipliedAlpha,
+                                            DWORD initializeTimeout, HANDLE cancel) {
+  initializationTimedOutInPlugin_ = false;
+  auto candidate = std::make_unique<Impl>();
   try {
-    auto candidate = std::make_unique<Impl>();
-    candidate->launch(nullptr, nullptr, root, module, width, height, json, adapter, surface, premultipliedAlpha);
+    candidate->launch(nullptr, nullptr, root, module, width, height, json, adapter, surface,
+                      premultipliedAlpha, initializeTimeout, cancel);
     impl_ = std::move(candidate);
     return true;
   } catch (const std::exception &failure) {
+    initializationTimedOutInPlugin_ = candidate->initializationTimedOutInPlugin;
     error = failure.what();
     return false;
   }
 }
-bool NativePluginSession::renderComposition(double seconds, int32_t &delay, bool validate,
-                                             HRESULT &present, std::string &error) {
+bool NativePluginSession::renderComposition(double seconds, int32_t &delay, CompositionFrame frame,
+                                             HRESULT &present, std::string &error, HANDLE cancel) {
   if (!impl_ || !impl_->composition) {
     error = "No active D3D12 composition worker";
     return false;
   }
   try {
     impl_->msg->seconds = seconds;
-    impl_->msg->waitForFrame = validate;
-    impl_->call(Operation::Render, 500);
+    impl_->msg->waitForFrame = frame != CompositionFrame::Present;
+    impl_->msg->presentPreparedFrame = frame == CompositionFrame::Prepare;
+    impl_->call(Operation::Render, 500, cancel);
     delay = impl_->msg->delay;
     present = impl_->msg->presentResult;
-    if (delay < -1 || (FAILED(present) && present != DXGI_ERROR_WAS_STILL_DRAWING))
-      throw std::runtime_error("Invalid D3D12 composition result");
+    if (delay < -1 || (FAILED(present) &&
+        (frame == CompositionFrame::Prepare || present != DXGI_ERROR_WAS_STILL_DRAWING)))
+      throw std::runtime_error("Invalid D3D12 composition result. " + impl_->diagnosticSummary());
     return true;
   } catch (const std::exception &failure) {
     error = failure.what();
@@ -688,14 +806,15 @@ bool NativePluginSession::compositionDeviceLost() const noexcept {
   return impl_->composition &&
          InterlockedCompareExchange(&impl_->msg->compositionDeviceRemoved, 0, 0) != 0;
 }
-bool NativePluginSession::render12(double seconds,int32_t &nextDelay,const Copy12 &copy,std::string &error) {
+bool NativePluginSession::render12(double seconds,int32_t &nextDelay,const Copy12 &copy,std::string &error,
+                                   HANDLE cancel) {
   if(!impl_ || !impl_->surface12) { error="No active D3D12 wallpaper"; return false; }
   try {
     const auto workerDone=impl_->handoff+1;
     impl_->msg->waitValue=impl_->handoff;
     impl_->msg->signalValue = workerDone;
     impl_->msg->seconds = seconds;
-    impl_->call(Operation::Render, 500);
+    impl_->call(Operation::Render, 500, cancel);
     if (!copy(impl_->surface12.Get(), impl_->fence12.Get(), workerDone, error)) {
       stop();
       return false;

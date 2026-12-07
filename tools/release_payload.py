@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MANAGER = Path("dist/Action75Manager/Action75Manager.exe")
 PLAYER = Path("dist/Action75Native/Action75Native.exe")
 WORKER = PLAYER.with_name("Action75WallpaperWorker.exe")
+GAME_INPUT = PLAYER.with_name("Action75GameInput.exe")
 # Prefer the project compiler; CI and developer machines can use an installed copy.
 _bundled_compiler = ROOT / "tools/vendor/InnoSetup/ISCC.exe"
 _compiler_locations = [_bundled_compiler, shutil.which("ISCC.exe")]

@@ -409,7 +409,41 @@ pub fn worker(
     thread::spawn(move || {
         let mut preview = PackPreview::default();
         let mut catalog = None::<mpsc::Receiver<LoadedCatalog>>;
+        let mut selection_task = None::<(
+            String,
+            u64,
+            mpsc::Receiver<Result<(Value, pack_model::Bundle), player_control::SelectionFailure>>,
+        )>;
         loop {
+            if let Some((id, selection, task)) = &selection_task {
+                let result = match task.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("壁纸加载任务已退出".to_owned().into())),
+                };
+                if let Some(result) = result {
+                    let id = id.clone();
+                    let selection = *selection;
+                    selection_task = None;
+                    let event = match result {
+                        Ok((status, bundle)) => {
+                            preview.pack = None;
+                            Event::PackSelected { id, selection, status, bundle }
+                        }
+                        Err(failure) => {
+                            if let Some(status) = failure.observed {
+                                let _ = reply.send(Event::Status(status));
+                            }
+                            storage::log(&root, "WARN", &format!("壁纸 {id} 加载失败，{}", failure.error));
+                            Event::PackFailed {
+                                id, selection, edit: None, error: failure.error,
+                            }
+                        }
+                    };
+                    let _ = reply.send(event);
+                    repaint.request_repaint();
+                }
+            }
             if let Some(load) = &catalog {
                 let ready = match load.try_recv() {
                     Ok(loaded) => Some(loaded),
@@ -430,7 +464,7 @@ pub fn worker(
                     repaint.request_repaint();
                 }
             }
-            let job = if catalog.is_some() {
+            let job = if catalog.is_some() || selection_task.is_some() {
                 match rx.recv_timeout(Duration::from_millis(20)) {
                     Ok(job) => job,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -499,28 +533,19 @@ pub fn worker(
                     Err(error) => Event::SettingsFailed { generation, error },
                 }),
                 Job::SelectPack { id, selection } => {
-                    Ok(match player_control::select_pack(&root, &id) {
-                        Ok((status, bundle)) => {
-                            preview.pack = None;
-                            Event::PackSelected {
-                                id,
-                                selection,
-                                status,
-                                bundle,
-                            }
-                        }
-                        Err(failure) => {
-                            if let Some(status) = failure.observed {
-                                let _ = reply.send(Event::Status(status));
-                            }
-                            Event::PackFailed {
-                                id,
-                                selection,
-                                edit: None,
-                                error: failure.error,
-                            }
-                        }
-                    })
+                    if selection_task.is_some() {
+                        Ok(Event::PackFailed {
+                            id, selection, edit: None, error: "正在加载另一款壁纸".into(),
+                        })
+                    } else {
+                        let (complete, task) = mpsc::channel();
+                        selection_task = Some((id.clone(), selection, task));
+                        let root = root.clone();
+                        thread::spawn(move || {
+                            let _ = complete.send(player_control::select_pack(&root, &id));
+                        });
+                        continue;
+                    }
                 }
                 Job::LoadPack { id, selection } => Ok(
                     match load_pack(&root, &id).inspect(|_| preview.settled(&id)) {
@@ -655,16 +680,23 @@ pub fn worker(
                     repaint.request_repaint();
                     if let Ok(playback) = result
                         && playback["packId"].as_str() == Some("")
-                        && let Err(error) = load_first_run_wallpaper(&root, &playback)
                     {
-                        storage::log(&root, "WARN", &format!("默认壁纸未能加载：{error}"));
-                        let notice = if error.contains(pipe_client::PLAYER_RESPONSE_TIMEOUT) {
-                            "设备已保存，默认壁纸加载超时。你可以在壁纸库选择壁纸。"
-                        } else {
-                            "设备已保存，默认壁纸未能加载。你可以在壁纸库选择壁纸。"
-                        };
-                        let _ = reply.send(Event::Error(notice.into()));
-                        repaint.request_repaint();
+                        if playback["asyncWallpaperSelection"] == true {
+                            let (root, reply, repaint) = (root.clone(), reply.clone(), repaint.clone());
+                            thread::spawn(move || {
+                                let event = match load_first_run_wallpaper(&root, &playback) {
+                                    Ok(()) => command(&root, json!({"action":"status"})).ok().map(Event::Status),
+                                    Err(error) => Some(default_wallpaper_error(&root, &error)),
+                                };
+                                if let Some(event) = event {
+                                    let _ = reply.send(event);
+                                    repaint.request_repaint();
+                                }
+                            });
+                        } else if let Err(error) = load_first_run_wallpaper(&root, &playback) {
+                            let _ = reply.send(default_wallpaper_error(&root, &error));
+                            repaint.request_repaint();
+                        }
                     }
                     // Setup canceled any pending scan; complete its replacement
                     // even when setup failed, without acknowledging another job.
@@ -1354,16 +1386,25 @@ fn configure_first_run(
     request(json!({"action":"show"})).map_err(|error| format!("无法在键盘副屏播放壁纸：{error}"))
 }
 
+fn default_wallpaper_error(root: &Path, error: &str) -> Event {
+    storage::log(root, "WARN", &format!("默认壁纸未能加载，{error}"));
+    Event::Error("设备已保存，默认壁纸未能加载。你可以在壁纸库选择壁纸。".into())
+}
+
 fn load_first_run_wallpaper(root: &Path, playback: &Value) -> Result<(), String> {
     let pid = playback["playerPid"]
         .as_u64()
         .ok_or("播放器未报告进程 ID")?;
     let select = |id| {
-        command_timeout(
-            root,
-            json!({"action":"selectPack","id":id,"onlyIfEmpty":true,"expectedPlayerPid":pid}),
-            Duration::from_secs(12),
-        )
+        if playback["asyncWallpaperSelection"] == true {
+            player_control::select_default(root, id, pid)
+        } else {
+            command_timeout(
+                root,
+                json!({"action":"selectPack","id":id,"onlyIfEmpty":true,"expectedPlayerPid":pid}),
+                Duration::from_secs(12),
+            )
+        }
     };
     if let Err(error) = select("paintball-native") {
         // A timed-out selection may still have succeeded. Only fall back after

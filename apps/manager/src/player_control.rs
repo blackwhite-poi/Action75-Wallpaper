@@ -9,6 +9,10 @@ use std::{
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(6);
 const SELECT_REPLY_TIMEOUT: Duration = Duration::from_secs(6);
 const SELECT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+pub(crate) const SELECT_LOAD_TIMEOUT: Duration = Duration::from_secs(42);
+#[cfg(windows)]
+const SELECT_POLL_INTERVAL: Duration = Duration::from_millis(120);
 
 pub(crate) struct SelectionFailure {
     pub error: String,
@@ -127,45 +131,9 @@ impl SelectionPlayer {
 #[cfg(windows)]
 pub(crate) fn select_pack(root: &Path, id: &str) -> Result<(Value, Bundle), SelectionFailure> {
     let (player, before) = SelectionPlayer::resolve(root)?;
-    let mut attempted = false;
-    let reply = player.request(
-        json!({"action":"selectPack","id":id}),
-        SELECT_REPLY_TIMEOUT,
-        Some(&mut attempted),
-    );
-    if let Ok(reply) = &reply
-        && reply["ok"] == false
-    {
-        return Err(rejection(reply).into());
-    }
-    let status = match reply.and_then(|reply| {
-        let status = reply_result(reply)?;
-        player.check_status(&status)?;
-        Ok(status)
-    }) {
-        Ok(status) => selection_status(id, status, None)?,
-        Err(error) if !attempted => return Err(error.into()),
-        Err(error) => {
-            let status = player
-                .request(json!({"action":"status"}), SELECT_CONFIRM_TIMEOUT, None)
-                .and_then(reply_result)
-                .and_then(|status| {
-                    player.check_status(&status)?;
-                    Ok(status)
-                })
-                .map_err(|reason| format!("无法确认壁纸切换结果，{error}。{reason}"))?;
-            let status = selection_status(id, status, Some(&before))?;
-            crate::storage::log(
-                root,
-                "INFO",
-                &format!(
-                    "未收到有效切换回执，已向原播放器 {} 确认壁纸 {id}",
-                    player.pid
-                ),
-            );
-            status
-        }
-    };
+    let status = select_async(root, &player, &before, id, false)?
+        .map(Ok)
+        .unwrap_or_else(|| select_legacy(root, &player, &before, id))?;
     let bundle = player
         .request(
             json!({"action":"getPackSettings","id":id}),
@@ -189,6 +157,201 @@ pub(crate) fn select_pack(root: &Path, id: &str) -> Result<(Value, Bundle), Sele
             error,
             observed: Some(status),
         }),
+    }
+}
+
+#[cfg(windows)]
+fn select_async(
+    root: &Path,
+    player: &SelectionPlayer,
+    before: &Value,
+    id: &str,
+    only_if_empty: bool,
+) -> Result<Option<Value>, SelectionFailure> {
+    if before["asyncWallpaperSelection"] != true {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let remaining = || SELECT_LOAD_TIMEOUT.saturating_sub(started.elapsed());
+    let ticket = (before["wallpaperSelectionReplay"] == true)
+        .then(crate::game_compat::win::random_token)
+        .transpose()?;
+    let mut begin = json!({"action":"beginWallpaperSelection","id":id,"onlyIfEmpty":only_if_empty});
+    if let Some(ticket) = &ticket {
+        begin["clientRequestId"] = json!(ticket);
+    }
+    let mut polling = false;
+    let mut number = None::<u64>;
+    let mut transport_failure = None;
+    loop {
+        let time_left = remaining();
+        if time_left.is_zero() {
+            return Err(match transport_failure {
+                Some(error) => format!("无法确认壁纸加载结果，壁纸 {id}，{error}"),
+                None if polling => format!("等待壁纸首帧超时，壁纸 {id}"),
+                None => "播放器正在加载另一款壁纸".into(),
+            }.into());
+        }
+        let request = if !polling {
+            begin.clone()
+        } else if let Some(ticket) = &ticket {
+            json!({"action":"wallpaperSelection","clientRequestId":ticket})
+        } else {
+            json!({"action":"wallpaperSelection","requestId":number})
+        };
+        let mut attempted = false;
+        let result = match player.request(request, time_left.min(SELECT_REPLY_TIMEOUT), Some(&mut attempted)) {
+            Ok(reply) => reply_result(reply)?,
+            Err(error) if ticket.is_some() && selection_transport_interrupted(&error) => {
+                player.ensure_alive()?;
+                if transport_failure.is_none() {
+                    crate::storage::log(root, "WARN", &format!(
+                        "壁纸 {id} 切换通信短暂中断，操作 {}，{error}",
+                        ticket.as_deref().unwrap_or_default()
+                    ));
+                }
+                transport_failure = Some(error);
+                // A write may have reached the player even when its acknowledgement
+                // was lost. Recover that ticket through the read-only query.
+                polling |= attempted;
+                std::thread::sleep(SELECT_POLL_INTERVAL.min(remaining()));
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if let Some(ticket) = &ticket
+            && result["state"] != "busy"
+            && result["clientRequestId"].as_str() != Some(ticket)
+        {
+            return Err("播放器返回了其他壁纸切换的结果".to_owned().into());
+        }
+        if result["state"] == "loading" || result["state"] == "ready" {
+            let received = result["requestId"].as_u64().ok_or("播放器未返回壁纸切换编号".to_owned())?;
+            if number.is_some_and(|previous| previous != received) {
+                return Err("播放器返回了其他壁纸切换的结果".to_owned().into());
+            }
+            if number.replace(received).is_none() {
+                crate::storage::log(root, "INFO", &format!(
+                    "壁纸加载请求 {received} 已接收，壁纸 {id}，播放器 {}，用时 {} ms",
+                    player.pid, started.elapsed().as_millis()
+                ));
+            }
+        } else if ticket.is_none() && polling && result["requestId"].as_u64() != number {
+            return Err("播放器返回了其他壁纸切换的结果".to_owned().into());
+        }
+        let state = result["state"].as_str();
+        match state {
+            Some("legacy") => return Ok(None),
+            Some("skipped") if only_if_empty => return Ok(Some(before.clone())),
+            Some("loading") => {
+                polling = true;
+                transport_failure = None;
+            }
+            Some("busy") if !polling => {}
+            Some("unknown") if ticket.is_some() => {
+                // An unknown result can also mean the completed ticket was evicted.
+                // Do not issue another switch after an ambiguous write.
+                return Err(format!("无法确认壁纸切换是否已执行，壁纸 {id}").into());
+            }
+            Some("ready") => {
+                let playback = result["playback"].clone();
+                player.check_status(&playback)?;
+                return selection_status(id, playback, None).map(Some);
+            }
+            Some("cancelled") if only_if_empty => return Ok(Some(before.clone())),
+            Some(state @ ("cancelled" | "failed")) => {
+                let detail = result["error"].as_str().unwrap_or("未收到首帧");
+                crate::storage::log(root, "WARN", &format!(
+                    "壁纸 {id} 加载请求 {}，{state}，{detail}",
+                    result["requestId"]
+                ));
+                let message = if state == "cancelled" {
+                    "壁纸加载已取消"
+                } else if detail.contains("Wallpaper worker timed out") {
+                    "壁纸加载超时，详细信息已记录到日志"
+                } else {
+                    "壁纸加载失败，详细信息已记录到日志"
+                };
+                return Err(message.to_owned().into());
+            }
+            _ => return Err("播放器返回了未知的壁纸加载状态".to_owned().into()),
+        }
+        std::thread::sleep(SELECT_POLL_INTERVAL.min(remaining()));
+    }
+}
+
+#[cfg(windows)]
+fn selection_transport_interrupted(error: &str) -> bool {
+    matches!(
+        error,
+        pipe_client::PLAYER_RESPONSE_TIMEOUT | "播放器已关闭通信" | "播放器未启动"
+    ) || error.starts_with("播放器通信中断（")
+}
+
+#[cfg(windows)]
+pub(crate) fn select_default(root: &Path, id: &str, pid: u64) -> Result<Value, String> {
+    let (player, before) = SelectionPlayer::resolve(root)?;
+    if u64::from(player.pid) != pid {
+        return Err("播放器实例已变化".into());
+    }
+    if let Some(status) = select_async(root, &player, &before, id, true).map_err(|failure| failure.error)? {
+        return Ok(status);
+    }
+    let reply = player.request(
+        json!({"action":"selectPack","id":id,"onlyIfEmpty":true}),
+        Duration::from_secs(12),
+        None,
+    )?;
+    reply_result(reply)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn select_default(_root: &Path, _id: &str, _pid: u64) -> Result<Value, String> {
+    Err("播放器通信仅支持 Windows".into())
+}
+
+#[cfg(windows)]
+fn select_legacy(
+    root: &Path, player: &SelectionPlayer, before: &Value, id: &str,
+) -> Result<Value, SelectionFailure> {
+    let mut attempted = false;
+    let reply = player.request(
+        json!({"action":"selectPack","id":id}),
+        SELECT_REPLY_TIMEOUT,
+        Some(&mut attempted),
+    );
+    if let Ok(reply) = &reply
+        && reply["ok"] == false
+    {
+        return Err(rejection(reply).into());
+    }
+    match reply.and_then(|reply| {
+        let status = reply_result(reply)?;
+        player.check_status(&status)?;
+        Ok(status)
+    }) {
+        Ok(status) => selection_status(id, status, None),
+        Err(error) if !attempted => Err(error.into()),
+        Err(error) => {
+            let status = player
+                .request(json!({"action":"status"}), SELECT_CONFIRM_TIMEOUT, None)
+                .and_then(reply_result)
+                .and_then(|status| {
+                    player.check_status(&status)?;
+                    Ok(status)
+                })
+                .map_err(|reason| format!("无法确认壁纸切换结果，{error}。{reason}"))?;
+            let status = selection_status(id, status, Some(before))?;
+            crate::storage::log(
+                root,
+                "INFO",
+                &format!(
+                    "未收到有效切换回执，已向原播放器 {} 确认壁纸 {id}",
+                    player.pid
+                ),
+            );
+            Ok(status)
+        }
     }
 }
 
@@ -355,6 +518,56 @@ fn reply_result(mut reply: Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn selection_recovers_lost_ack_and_poll_without_resending_begin() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let before = json!({
+            "playerPid":pid, "runtimeRoot":root.path(), "packId":"old",
+            "asyncWallpaperSelection":true, "wallpaperSelectionReplay":true
+        });
+        let mut playback = before.clone();
+        playback["packId"] = json!("new");
+        let mut responses = 0;
+        let expected = playback.clone();
+        let probe = before.clone();
+        let mut ticket = String::new();
+        let endpoint = installation_endpoint(root.path()).unwrap();
+        let server = pipe_client::test_server::spawn_responses(endpoint, 5, move |request| {
+            responses += 1;
+            let result = match responses {
+                1 => probe.clone(),
+                2 => {
+                    assert_eq!(request["action"], "beginWallpaperSelection");
+                    ticket = request["clientRequestId"].as_str().unwrap().to_owned();
+                    assert_eq!(ticket.len(), 32);
+                    return None;
+                }
+                _ => {
+                    assert_eq!(request["action"], "wallpaperSelection");
+                    assert_eq!(request["clientRequestId"], ticket);
+                    if responses == 3 {
+                        return None;
+                    }
+                    json!({
+                        "requestId":19, "clientRequestId":ticket, "packId":"new",
+                        "state": if responses == 4 { "loading" } else { "ready" },
+                        "playback":expected
+                    })
+                }
+            };
+            Some(json!({"ok":true,"result":result}))
+        });
+        let (player, status) = SelectionPlayer::resolve(root.path()).unwrap();
+        assert_eq!(
+            select_async(root.path(), &player, &status, "new", false).map_err(|e| e.error).unwrap(),
+            Some(playback)
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.iter().filter(|r| r["action"] == "beginWallpaperSelection").count(), 1);
+    }
 
     #[test]
     fn recovered_switch_requires_the_requested_selection_or_a_new_import_revision() {

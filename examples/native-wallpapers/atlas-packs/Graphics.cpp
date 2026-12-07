@@ -50,6 +50,7 @@ void bindTarget(const A75Frame12& frame) {
 }
 
 Image decodeImage(const std::filesystem::path& path, unsigned limit) {
+  action75::InitTrace12::Phase trace(A75_INIT12_ASSET_DECODE);
   // The player usually already owns a COM apartment. The standalone ABI probe
   // is also allowed to construct an instance on a fresh thread.
   struct Apartment {
@@ -107,6 +108,7 @@ void Upload::write(const void* data, size_t size) const {
 }
 
 void Texture::load(ID3D12Device* device, const Image& image) {
+  action75::InitTrace12::Phase trace(A75_INIT12_UPLOAD_PREPARE);
   ComPtr<ID3D12Resource> texture;
   const auto info = textureDescription(image.width, image.height);
   const auto heap = heapProperties(D3D12_HEAP_TYPE_DEFAULT);
@@ -204,6 +206,7 @@ Pipeline::Pipeline(ID3D12Device* device, D3D12_SHADER_BYTECODE vertex, D3D12_SHA
   target.DestBlendAlpha = blend == Blend::Multiply ? D3D12_BLEND_INV_SRC_ALPHA : D3D12_BLEND_ONE;
   target.LogicOp = D3D12_LOGIC_OP_NOOP;
   target.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+  action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
   check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline_)), "Create wallpaper pipeline");
 }
 

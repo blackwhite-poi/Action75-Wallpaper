@@ -29,6 +29,7 @@ public:
   bool initializeComposition(HWND window, unsigned w, unsigned h, GpuPreference preference,
                              std::string &error);
   bool retargetComposition(HWND window, std::string &error);
+  bool attachSharedWindow(HWND window, std::string &error, bool failAfterBinding = false);
   bool composes() const { return composition_ != nullptr; }
   bool hasWindowPresentation() const { return chain_ || composes(); }
   LUID compositionAdapter() const { return compositionAdapter_; }
@@ -79,6 +80,10 @@ private:
 class PlayerOutput : public NativeRenderer {
 public:
   Dx12Output *dx12() const { return dx12_.get(); }
+  void adoptDx12(std::unique_ptr<Dx12Output> output) {
+    dx12_ = std::move(output);
+    result_ = S_OK;
+  }
   bool retargetDesktop11(HWND window, std::string &error);
   void clearDesktop11() noexcept;
   bool initialize(HWND window, unsigned w, unsigned h, bool offscreen, std::string &error,
