@@ -234,9 +234,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       if (SUCCEEDED(hr)) tracePhase(*msg, WorkerPhase::InitializeReply);
       break;
     case Operation::Event: {
-      tracePhase(*msg, WorkerPhase::PluginEvent);
-      if (plugin.target12 && FAILED(hr = plugin.target12->finish()))
+      if (plugin.target12 && FAILED(hr = plugin.target12->finish(msg)))
         break;
+      tracePhase(*msg, WorkerPhase::PluginEvent);
       A75Event event{sizeof(event), msg->type, msg->width, msg->height,  msg->seconds,
                      msg->x,        msg->y,    msg->code,  msg->settings};
       msg->patch[0] = 0;
@@ -251,9 +251,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
       if (SUCCEEDED(hr)) tracePhase(*msg, WorkerPhase::RenderReply);
       break;
     case Operation::HitTest:
-      tracePhase(*msg, WorkerPhase::PluginHitTest);
-      if (plugin.target12 && FAILED(hr = plugin.target12->finish()))
+      if (plugin.target12 && FAILED(hr = plugin.target12->finish(msg)))
         break;
+      tracePhase(*msg, WorkerPhase::PluginHitTest);
       msg->hit = plugin.hitTest && plugin.hitTest(plugin.state, msg->x, msg->y, plugin.width, plugin.height);
       hr = S_OK;
       break;

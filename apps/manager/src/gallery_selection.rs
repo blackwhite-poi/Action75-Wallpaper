@@ -88,8 +88,8 @@ impl SelectionFrame {
         }
         let style = painter.ctx().style();
         let colors = style.visuals.selection;
-        let tint = colors.bg_fill.gamma_multiply(0.86);
-        let rim = Stroke::new(1_f32, colors.stroke.color.gamma_multiply(0.33));
+        let tint = colors.bg_fill.gamma_multiply(0.22);
+        let rim = Stroke::new(1_f32, colors.stroke.color.gamma_multiply(0.05));
         let mut shapes = vec![Shape::from(
             RectShape::new(rect, 9, tint, rim, StrokeKind::Inside).with_round_to_pixels(false),
         )];
@@ -116,7 +116,7 @@ impl SelectionFrame {
                 *previous = mask;
             }
             shapes.push(Shape::from(
-                RectShape::filled(rect.shrink(1.), 8, Color32::WHITE)
+                RectShape::filled(rect.shrink(1.), 8, Color32::WHITE.gamma_multiply(0.22))
                     .with_round_to_pixels(false)
                     .with_texture(texture.id(), Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
             ));
@@ -254,4 +254,55 @@ mod tests {
         ctx.style_mut(|style| style.animation_time = 0.);
         assert_eq!(frame(0.41, first).0, first);
     }
+}
+
+/// A critically damped spring moves only the artwork away from the insertion
+/// line. The hit rectangles stay fixed, including during Esc and reversal.
+#[derive(Clone, Copy, Default)]
+struct Insertion {
+    position: f32,
+    velocity: f32,
+    at: f64,
+}
+
+impl Insertion {
+    fn step(&mut self, now: f64, target: f32) {
+        let dt = ((now - self.at) as f32).clamp(0., 0.05);
+        self.at = now;
+        let omega = 34.;
+        let distance = self.position - target;
+        let rate = self.velocity + omega * distance;
+        let attenuation = (-omega * dt).exp();
+        self.position = target + (distance + dt * rate) * attenuation;
+        self.velocity = (self.velocity - dt * omega * rate) * attenuation;
+        if (self.position - target).abs() < 0.02 && self.velocity.abs() < 0.5 {
+            self.position = target;
+            self.velocity = 0.;
+        }
+    }
+}
+
+pub fn insertion_offset(ctx: &egui::Context, id: egui::Id, target: f32) -> f32 {
+    if ui_style::motion_duration(ctx, 1.) == 0. {
+        return 0.;
+    }
+    let now = ctx.input(|i| i.time);
+    let mut motion = ctx.data(|d| d.get_temp::<Insertion>(id));
+    if motion.is_none() && target == 0. {
+        return 0.;
+    }
+    let spring = motion.get_or_insert(Insertion {
+        at: now,
+        ..Default::default()
+    });
+    spring.step(now, target);
+    if spring.position != target || spring.velocity != 0. {
+        ctx.request_repaint();
+    }
+    if spring.position == 0. && target == 0. {
+        ctx.data_mut(|d| d.remove::<Insertion>(id));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(id, *spring));
+    }
+    spring.position
 }

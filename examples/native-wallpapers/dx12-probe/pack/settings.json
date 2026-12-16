@@ -37,6 +37,19 @@
           "surface": "background",
           "appearance": "opacity",
           "advanced": false
+        },
+        {
+          "id": "backgroundBrightness",
+          "label": "背景亮度",
+          "type": "slider",
+          "default": 100,
+          "min": 0,
+          "max": 200,
+          "step": 1,
+          "unit": "%",
+          "surface": "background",
+          "appearance": "brightness",
+          "advanced": false
         }
       ]
     }

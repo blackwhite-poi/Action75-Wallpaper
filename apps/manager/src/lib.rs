@@ -19,6 +19,7 @@ pub mod pack_model;
 pub mod pipe_client;
 mod player_control;
 mod player_start;
+pub mod preview_stream;
 pub mod runtime_identity;
 pub mod software_update;
 pub mod startup;
@@ -277,6 +278,7 @@ pub enum Job {
         id: String,
         selection: u64,
         values: Map<String, Value>,
+        revision: Option<Value>,
     },
     Migrate(storage::Preferences),
     SaveInterface(storage::InterfacePreferences),
@@ -641,8 +643,9 @@ pub fn worker(
                     id,
                     selection,
                     values,
+                    revision,
                 } => {
-                    let error = preview.send(&root, &id, values).err();
+                    let error = preview.send(&root, &id, values, revision).err();
                     Ok(Event::Previewed {
                         id,
                         selection,
@@ -1033,7 +1036,13 @@ struct PackPreview {
 }
 
 impl PackPreview {
-    fn send(&mut self, root: &Path, id: &str, values: Map<String, Value>) -> Result<(), String> {
+    fn send(
+        &mut self,
+        root: &Path,
+        id: &str,
+        values: Map<String, Value>,
+        revision: Option<Value>,
+    ) -> Result<(), String> {
         if values.is_empty() {
             if self.pack.as_deref() == Some(id) {
                 self.restore(root)?;
@@ -1042,11 +1051,11 @@ impl PackPreview {
         }
         // A transport timeout can happen after the player applied the preview.
         self.pack = Some(id.to_owned());
-        command(
-            root,
-            json!({"action":"previewPackSettings","id":id,"values":values}),
-        )
-        .map(|_| ())
+        let mut request = settings_request("previewPackSettings", id, Some(values), revision);
+        request["compactReply"] = Value::Bool(true);
+        // Older players ignore compactReply and return the complete bundle.
+        // Neither reply changes the revision of the persisted draft.
+        check_pack_reply(id, &command(root, request)?)
     }
 
     fn settled(&mut self, id: &str) {
@@ -1125,9 +1134,31 @@ impl PackPreview {
     }
 }
 
+fn check_pack_reply(id: &str, reply: &Value) -> Result<(), String> {
+    if reply["packId"].as_str() != Some(id) {
+        return Err("播放器返回了其他壁纸的参数".into());
+    }
+    Ok(())
+}
+
+fn decode_pack_reply(id: &str, reply: Value) -> Result<pack_model::Bundle, String> {
+    // Reject mismatches here so the worker emits PackFailed and releases
+    // the matching load/write guard instead of delivering a stale success.
+    check_pack_reply(id, &reply)?;
+    serde_json::from_value(reply).map_err(|e| format!("壁纸配置格式错误：{e}"))
+}
+
 fn load_pack(root: &Path, id: &str) -> Result<pack_model::Bundle, String> {
-    serde_json::from_value(command(root, json!({"action":"getPackSettings","id":id}))?)
-        .map_err(|e| format!("壁纸配置格式错误：{e}"))
+    decode_pack_reply(id, command(root, json!({"action":"getPackSettings","id":id}))?)
+}
+
+// Only an explicit stale revision is safe to reconsider. Transport errors can
+// follow a successful commit, and schema/recovery errors need separate handling.
+pub fn profile_revision_conflict(error: &str) -> bool {
+    matches!(
+        error,
+        "Wallpaper settings changed; refresh before applying" | "stale revision"
+    )
 }
 
 pub fn damaged_profile_error(error: &str) -> bool {
@@ -1156,11 +1187,7 @@ fn recover_profile_with(
         ),
         Err(error) => return Err(error),
     };
-    let bundle: pack_model::Bundle = serde_json::from_value(reply).map_err(|e| e.to_string())?;
-    if bundle.pack_id != id {
-        return Err("播放器返回了其他壁纸的参数".into());
-    }
-    Ok((bundle, recovered))
+    Ok((decode_pack_reply(id, reply)?, recovered))
 }
 
 fn pack_request(
@@ -1170,6 +1197,16 @@ fn pack_request(
     values: Option<Map<String, Value>>,
     revision: Option<Value>,
 ) -> Result<pack_model::Bundle, String> {
+    let request = settings_request(action, id, values, revision);
+    decode_pack_reply(id, command(root, request)?)
+}
+
+fn settings_request(
+    action: &str,
+    id: &str,
+    values: Option<Map<String, Value>>,
+    revision: Option<Value>,
+) -> Value {
     let mut req = json!({"action":action,"id":id});
     if let Some(values) = values {
         req["values"] = Value::Object(values);
@@ -1179,7 +1216,7 @@ fn pack_request(
             req["expectedRevision"] = revision;
         }
     }
-    serde_json::from_value(command(root, req)?).map_err(|e| e.to_string())
+    req
 }
 fn local_packs(root: &Path) -> Vec<Value> {
     let mut packs = BTreeMap::<String, (Value, bool)>::new();
@@ -1411,8 +1448,19 @@ fn load_first_run_wallpaper(root: &Path, playback: &Value) -> Result<(), String>
         // the same player has replied and confirmed it has no active wallpaper.
         let observed = command(root, json!({"action":"status","expectedPlayerPid":pid}))
             .map_err(|reason| format!("{error}。无法确认播放器状态：{reason}"))?;
-        if observed["packId"].as_str() == Some("") {
-            select("black-hole")
+        if observed["packId"].as_str() == Some("") && observed["restoringWallpaper"] != true {
+            // The default and black hole both need DX12. Give first-run users
+            // a chance to get a picture on DX11 without changing GPU settings.
+            let fallback = if wallpaper_library::sources(root, storage::Preferences::load(root).wallpapers(root))
+                .iter()
+                .any(|(dir, _)| dir.join("fluid-pixel-cursor/manifest.json").is_file())
+            {
+                "fluid-pixel-cursor"
+            } else {
+                "black-hole"
+            };
+            storage::log(root, "WARN", &format!("默认壁纸未能加载，尝试 {fallback}，{error}"));
+            select(fallback)
                 .map_err(|fallback| format!("{error}。加载备用壁纸失败：{fallback}"))?;
         }
     }
@@ -1901,6 +1949,37 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn failed_setup_uses_a_dx11_fallback_only_if_the_original_player_is_idle() {
+        for (active, restoring, fallback) in [("", false, true), ("user-choice", false, false), ("", true, false)] {
+            let root = tempfile::tempdir().unwrap();
+            let folder = root.path().join("wallpapers-native/fluid-pixel-cursor");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("manifest.json"), "{}").unwrap();
+            let pid = std::process::id();
+            let status = json!({"playerPid":pid, "runtimeRoot":root.path(),"packId":active,"restoringWallpaper":restoring});
+            let mut replies = vec![
+                Some(json!({"ok":false,"error":"DX12 failed"})),
+                Some(json!({"ok":true,"result":status})),
+            ];
+            if fallback {
+                replies.push(Some(json!({"ok":true,"result":{"packId":"fluid-pixel-cursor"}})));
+            }
+            let server = pipe_client::test_server::spawn_script(
+                runtime_identity::installation_endpoint(root.path()).unwrap(), replies, |_| {},
+            );
+            load_first_run_wallpaper(root.path(), &json!({"playerPid":pid})).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), if fallback { 3 } else { 2 });
+            if fallback {
+                assert_eq!(requests[2]["id"], "fluid-pixel-cursor");
+                assert_eq!(requests[2]["onlyIfEmpty"], true);
+                assert_eq!(requests[2]["expectedPlayerPid"], pid);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn setup_acknowledges_before_a_slow_default_wallpaper_replies() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir(root.path().join("data")).unwrap();
@@ -2022,6 +2101,63 @@ mod tests {
         assert_eq!(packs[0]["id"], "local");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn preview_supports_both_reply_formats_and_rejects_foreign_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let ok = |result: Value| Some(json!({"ok":true,"result":result}));
+        let foreign = ok(json!({"packId":"b","values":{},"schema":null,"revision":5}));
+        let server = pipe_client::test_server::spawn_script(
+            runtime_identity::installation_endpoint(root.path()).unwrap(),
+            vec![
+                ok(json!({"packId":"a","revision":5})),
+                ok(json!({"packId":"a","values":{"size":8},"schema":null,"revision":5})),
+                foreign.clone(),
+                foreign.clone(),
+                foreign.clone(),
+                foreign,
+            ],
+            |_| {},
+        );
+        let (jobs, events) = worker(root.path().to_owned(), eframe::egui::Context::default());
+        let reply = || events.recv_timeout(Duration::from_secs(3)).unwrap();
+        let patch = || Map::from_iter([("size".into(), json!(8))]);
+        for failed in [false, false, true] {
+            jobs.send(Job::PreviewPack {
+                id: "a".into(),
+                selection: 7,
+                values: patch(),
+                revision: Some(json!(4)),
+            }).unwrap();
+            let Event::Previewed { error, .. } = reply() else {
+                panic!("missing preview acknowledgement");
+            };
+            assert_eq!(error.is_some(), failed);
+        }
+        for (job, expected_edit) in [
+            (Job::LoadPack { id: "a".into(), selection: 7 }, None),
+            (Job::WritePack {
+                id: "a".into(), selection: 7, edit: 2, values: patch(), revision: Some(json!(4)),
+            }, Some(2)),
+            (Job::ResetPack {
+                id: "a".into(), selection: 7, edit: 3, revision: Some(json!(4)),
+            }, Some(3)),
+        ] {
+            jobs.send(job).unwrap();
+            assert!(matches!(reply(), Event::PackFailed {
+                id, selection: 7, edit, error,
+            } if id == "a" && edit == expected_edit && error.contains("其他壁纸")));
+        }
+        jobs.send(Job::Quit).unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[..3].iter().all(|request| {
+            request["action"] == "previewPackSettings"
+                && request["compactReply"] == true
+                && request["expectedRevision"] == 4
+        }));
+        assert!(requests[3..].iter().all(|request| request.get("compactReply").is_none()));
+    }
+
     #[test]
     fn queued_close_uses_the_matching_write_ack_and_never_replays_a_rejected_draft() {
         let mut preview = PackPreview::default();
@@ -2051,6 +2187,21 @@ mod tests {
             },
         });
         assert_eq!(preview.final_revision(&write), Ok(Some(json!(21))));
+    }
+
+    #[test]
+    fn only_explicit_version_rejections_are_retryable() {
+        assert!(profile_revision_conflict(
+            "Wallpaper settings changed; refresh before applying"
+        ));
+        for error in [
+            "Invalid wallpaper profile revision",
+            "Wallpaper settings revision is exhausted",
+            "Expected settings revision must be a positive integer",
+            "播放器请求超时",
+        ] {
+            assert!(!profile_revision_conflict(error));
+        }
     }
 
     #[test]

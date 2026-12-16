@@ -2,8 +2,12 @@
 #include "BlackHoleDx12Shaders.h"
 #include <algorithm>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <utility>
 #include <vector>
 #include <wincodec.h>
 
@@ -52,6 +56,44 @@ Pixels loadArtwork(const wchar_t *directory) {
                             pixels.rgba.data()), "Decode nebula pixels");
   return pixels;
 }
+
+// WIC does not depend on the GPU. Keep COM objects local to this thread and
+// always join before the borrowed directory or the plugin DLL can go away.
+class ArtworkDecode {
+public:
+  explicit ArtworkDecode(const wchar_t *directory) : directory_(directory) {
+    try {
+      thread_ = std::thread([this] {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        if (FAILED(hr)) return; // Fall back to the host COM apartment.
+        try {
+          pixels_ = loadArtwork(directory_);
+        } catch (...) {
+          error_ = std::current_exception();
+        }
+        CoUninitialize();
+      });
+    } catch (const std::system_error &) {
+      // The isolated worker may have no capacity for another thread.
+    }
+  }
+
+  ~ArtworkDecode() { if (thread_.joinable()) thread_.join(); }
+
+  Pixels finish() {
+    // Only the non-overlapped wait is charged to the host's decode phase.
+    action75::InitTrace12::Phase trace(A75_INIT12_ASSET_DECODE);
+    if (thread_.joinable()) thread_.join();
+    if (error_) std::rethrow_exception(error_);
+    return pixels_.rgba.empty() ? loadArtwork(directory_) : std::move(pixels_);
+  }
+
+private:
+  const wchar_t *directory_;
+  Pixels pixels_;
+  std::exception_ptr error_;
+  std::thread thread_;
+};
 
 bool supports(ID3D12Device *device, DXGI_FORMAT format, UINT features) {
   D3D12_FEATURE_DATA_FORMAT_SUPPORT support{format};
@@ -147,6 +189,7 @@ BlackHoleDx12::BlackHoleDx12(ID3D12Device *device, const wchar_t *directory)
   srvStride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   writeSrv(nullptr, DXGI_FORMAT_R8G8B8A8_UNORM, NullSrv, 0, 1);
   createRootSignature();
+  ArtworkDecode artwork(directory);
   createPipelineStates();
 
   constants_ = uploadBuffer(device_, StarOffset + sizeof(StarConstants) * MaxStars);
@@ -155,10 +198,7 @@ BlackHoleDx12::BlackHoleDx12(ID3D12Device *device, const wchar_t *directory)
   require(constants_->Map(0, &noRead, &data), "Map black hole constants");
   mapped_ = static_cast<unsigned char *>(data);
 
-  const auto pixels = [&] {
-    action75::InitTrace12::Phase trace(A75_INIT12_ASSET_DECODE);
-    return loadArtwork(directory);
-  }();
+  const auto pixels = artwork.finish();
   upload(artwork_, DXGI_FORMAT_R8G8B8A8_UNORM, pixels.width, pixels.height,
          pixels.width * 4, pixels.rgba.data(), ArtworkSrv);
   const auto noise = turbulenceTexture();
@@ -212,7 +252,6 @@ void BlackHoleDx12::createRootSignature() {
 }
 
 void BlackHoleDx12::createPipelineStates(bool translucent) {
-  action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
   using namespace black_hole_dx12;
   const auto create = [&](D3D12_SHADER_BYTECODE pixel, DXGI_FORMAT format, bool additive = false,
                           bool secondOutput = false, bool accumulateCoverage = false) {
@@ -240,6 +279,8 @@ void BlackHoleDx12::createPipelineStates(bool translucent) {
       state.RTVFormats[1] = format;
     state.SampleDesc.Count = 1;
     ComPtr<ID3D12PipelineState> result;
+    // Count each PSO separately so a timeout identifies the in-flight call by order.
+    action75::InitTrace12::Phase trace(A75_INIT12_PIPELINE);
     require(device_->CreateGraphicsPipelineState(&state, IID_PPV_ARGS(&result)),
             "Create black hole pipeline state");
     return result;

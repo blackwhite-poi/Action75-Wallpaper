@@ -103,7 +103,7 @@ Dx12Output::~Dx12Output() {
     CloseHandle(removedEvent);
 }
 bool Dx12Output::initializeComposition(HWND window, unsigned w, unsigned h, GpuPreference preference,
-                                       std::string &error) {
+                                       std::string &error, const LUID *excluded) {
   try {
     Ptr<IDXGIFactory6> factory;
     checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create DXGI factory");
@@ -116,6 +116,10 @@ bool Dx12Output::initializeComposition(HWND window, unsigned w, unsigned h, GpuP
                                                    IID_PPV_ARGS(adapter.ReleaseAndGetAddressOf())),
               "Select composition adapter");
       checked(adapter->GetDesc1(&desc), "Read composition adapter");
+      if (excluded && ((desc.AdapterLuid.LowPart == excluded->LowPart &&
+                        desc.AdapterLuid.HighPart == excluded->HighPart) ||
+                       (desc.Flags & DXGI_ADAPTER_FLAG_REMOTE)))
+        continue;
       if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
         break;
     }
@@ -124,6 +128,7 @@ bool Dx12Output::initializeComposition(HWND window, unsigned w, unsigned h, GpuP
     if (window && !retargetComposition(window, error))
       return false;
     compositionAdapter_ = desc.AdapterLuid;
+    alternateAdapter_ = excluded != nullptr;
     adapterName = desc.Description;
     adapterLuid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
     return resize(w, h, error);
@@ -331,6 +336,7 @@ bool Dx12Output::resize(unsigned w, unsigned h, std::string &error) {
     }
     waitFor(completion_.Get(), submitted_, event_);
     readback_.reset();
+    cachedReadback_.reset();
     for (auto &buffer : buffers_)
       buffer.Reset();
     if (chain_) {
@@ -419,6 +425,11 @@ HRESULT Dx12Output::present() {
   return chain_ ? chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT) : S_OK;
 }
 bool Dx12Output::saveFrame(const std::filesystem::path &path, std::string &error) {
+  return readFrame([&](UINT pitch, BYTE *pixels) {
+    return saveRgbaFrame(path, width, height, pitch, pixels, error);
+  }, error);
+}
+bool Dx12Output::readFrame(const FrameReader &read, std::string &error) {
   try {
     if (chain_ || composes())
       throw std::runtime_error("D3D12 readback requires offscreen output");
@@ -426,27 +437,32 @@ bool Dx12Output::saveFrame(const std::filesystem::path &path, std::string &error
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 total = 0;
     device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
-    auto memory = heap(D3D12_HEAP_TYPE_READBACK);
-    D3D12_RESOURCE_DESC buffer{};
-    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    buffer.Width = total;
-    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
-    buffer.SampleDesc.Count = 1;
-    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    auto pending = std::make_unique<Readback>();
-    checked(device_->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer,
-                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                              IID_PPV_ARGS(&pending->pixels)),
-            "Create D3D12 readback");
-    pending->device = device_;
-    pending->queue = queue_;
-    pending->allocator = allocator_;
-    pending->commands = list_;
-    pending->fence = completion_;
-    pending->source = target();
-    pending->work = CreateThreadpoolWork(Readback::retire, pending.get(), nullptr);
-    if (!pending->work)
-      throw std::runtime_error("Cannot create D3D12 readback cleanup work");
+    // Reuse the staging buffer only after its fence completed. A timed-out
+    // transfer stays in readback_ for the existing asynchronous retirement path.
+    auto pending = std::move(cachedReadback_);
+    if (!pending) {
+      auto memory = heap(D3D12_HEAP_TYPE_READBACK);
+      D3D12_RESOURCE_DESC buffer{};
+      buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      buffer.Width = total;
+      buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
+      buffer.SampleDesc.Count = 1;
+      buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      pending = std::make_unique<Readback>();
+      checked(device_->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&pending->pixels)),
+              "Create D3D12 readback");
+      pending->device = device_;
+      pending->queue = queue_;
+      pending->allocator = allocator_;
+      pending->commands = list_;
+      pending->fence = completion_;
+      pending->source = target();
+      pending->work = CreateThreadpoolWork(Readback::retire, pending.get(), nullptr);
+      if (!pending->work)
+        throw std::runtime_error("Cannot create D3D12 readback cleanup work");
+    }
     auto *readback = pending->pixels.Get();
     begin();
     transition(list_.Get(), target(), D3D12_RESOURCE_STATE_COMMON,
@@ -466,11 +482,10 @@ bool Dx12Output::saveFrame(const std::filesystem::path &path, std::string &error
     void *pixels = nullptr;
     D3D12_RANGE range{0, SIZE_T(total)};
     checked(readback->Map(0, &range, &pixels), "Map D3D12 readback");
-    bool ok = saveRgbaFrame(path, width, height, footprint.Footprint.RowPitch,
-                            static_cast<BYTE *>(pixels), error);
+    const bool ok = read(footprint.Footprint.RowPitch, static_cast<BYTE *>(pixels));
     D3D12_RANGE none{};
     readback->Unmap(0, &none);
-    readback_.reset();
+    cachedReadback_ = std::move(readback_);
     return ok;
   } catch (const std::exception &e) {
     error = e.what();
@@ -499,7 +514,7 @@ bool PlayerOutput::initialize(HWND window, unsigned w, unsigned h, bool offscree
   dx12_ = std::move(next);
   return true;
 }
-bool PlayerOutput::retargetDesktop11(HWND window, std::string &error) {
+bool PlayerOutput::retargetDesktop11(HWND window, std::string &error, bool foreground) {
   if (!device() || !IsWindow(window)) {
     error = "Invalid D3D11 wallpaper composition window";
     return false;
@@ -533,7 +548,7 @@ bool PlayerOutput::retargetDesktop11(HWND window, std::string &error) {
     }
     Microsoft::WRL::ComPtr<IDCompositionTarget> target;
     Microsoft::WRL::ComPtr<IDCompositionVisual2> visual;
-    checked(composition->CreateTargetForHwnd(window, TRUE, &target), "Bind D3D11 wallpaper window");
+    checked(composition->CreateTargetForHwnd(window, foreground, &target), "Bind D3D11 wallpaper window");
     checked(composition->CreateVisual(&visual), "Create D3D11 wallpaper visual");
     checked(visual->SetContent(chain.Get()), "Attach D3D11 wallpaper swap chain");
     checked(target->SetRoot(visual.Get()), "Set D3D11 wallpaper visual");

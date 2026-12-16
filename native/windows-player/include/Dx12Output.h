@@ -27,12 +27,13 @@ public:
   bool initialize(HWND window, unsigned w, unsigned h, bool warp, GpuPreference preference,
                   std::string &error);
   bool initializeComposition(HWND window, unsigned w, unsigned h, GpuPreference preference,
-                             std::string &error);
+                             std::string &error, const LUID *excluded = nullptr);
   bool retargetComposition(HWND window, std::string &error);
   bool attachSharedWindow(HWND window, std::string &error, bool failAfterBinding = false);
   bool composes() const { return composition_ != nullptr; }
   bool hasWindowPresentation() const { return chain_ || composes(); }
   LUID compositionAdapter() const { return compositionAdapter_; }
+  bool alternateAdapter() const { return alternateAdapter_; }
   std::shared_ptr<Dx12CompositionSurface> makeCompositionSurface(std::string &error);
   bool showComposition(const std::shared_ptr<Dx12CompositionSurface> &surface, std::string &error);
   void recordCompositionPresent(HRESULT presented) { compositionPresent_ = presented; }
@@ -41,6 +42,7 @@ public:
   bool copyFrame(ID3D12Resource *surface, ID3D12Fence *handoff, UINT64 workerDone,
                  std::string &error);
   bool saveFrame(const std::filesystem::path &path, std::string &error);
+  bool readFrame(const FrameReader &read, std::string &error);
   HRESULT present();
   ID3D12Device *device() const { return device_.Get(); }
   bool deviceLost() const { return device_ && FAILED(device_->GetDeviceRemovedReason()); }
@@ -67,8 +69,10 @@ private:
   Ptr<IDCompositionVisual2> visual_;
   std::shared_ptr<Dx12CompositionSurface> shownSurface_;
   LUID compositionAdapter_{};
+  bool alternateAdapter_ = false;
   HRESULT compositionPresent_ = S_OK;
   std::unique_ptr<Readback> readback_;
+  std::unique_ptr<Readback> cachedReadback_;
   UINT64 submitted_ = 0;
   HANDLE event_ = nullptr;
   void begin();
@@ -84,7 +88,7 @@ public:
     dx12_ = std::move(output);
     result_ = S_OK;
   }
-  bool retargetDesktop11(HWND window, std::string &error);
+  bool retargetDesktop11(HWND window, std::string &error, bool foreground = true);
   void clearDesktop11() noexcept;
   bool initialize(HWND window, unsigned w, unsigned h, bool offscreen, std::string &error,
                   bool hardware = false, GpuPreference preference = GpuPreference::Discrete,
@@ -125,6 +129,9 @@ public:
   bool validateFrame(const std::function<bool()> &draw, std::string &error);
   bool saveFrame(const std::filesystem::path &file, std::string &error) {
     return dx12_ ? dx12_->saveFrame(file, error) : NativeRenderer::saveFrame(file, error);
+  }
+  bool readFrame(const FrameReader &read, std::string &error) {
+    return dx12_ ? dx12_->readFrame(read, error) : NativeRenderer::readFrame(read, error);
   }
 private:
   std::unique_ptr<Dx12Output> dx12_;

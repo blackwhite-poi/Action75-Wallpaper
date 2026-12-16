@@ -33,8 +33,8 @@ use windows::{
             },
             Threading::{
                 BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-                CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess,
-                OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
+                CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess,
+                OpenProcessToken, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, SetEvent,
                 TerminateProcess, WaitForSingleObject,
             },
         },
@@ -42,7 +42,24 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
-const TIMEOUT_MS: u32 = 8_000;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Native12,
+    Native11,
+    Other,
+}
+
+impl Kind {
+    pub(super) fn timeout_seconds(self) -> u32 {
+        // DX12 gets 15 seconds inside the worker, plus staging, device setup,
+        // six validation frames, readback and shutdown in the outer job.
+        match self {
+            Self::Native12 => 25,
+            Self::Native11 | Self::Other => 8,
+        }
+    }
+}
+
 const INTEGRITY_GROUP: u32 = 0x20;
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 const WORKER: &str = "Action75WallpaperWorker.exe";
@@ -187,11 +204,11 @@ pub(super) fn run(
     executable: &Path,
     stage: &Path,
     nonce: &str,
-    native: bool,
+    kind: Kind,
     integrated: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Exit, String> {
-    if native {
+    if kind != Kind::Other {
         let worker = executable.with_file_name(WORKER);
         if !fs::symlink_metadata(&worker)
             .is_ok_and(|metadata| metadata.is_file() && !super::is_reparse(&metadata))
@@ -199,7 +216,7 @@ pub(super) fn run(
             return Err(format!("原生壁纸需要播放器同目录的 {WORKER}"));
         }
     }
-    run_process(executable, stage, nonce, native, integrated, cancel)
+    run_process(executable, stage, nonce, kind, integrated, cancel)
         .map_err(|e| format!("无法运行隔离试播，{e}"))
 }
 
@@ -207,7 +224,7 @@ fn run_process(
     exe: &Path,
     stage: &Path,
     nonce: &str,
-    native: bool,
+    kind: Kind,
     integrated: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> windows::core::Result<Exit> {
@@ -233,6 +250,14 @@ fn run_process(
     };
 
     unsafe {
+        // The player opens the event read-only using the unique staging revision.
+        // No extra handles are inherited by either process.
+        let cancellation = if cancel.is_some() && kind != Kind::Other {
+            let name = wide(format!("Local\\Action75.ImportCancel.{nonce}"));
+            Some(Handle(CreateEventW(None, true, false, PCWSTR(name.as_ptr()))?))
+        } else {
+            None
+        };
         let previous = GetThreadDesktop(GetCurrentThreadId())?;
         let _desktop = Desktop {
             trial: CreateDesktopW(
@@ -251,7 +276,7 @@ fn run_process(
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         // For a native import the player owns a child with its own single-process job.
-        limits.BasicLimitInformation.ActiveProcessLimit = if native { 2 } else { 1 };
+        limits.BasicLimitInformation.ActiveProcessLimit = if kind == Kind::Other { 1 } else { 2 };
         limits.ProcessMemoryLimit = 768 * 1024 * 1024;
         SetInformationJobObject(
             job.0,
@@ -294,8 +319,9 @@ fn run_process(
             return Err(windows::core::Error::from_win32());
         }
         let started = std::time::Instant::now();
+        let timeout_ms = kind.timeout_seconds() * 1000;
         let wait = loop {
-            let remaining = TIMEOUT_MS
+            let remaining = timeout_ms
                 .saturating_sub(started.elapsed().as_millis().min(u32::MAX as u128) as u32);
             let interval = if cancel.is_some() {
                 remaining.min(100)
@@ -303,16 +329,24 @@ fn run_process(
                 remaining
             };
             let state = WaitForSingleObject(child.0, interval);
-            if state != WAIT_TIMEOUT || remaining == interval {
-                break state;
-            }
             if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-                TerminateJobObject(job.0, 1223)?;
-                WaitForSingleObject(child.0, 2_000);
+                // Allow normal teardown to release the worker's private stage and
+                // AppContainer profile. Keep a hard stop for an unresponsive host.
+                let stopped = state == WAIT_OBJECT_0 || cancellation.as_ref().is_some_and(|signal| {
+                    SetEvent(signal.0).is_ok()
+                        && WaitForSingleObject(child.0, 1_500) == WAIT_OBJECT_0
+                });
+                if !stopped {
+                    TerminateJobObject(job.0, 1223)?;
+                    WaitForSingleObject(child.0, 2_000);
+                }
                 return Err(windows::core::Error::new(
                     windows::core::HRESULT::from_win32(1223),
                     "已取消导入",
                 ));
+            }
+            if state != WAIT_TIMEOUT || remaining == interval {
+                break state;
             }
         };
         let timed_out = wait == WAIT_TIMEOUT;

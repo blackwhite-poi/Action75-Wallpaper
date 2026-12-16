@@ -17,6 +17,21 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Check wallpaper parameters without launching the player
+        shell: pwsh
+        run: |
+          python -B tools/wallpaper_parameters.py --project --report "$env:RUNNER_TEMP/wallpaper-parameters.json"
+          $auditExit = $LASTEXITCODE
+          python -B tools/test_wallpaper_parameters.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          exit $auditExit
+      - name: Wallpaper parameter report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: action75-wallpaper-parameters
+          path: ${{ runner.temp }}/wallpaper-parameters.json
+          if-no-files-found: warn
       - name: Restore wallpaper assets
         run: python tools/restore-wallpaper-assets.py
       - name: Build and test controller, player and worker

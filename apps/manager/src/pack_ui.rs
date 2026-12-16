@@ -7,6 +7,8 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 mod action_previews;
+mod layered;
+mod slider;
 mod variant_playback;
 
 #[derive(Default)]
@@ -26,147 +28,90 @@ impl Outcome {
     }
 }
 
-pub fn show(
-    ui: &mut egui::Ui,
-    schema: &Value,
-    values: &mut Map<String, Value>,
-    palettes: &[Value],
-) -> Outcome {
-    let mut out = Outcome::default();
-    if schema.is_null() {
-        return out;
-    }
-    if schema["version"] != 1 {
-        out.errors.push("不支持的壁纸配置版本".into());
-        return out;
-    }
-    let Some(groups) = schema["groups"].as_array() else {
-        out.errors.push("壁纸配置缺少 groups".into());
-        return out;
-    };
-
-    if schema["presentation"] == "layered" {
-        fn section<'a>(group: &'a Value, item: &Value) -> &'a str {
-            group["entity"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(if item["surface"] == "background" {
-                    "背景"
-                } else {
-                    "前景"
-                })
-        }
-        let regular = || {
-            groups.iter().flat_map(|g| {
-                variant_playback::regular_controls(g).map(move |c| (section(g, c), c))
-            })
-        };
-        let mut titles = vec!["前景"];
-        if !groups.iter().any(|group| group["entity"] == "背景") {
-            titles.push("背景");
-        }
-        for group in groups {
-            if let Some(title) = group["entity"].as_str().filter(|s| !s.trim().is_empty()) {
-                if !titles.contains(&title) {
-                    titles.push(title);
-                }
-            }
-        }
-        let mut first_layer = true;
-        for title in titles {
-            let layer = || regular().filter_map(|(owner, c)| (owner == title).then_some(c));
-            let mut basic: Vec<_> = layer().filter(|c| appearance_rank(c).is_some()).collect();
-            basic.sort_by_key(|c| appearance_rank(c));
-            let has_basic = basic.iter().any(|c| control_visible(c, values));
-            let playback = groups
-                .iter()
-                .filter(|g| variant_playback::is_group(g) && section(g, g) == title);
-            let has_advanced = playback.clone().next().is_some()
-                || layer().any(|c| appearance_rank(c).is_none() && control_visible(c, values));
-            if !has_basic && !has_advanced {
-                continue;
-            }
-            if !first_layer {
-                ui.add_space(8.);
-                ui.separator();
-            }
-            first_layer = false;
-            ui.add_space(4.);
-            ui.label(RichText::new(title).size(16.).strong());
-            if has_basic {
-                ui.weak("基础设置");
-                show_controls(ui, basic.into_iter(), values, palettes, &mut out);
-            }
-            if has_advanced {
-                egui::CollapsingHeader::new("高级设置")
-                    .id_salt(("layer_advanced", title))
-                    .show(ui, |ui| {
-                        for group in playback {
-                            if let Err(error) = variant_playback::show(ui, group, values, &mut out)
-                            {
-                                out.errors.push(error.into());
-                            }
-                        }
-                        for group in groups {
-                            let controls = variant_playback::regular_controls(group).filter(|c| {
-                                section(group, c) == title && appearance_rank(c).is_none()
-                            });
-                            if !controls.clone().any(|c| control_visible(c, values)) {
-                                continue;
-                            }
-                            if let Some(label) =
-                                group["advancedLabel"].as_str().filter(|s| !s.is_empty())
-                            {
-                                ui.add_space(4.);
-                                ui.weak(label);
-                            }
-                            show_controls(ui, controls, values, palettes, &mut out);
-                        }
-                    });
-            }
-        }
-    } else {
-        for group in groups {
-            if variant_playback::is_group(group) {
-                if let Err(error) = variant_playback::show(ui, group, values, &mut out) {
-                    out.errors.push(error.into());
-                }
-            } else if let Some(label) = group["label"].as_str().filter(|label| !label.is_empty()) {
-                ui.label(RichText::new(label).size(15.).strong());
-            }
-            if group["controls"].is_array() {
-                show_controls(
-                    ui,
-                    variant_playback::regular_controls(group),
-                    values,
-                    palettes,
-                    &mut out,
-                );
-                ui.add_space(10.);
-            } else {
-                out.errors.push("配置组缺少 controls".into());
-            }
-        }
-    }
-    for error in &out.errors {
-        ui.colored_label(ui.visuals().error_fg_color, error);
-    }
-    out
+pub struct Panel<'a> {
+    schema: &'a Value,
+    layout: Option<layered::Layout<'a>>,
 }
 
-fn appearance_rank(control: &Value) -> Option<usize> {
-    [
-        "enabled",
-        "style",
-        "brightness",
-        "opacity",
-        "glow",
-        "hue",
-        "saturation",
-        "color",
-    ]
-    .iter()
-    .position(|role| Some(*role) == control["appearance"].as_str())
+impl<'a> Panel<'a> {
+    pub fn new(schema: &'a Value) -> Self {
+        let layout = (schema["presentation"] == "layered" && schema["version"] == 1)
+            .then(|| {
+                schema["groups"]
+                    .as_array()
+                    .map(|groups| layered::Layout::build(groups))
+            })
+            .flatten();
+        Self { schema, layout }
+    }
+
+    pub fn navigation(&mut self, ui: &mut egui::Ui, values: &Map<String, Value>) {
+        if let Some(layout) = &mut self.layout {
+            layout.navigation(ui, values);
+        }
+    }
+
+    pub fn scroll_key(&self) -> (u8, bool) {
+        self.layout.as_ref().map_or((0, false), |l| l.scroll_key())
+    }
+
+    pub fn reset_scroll(&self) -> bool {
+        self.layout.as_ref().is_some_and(|l| l.reset_scroll())
+    }
+
+    pub fn show(
+        &self,
+        ui: &mut egui::Ui,
+        values: &mut Map<String, Value>,
+        palettes: &[Value],
+    ) -> Outcome {
+        let schema = self.schema;
+        let mut out = Outcome::default();
+        if schema.is_null() {
+            return out;
+        }
+        if schema["version"] != 1 {
+            out.errors.push("不支持的壁纸配置版本".into());
+            return out;
+        }
+        let Some(groups) = schema["groups"].as_array() else {
+            out.errors.push("壁纸配置缺少 groups".into());
+            return out;
+        };
+
+        if let Some(layout) = &self.layout {
+            layout.show(ui, values, palettes, &mut out);
+        } else {
+            for group in groups {
+                if variant_playback::is_group(group) {
+                    if let Err(error) = variant_playback::show(ui, group, values, &mut out) {
+                        out.errors.push(error.into());
+                    }
+                } else if let Some(label) =
+                    group["label"].as_str().filter(|label| !label.is_empty())
+                {
+                    ui.label(RichText::new(label).size(15.).strong());
+                }
+                if group["controls"].is_array() {
+                    show_controls(
+                        ui,
+                        variant_playback::regular_controls(group),
+                        values,
+                        palettes,
+                        &mut out,
+                        false,
+                    );
+                    ui.add_space(10.);
+                } else {
+                    out.errors.push("配置组缺少 controls".into());
+                }
+            }
+        }
+        for error in &out.errors {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        out
+    }
 }
 
 fn control_visible(control: &Value, values: &Map<String, Value>) -> bool {
@@ -209,6 +154,7 @@ fn show_controls<'a>(
     values: &mut Map<String, Value>,
     palettes: &[Value],
     out: &mut Outcome,
+    master: bool,
 ) {
     for control in controls {
         let Some(id) = control["id"].as_str() else {
@@ -218,11 +164,17 @@ fn show_controls<'a>(
         if !control_visible(control, values) {
             continue;
         }
+        #[cfg(test)]
+        assert!(!out.rendered.contains_key(id), "重复渲染控件 {id}");
         if control.get("default").is_none() {
             out.errors.push(format!("控件 {id} 缺少 default"));
             continue;
         }
-        let label = control["label"].as_str().unwrap_or(id);
+        let label = if master {
+            layered::master_label(control)
+        } else {
+            control["label"].as_str().unwrap_or(id)
+        };
         let mut value = values.get(id).unwrap_or(&control["default"]).clone();
         let result = ui
             .push_id(("schema-control", id), |ui| -> Result<bool, String> {
@@ -241,32 +193,20 @@ fn show_controls<'a>(
                             || min >= max
                             || !step.is_finite()
                             || step <= 0.
+                            || (control.get("step").is_some() && step > max - min)
                         {
                             return Err("slider 范围无效".into());
                         }
                         let mut number = value.as_f64().ok_or("slider 当前值不是数字")?;
-                        let unit = control["unit"].as_str().unwrap_or("");
-                        let normalized_opacity =
-                            control["appearance"] == "opacity" && min == 0. && max == 1.;
-                        let (display, display_step, unit) = if normalized_opacity {
-                            (number * 100., step * 100., "%")
+                        let step = slider::edit_step(control, min, max, step);
+                        let formatted = if master && control["unit"] == "×" {
+                            slider::percent(number * 100., step * 100.)
                         } else {
-                            (number, step, unit)
+                            slider::label(control, number, min, max, step)
                         };
-                        let decimals = (0..=6)
-                            .find(|places| {
-                                let ticks = display_step * 10_f64.powi(*places);
-                                (ticks - ticks.round()).abs() < 1e-8 && ticks.round() > 0.
-                            })
-                            .unwrap_or(6) as usize;
-                        let decimals = if normalized_opacity || decimals == 0 {
-                            decimals
-                        } else {
-                            decimals.max(2)
-                        };
-                        let formatted = format!("{display:.decimals$}{unit}");
                         let response = super::percent_ui::slider_row(ui, label, formatted, |ui| {
-                            ui.spacing_mut().interact_size.y = 12.;
+                            ui.spacing_mut().interact_size.y = 14.;
+                            ui.spacing_mut().slider_rail_height = 1.5;
                             ui.style_mut()
                                 .text_styles
                                 .insert(egui::TextStyle::Body, egui::FontId::proportional(10.));
@@ -280,7 +220,7 @@ fn show_controls<'a>(
                                 egui::Slider::new(&mut number, min..=max)
                                     .show_value(false)
                                     .handle_shape(egui::style::HandleShape::Rect {
-                                        aspect_ratio: 0.9,
+                                        aspect_ratio: 0.28,
                                     })
                                     .step_by(step),
                             )
@@ -290,8 +230,14 @@ fn show_controls<'a>(
                         // Slider can mark itself changed just by rounding an
                         // off-step migrated value during layout. Only user
                         // manipulation may replace the canonical JSON value.
-                        if super::percent_ui::slider_edited(ui, &response) {
-                            let number = number.clamp(min, max);
+                        if response.double_clicked() && control["default"].is_number() {
+                            value = control["default"].clone();
+                            changed = true;
+                        } else if super::percent_ui::slider_edited(ui, &response) {
+                            let number = slider::canonical(number, min, max, step);
+                            if value.as_f64() == Some(number) {
+                                return Ok(false);
+                            }
                             value = if number.fract() == 0. && number.abs() < 9e15 {
                                 json!(number as i64)
                             } else {
@@ -455,10 +401,26 @@ fn show_controls<'a>(
                         out.rendered.insert(id.into(), _response.response.rect);
                     }
                     "color" => {
-                        ui.label(label);
                         let mut rgb: [u8; 3] = serde_json::from_value(value.clone())
                             .map_err(|_| "color 必须是 RGB 数组")?;
-                        let r = ui.color_edit_button_srgb(&mut rgb);
+                        let r = ui
+                            .horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let response = ui.color_edit_button_srgb(&mut rgb);
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(egui::Label::new(label).wrap());
+                                            },
+                                        );
+                                        response
+                                    },
+                                )
+                                .inner
+                            })
+                            .inner;
                         #[cfg(test)]
                         out.rendered.insert(id.into(), r.rect);
                         if r.changed() {
@@ -522,6 +484,17 @@ fn show_controls<'a>(
 mod tests {
     use super::*;
     use egui::{Pos2, RawInput, vec2};
+
+    fn show(
+        ui: &mut egui::Ui,
+        schema: &Value,
+        values: &mut Map<String, Value>,
+        palettes: &[Value],
+    ) -> Outcome {
+        let mut panel = Panel::new(schema);
+        panel.navigation(ui, values);
+        panel.show(ui, values, palettes)
+    }
 
     #[test]
     fn clicking_a_rendered_action_thumbnail_plays_without_editing_the_checklist() {
@@ -618,6 +591,7 @@ mod tests {
                 .collect();
             let ctx = egui::Context::default();
             ctx.memory_mut(|mem| mem.set_everything_is_visible(true));
+            let before = values.clone();
             let _ = ctx.run(
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(220., 9000.))),
@@ -629,6 +603,18 @@ mod tests {
                         let right = ui.max_rect().right();
                         let out = show(ui, &schema, &mut values, &[]);
                         assert!(out.errors.is_empty(), "{path:?}: {:?}", out.errors);
+                        assert!(out.changed_fields.is_empty(), "{path:?}");
+                        assert_eq!(values, before, "{path:?}");
+                        for group in schema["groups"].as_array().unwrap() {
+                            for control in variant_playback::regular_controls(group) {
+                                let id = control["id"].as_str().unwrap();
+                                assert_eq!(
+                                    out.rendered.contains_key(id),
+                                    control_visible(control, &before),
+                                    "{path:?}: {id}"
+                                );
+                            }
+                        }
                         for (id, rect) in out.rendered {
                             assert!(
                                 rect.right() <= right + 1.,
@@ -681,12 +667,14 @@ mod tests {
                 });
                 (output, out, right)
             };
-            let initial = frame(vec![]).0;
+            let (initial, common, _) = frame(vec![]);
+            assert!(common.rendered.contains_key("duration"));
+            assert!(!common.rendered.contains_key("size"));
             let pos = initial
                 .shapes
                 .iter()
                 .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == "高级设置" => {
+                    egui::Shape::Text(text) if text.galley.job.text == "细节" => {
                         Some(text.visual_bounding_rect().center())
                     }
                     _ => None,
@@ -705,13 +693,9 @@ mod tests {
             assert!(out.errors.is_empty());
             assert!(out.changed_fields.is_empty());
             assert!(out.rendered["quality"].right() <= right + 1. / scale);
-            assert!(out.rendered["size"].left() > out.rendered["duration"].left());
-            for (id, value) in [
-                ("duration", "0.90秒"),
-                ("size", "2.75×"),
-                ("saturation", "78%"),
-                ("hue", "0°"),
-            ] {
+            assert!(!out.rendered.contains_key("duration"));
+            assert!(!out.rendered.contains_key("hue"));
+            for (id, value) in [("size", "2.75×"), ("saturation", "78%")] {
                 assert!(
                     (out.rendered[id].right() - right).abs() <= 1. / scale,
                     "{id}"
@@ -754,9 +738,9 @@ mod tests {
         assert!(out.errors.is_empty());
         assert!(!out.rendered.contains_key("hidden"));
         assert!(!out.rendered.contains_key("size"));
-        for pair in ["light", "sat", "bg"].windows(2) {
-            assert!(out.rendered[pair[0]].bottom() <= out.rendered[pair[1]].top());
-        }
+        assert!(!out.rendered.contains_key("sat"));
+        assert!(out.rendered.contains_key("light"));
+        assert!(!out.rendered.contains_key("bg"));
     }
 
     #[test]
@@ -772,7 +756,8 @@ mod tests {
                 assert!(
                     out.rendered["diskPalette"].bottom() < out.rendered["starBrightness"].top()
                 );
-                assert!(out.rendered["starColor"].bottom() < out.rendered["skyMode"].top());
+                assert!(out.rendered.contains_key("starColor"));
+                assert!(!out.rendered.contains_key("skyMode"));
                 assert!(!out.rendered.contains_key("lensStrength"));
             });
         });
@@ -785,7 +770,7 @@ mod tests {
             })
             .filter(|s| ["黑洞与吸积盘", "恒星", "远景天空", "前景", "背景"].contains(s))
             .collect();
-        assert_eq!(headings, ["黑洞与吸积盘", "恒星", "远景天空"]);
+        assert_eq!(headings, ["背景", "黑洞与吸积盘", "恒星"]);
     }
 
     #[test]

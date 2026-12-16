@@ -104,6 +104,8 @@ public:
   bool hasSchema(const std::string& id) const;
   std::string schemaError(const std::string& id) const;
   PackSettingsCandidate current(const std::string& id);
+  PackSettingsCandidate previewRegistration(const std::string& id, const std::filesystem::path& directory,
+                                           const std::filesystem::path& schemaFile, std::string_view kind) const;
   PackSettingsCandidate prepare(const std::string& id, const nlohmann::json& patch,
                                std::optional<std::uint64_t> expected={}, bool reset=false);
   PackSettingsCandidate migrate(const std::string& id, const nlohmann::json& legacy);
@@ -120,6 +122,7 @@ private:
     std::filesystem::file_time_type schemaTime{};
     std::uintmax_t schemaBytes=0;
     std::string schemaSource;
+    std::optional<std::size_t> compactSchemaBytes;
     nlohmann::json defaults=nlohmann::json::object();
     std::shared_ptr<const VariantPlayback> playback;
     std::string error;

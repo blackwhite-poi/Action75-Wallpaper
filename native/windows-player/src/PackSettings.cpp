@@ -1,3 +1,4 @@
+#include "NativePath.h"
 #include "PackSettings.h"
 #include <algorithm>
 #include <chrono>
@@ -123,7 +124,8 @@ std::vector<const json*> controls(const json& schema) {
   return result;
 }
 const json* findControl(const json& schema,const std::string& id) {
-  for(const auto* control:controls(schema)) if(control->at("id")==id) return control;
+  if(!schema.is_null()) for(const auto& group:schema.at("groups"))
+    for(const auto& control:group.at("controls")) if(control.at("id")==id) return &control;
   return nullptr;
 }
 bool playbackControl(const VariantPlayback* playback,const json& control) {
@@ -203,12 +205,14 @@ const json* findLocalPalette(const json& control,const std::string& id) {
   for(const auto& palette:control.at("palettes")) if(palette.at("id")==id) return &palette;
   return nullptr;
 }
-json mapping(const json& control) {
+const json& mapping(const json& control) {
+  static const json identity={{"type","identity"}};
   const auto& binding=control.at("binding");
-  return binding.value("mapping",json{{"type","identity"}});
+  const auto it=binding.find("mapping");
+  return it==binding.end() ? identity : *it;
 }
 double mapNumber(const json& control,double value) {
-  const auto map=mapping(control);
+  const auto& map=mapping(control);
   const auto type=map.value("type",std::string("identity"));
   if(type=="identity") return value;
   if(type=="piecewise") {
@@ -229,7 +233,7 @@ double mapNumber(const json& control,double value) {
   return number(map.at("outputMin"))+(number(map.at("outputMax"))-number(map.at("outputMin")))*t;
 }
 double inverseNumber(const json& control,double value) {
-  const auto map=mapping(control);
+  const auto& map=mapping(control);
   const auto type=map.value("type",std::string("identity"));
   double result=value;
   if(type=="piecewise") {
@@ -347,7 +351,7 @@ void validateChecklist(const json& control,const json& value) {
 }
 void validateValue(const json& control,const json& value,const VariantPlayback* playback=nullptr,
                    bool authorValues=false) {
-  const auto type=control.at("type").get<std::string>();
+  const auto& type=control.at("type").get_ref<const std::string&>();
   if(type=="slider") {
     const double v=number(value);
     if(v<number(control.at("min")) || v>number(control.at("max"))) throw std::runtime_error("Wallpaper slider value is out of range");
@@ -358,7 +362,8 @@ void validateValue(const json& control,const json& value,const VariantPlayback* 
       validateChecklist(control,value);
     } else {
       bool valid=false;
-      for(const auto& option:control.at("options")) if(option.at("value")==value) valid=true;
+      for(const auto& option:control.at("options"))
+        if(option.at("value")==value) { valid=true; break; }
       if(!valid) throw std::runtime_error("Unknown wallpaper setting option");
     }
   } else if(type=="color") {
@@ -385,7 +390,7 @@ void validateValue(const json& control,const json& value,const VariantPlayback* 
     }
     return;
   }
-  const auto target=control.at("binding").at("target").get<std::string>();
+  const auto& target=control.at("binding").at("target").get_ref<const std::string&>();
   if(colorTarget(target) || target=="effectPalette") return;
   const double v=mapNumber(control,value.is_boolean() ? (value.get<bool>() ? 1.0 : 0.0) : number(value));
   const auto range=targetRange(target);
@@ -395,7 +400,7 @@ void validateValue(const json& control,const json& value,const VariantPlayback* 
     throw std::runtime_error("Fireworks key interval must be a positive integer");
 }
 void validateMapping(const json& control) {
-  const auto map=mapping(control);
+  const auto& map=mapping(control);
   if(!map.is_object()) throw std::runtime_error("Wallpaper setting mapping must be an object");
   const auto type=map.value("type",std::string("identity"));
   if(type=="identity") return;
@@ -443,8 +448,12 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
     if(!identifier(id) || !groupIds.insert(id).second || label.empty() || label.size()>512 ||
         !group.at("controls").is_array()) throw std::runtime_error("Invalid wallpaper settings group");
     for(const auto& control:group["controls"]) {
-      if(++count>64) throw std::runtime_error("A wallpaper exposes at most 64 settings");
       const auto cid=control.at("id").get<std::string>(),type=control.at("type").get<std::string>();
+      // Reserve a single native background slot for packs already at the limit.
+      // The ID uniqueness check below prevents a second exemption.
+      const bool backdrop=authorValues && cid=="backgroundBrightness" && type=="slider" &&
+        control.value("surface","")=="background" && control.value("appearance","")=="brightness";
+      if(!backdrop && ++count>64) throw std::runtime_error("A wallpaper exposes at most 64 settings plus native background brightness");
       const auto title=control.at("label").get<std::string>();
       if(!identifier(cid) || defaults.contains(cid) || title.empty() || title.size()>512)
         throw std::runtime_error("Invalid or duplicate wallpaper control ID");
@@ -483,9 +492,14 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
       if(type=="select") {
         const auto& options=control.at("options");
         if(!options.is_array() || options.empty() || options.size()>64) throw std::runtime_error("Invalid select options");
-        for(const auto& option:options) {
-          if(!option.is_object() || !option.contains("value") || !option.at("label").is_string())
-            throw std::runtime_error("Invalid select option");
+        for(auto option=options.begin();option!=options.end();++option) {
+          if(!option->is_object() || !option->contains("value") || !option->at("label").is_string() ||
+             option->at("label").get_ref<const std::string&>().find_first_not_of(" \t\r\n")==std::string::npos)
+            throw std::runtime_error("Invalid select option: "+cid);
+          if(std::any_of(options.begin(),option,[&](const json& prior) {
+               return prior.at("value")==option->at("value");
+             }))
+            throw std::runtime_error("Duplicate select option value: "+cid);
         }
         if(control.contains("checklist")) {
           const auto& checklist=control.at("checklist");
@@ -545,17 +559,24 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
         validateValue(control,false,rules,authorValues);
         validateValue(control,true,rules,authorValues);
       }
-      if(type=="select") for(const auto& option:control["options"])
+      if(type=="select" && (!authorValues || control.contains("checklist"))) for(const auto& option:control["options"])
         validateValue(control,option.at("value"),rules,authorValues);
       defaults[cid]=control.at("default");
     }
   }
+  // A control has at most one visibility dependency. Follow already registered
+  // edges when adding each one, including references across different groups.
+  std::unordered_map<std::string,std::string> visibility;
   for(const auto* control:controls(schema)) if(control->contains("visibleWhen")) {
     const auto& condition=control->at("visibleWhen");
+    const auto& id=control->at("id").get_ref<const std::string&>();
     const auto ref=condition.at("id").get<std::string>();
     const auto* referenced=findControl(schema,ref);
-    if(!referenced || ref==control->at("id") || !condition.contains("equals")) throw std::runtime_error("Invalid control visibility condition");
+    if(!referenced || !condition.contains("equals")) throw std::runtime_error("Invalid control visibility condition: "+id);
     validateValue(*referenced,condition.at("equals"),rules,authorValues);
+    visibility.emplace(id,ref);
+    for(auto next=visibility.find(ref);next!=visibility.end();next=visibility.find(next->second))
+      if(next->first==id) throw std::runtime_error("Cyclic control visibility condition: "+id);
   }
   if(schema.contains("orderedRange")) {
     const auto& range=schema.at("orderedRange");
@@ -569,13 +590,28 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
   }
   return defaults;
 }
-void validateValues(const json& schema,const json& values,const VariantPlayback* playback,bool authorValues) {
+// Walk the schema once and look up values in the JSON object's existing index.
+// No pointers survive a schema eviction or a copy of the candidate.
+void validateValues(const json& schema,const json& values,const VariantPlayback* playback,bool authorValues,
+                    const std::string& packId={}) {
   if(!values.is_object()) throw std::runtime_error("Wallpaper values must be an object");
-  for(auto item=values.begin();item!=values.end();++item) {
-    const auto* control=findControl(schema,item.key());
-    if(!control) throw std::runtime_error("Unknown wallpaper setting: "+item.key());
-    validateValue(*control,item.value(),playback,authorValues);
+  std::size_t matched=0;
+  if(!schema.is_null()) for(const auto& group:schema.at("groups")) for(const auto& control:group.at("controls")) {
+    const auto& id=control.at("id").get_ref<const std::string&>();
+    const auto item=values.find(id);
+    if(item==values.end()) continue;
+    try {
+      validateValue(control,*item,playback,authorValues);
+    } catch(const std::exception& error) {
+      if(packId.empty()) throw;
+      throw std::runtime_error("Wallpaper "+packId+", setting "+id+": "+error.what());
+    }
+    ++matched;
   }
+  // Partial patches are valid. Search for the offending key only on error.
+  if(matched!=values.size())
+    for(auto it=values.begin();it!=values.end();++it)
+      if(!findControl(schema,it.key())) throw std::runtime_error("Unknown wallpaper setting: "+it.key());
 }
 bool restoreRenamedFireworksControls(PackSettingsCandidate& candidate,const json& saved) {
   if(candidate.id!="night-fireworks" || !candidate.playback) return false;
@@ -637,6 +673,17 @@ std::uint64_t nextRevision(std::uint64_t revision) {
   if(revision==std::numeric_limits<std::uint64_t>::max()) throw std::runtime_error("Wallpaper settings revision is exhausted");
   return revision+1;
 }
+json settingsReply(const PackSettingsCandidate& candidate,const json& schema) {
+  json result=json::object();
+  result["packId"]=candidate.id;
+  result["schema"]=schema;
+  result["values"]=candidate.values;
+  result["revision"]=candidate.revision;
+  return result;
+}
+void checkReplySize(std::size_t bytes) {
+  if(bytes>60*1024) throw std::runtime_error("Wallpaper settings reply exceeds its protocol limit");
+}
 }
 
 PackSettingsStore::PackSettingsStore(std::filesystem::path directory):stateDirectory_(std::move(directory)) {}
@@ -680,6 +727,8 @@ void PackSettingsStore::registerPack(const std::string& id,const std::filesystem
     if(ec) throw std::runtime_error("Wallpaper settings file is unavailable");
     if(!schemaFile.empty()) {
       auto base=std::filesystem::weakly_canonical(directory),file=std::filesystem::weakly_canonical(schemaFile);
+      base=nativeAbsolutePath(base);
+      file=nativeAbsolutePath(file);
       const auto relative=file.lexically_relative(base);
       if(relative.empty() || *relative.begin()==L".." || !std::filesystem::is_regular_file(file))
         throw std::runtime_error("Wallpaper settings must remain inside the wallpaper directory");
@@ -771,6 +820,16 @@ bool PackSettingsStore::hasSchema(const std::string& id) const {
   const auto& item=entry(id);return item.error.empty() && !item.schemaSource.empty();
 }
 std::string PackSettingsStore::schemaError(const std::string& id) const {return entry(id).error;}
+PackSettingsCandidate PackSettingsStore::previewRegistration(const std::string& id,
+    const std::filesystem::path& directory, const std::filesystem::path& file, std::string_view kind) const {
+  // Keep the active revision editable until its replacement has a first frame.
+  // Copy only this entry so the revision floor agrees with registerPack at commit.
+  PackSettingsStore preview(stateDirectory_);
+  if (const auto item = entries_.find(id); item != entries_.end())
+    preview.entries_.emplace(id, item->second);
+  preview.registerPack(id, directory, file, kind);
+  return preview.current(id);
+}
 PackSettingsCandidate PackSettingsStore::current(const std::string& id) {
   refresh(id);
   auto& item=entry(id);
@@ -789,12 +848,13 @@ PackSettingsCandidate PackSettingsStore::current(const std::string& id) {
       const auto revision=stored.value("revision",std::uint64_t{1});
       if(!revision) throw std::runtime_error("Invalid wallpaper profile revision");
       bool evolved=stored["values"].size()!=item.defaults.size();
-      for(auto value=stored["values"].begin();value!=stored["values"].end();++value) {
-        const auto* control=findControl(schema,value.key());
-        if(!control) {evolved=true;continue;}
+      for(const auto* control:controls(schema)) {
+        const auto& key=control->at("id").get_ref<const std::string&>();
+        const auto value=stored["values"].find(key);
+        if(value==stored["values"].end()) {evolved=true;continue;}
         try {
           validateValue(*control,value.value(),candidate.playback.get(),candidate.authorValues);
-          candidate.values[value.key()]=value.value();
+          candidate.values.at(key)=value.value();
         }
         catch(const std::exception&) {evolved=true;}
       }
@@ -826,20 +886,17 @@ PackSettingsCandidate PackSettingsStore::prepare(const std::string& id,const jso
   }
   if(expected && *expected!=candidate.revision) throw std::runtime_error("Wallpaper settings changed; refresh before applying");
   if(!patch.is_object()) throw std::runtime_error("Wallpaper settings patch must be an object");
-  const auto old=candidate.values;
-  if(reset) candidate.values=entry(id).defaults;
-  else for(auto value=patch.begin();value!=patch.end();++value) {
-    const auto* control=findControl(candidate.schema,value.key());
-    if(!control) throw std::runtime_error("Unknown wallpaper setting: "+value.key());
-    try {
-      validateValue(*control,value.value(),candidate.playback.get(),candidate.authorValues);
-    } catch(const std::exception& error) {
-      throw std::runtime_error("Wallpaper "+id+", setting "+value.key()+": "+error.what());
-    }
-    candidate.values[value.key()]=value.value();
+  const auto& item=entry(id);
+  const auto& old=item.loaded ? item.profile.values : item.defaults;
+  if(reset) candidate.values=item.defaults;
+  else {
+    validateValues(candidate.schema,patch,candidate.playback.get(),candidate.authorValues,id);
+    candidate.values.update(patch);
   }
-  normalizeImpactRange(candidate,patch);
-  validateValues(candidate.schema,candidate.values,candidate.playback.get(),candidate.authorValues);
+  // The stored profile and defaults were validated on load. Only a crossing
+  // range can change another control outside the validated patch.
+  if(normalizeImpactRange(candidate,patch))
+    validateValues(candidate.schema,candidate.values,candidate.playback.get(),candidate.authorValues,id);
   if(candidate.values!=old) candidate.revision=nextRevision(candidate.revision);
   return candidate;
 }
@@ -850,8 +907,17 @@ void PackSettingsStore::commit(const PackSettingsCandidate& candidate,bool persi
   if(item.loaded && !item.backupBeforeWrite && item.persistedRevision==candidate.revision &&
      item.profile.revision==candidate.revision && item.profile.values==candidate.values)
     return;
-  validateValues(materializeSchema(candidate.id,item),candidate.values,item.playback.get(),item.authorValues);
-  (void)bundle(candidate);
+  const auto& schema=materializeSchema(candidate.id,item);
+  validateValues(schema,candidate.values,item.playback.get(),item.authorValues);
+  if(candidate.values.size()!=item.defaults.size())
+    throw std::runtime_error("Incomplete wallpaper settings profile");
+  if(schema!=candidate.schema)
+    throw std::runtime_error("Wallpaper schema changed; refresh before applying");
+  // Measure the actual wire envelope with a null placeholder. Reuse the compact
+  // schema size until a new registration replaces this entry, even after eviction.
+  if(!item.compactSchemaBytes) item.compactSchemaBytes=schema.dump().size();
+  checkReplySize(settingsReply(candidate,nullptr).dump().size()-std::string_view("null").size()+
+                 *item.compactSchemaBytes);
   if(persist) {
     const auto file=profileFile(candidate.id);
     if(!candidate.recoveryBackup.empty() && !sameProfileContents(file,candidate.recoveryBackup))
@@ -887,8 +953,8 @@ PackAppearance PackSettingsStore::evaluate(const PackSettingsCandidate& candidat
   bool supportsPaletteRotation=false;
   for(const auto* control:controls(candidate.schema)) {
     if(playbackControl(playback,*control)) continue;
-    const auto& binding=control->at("binding");const auto target=binding.at("target").get<std::string>();
-    const auto& value=candidate.values.at(control->at("id").get<std::string>());
+    const auto& binding=control->at("binding");const auto& target=binding.at("target").get_ref<const std::string&>();
+    const auto& value=candidate.values.at(control->at("id").get_ref<const std::string&>());
     if(target=="keycap.outlineColor") {result.keycapOutlineColor=rgb(value);continue;}
     if(target=="effectColor") {result.color=rgb(value);continue;}
     if(target=="background.color") {result.backgroundColor=rgb(value);continue;}
@@ -999,13 +1065,14 @@ json PackSettingsStore::legacyPatch(const std::string& id,const json& legacy) {
   }
   const auto before=evaluate(profile);
   json patch=json::object();
+  const auto items=controls(profile.schema);
   const std::vector<std::pair<std::string,double>> factors{
     {"effectBrightness",before.brightness},{"effectScale",before.scale},{"effectIntensity",before.intensity},
     {"effectSaturation",before.saturation},{"effect.speed",before.speed},{"sprite.duration",before.spriteDuration}};
   for(const auto& factor:factors) if(legacy.contains(factor.first)) {
     const double requested=number(legacy.at(factor.first));
     const json* bound=nullptr;
-    for(const auto* control:controls(profile.schema)) {
+    for(const auto* control:items) {
       if(playbackControl(profile.playback.get(),*control)) continue;
       const auto& target=control->at("binding").at("target");
       if(target==factor.first || (factor.first=="effectScale" && target=="fireworks.spread"))
@@ -1030,7 +1097,7 @@ json PackSettingsStore::legacyPatch(const std::string& id,const json& legacy) {
     }
     patch[bound->at("id").get<std::string>()]=value;
   }
-  for(const auto* control:controls(profile.schema)) {
+  for(const auto* control:items) {
     if(playbackControl(profile.playback.get(),*control)) continue;
     const auto target=control->at("binding").at("target").get<std::string>();
     const auto cid=control->at("id").get<std::string>();
@@ -1044,7 +1111,7 @@ json PackSettingsStore::legacyPatch(const std::string& id,const json& legacy) {
   }
   if(legacy.contains("effectColor") && rgb(legacy.at("effectColor"))!=before.color) {
     bool bound=false;
-    for(const auto* control:controls(profile.schema))
+    for(const auto* control:items)
       if(!playbackControl(profile.playback.get(),*control) &&
           control->at("binding").at("target")=="effectColor") bound=true;
     if(!bound) throw std::runtime_error("This wallpaper does not expose a global color filter");
@@ -1088,8 +1155,8 @@ PackSettingsCandidate PackSettingsStore::migrate(const std::string& id,const jso
   return prepare(id,patch);
 }
 json PackSettingsStore::bundle(const PackSettingsCandidate& candidate) const {
-  json result={{"packId",candidate.id},{"schema",candidate.schema},{"values",candidate.values},{"revision",candidate.revision}};
-  if(result.dump().size()>60*1024) throw std::runtime_error("Wallpaper settings reply exceeds its protocol limit");
+  auto result=settingsReply(candidate,candidate.schema);
+  checkReplySize(result.dump().size());
   return result;
 }
 }

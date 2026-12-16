@@ -12,7 +12,7 @@ const DISPLAY: &str = "Action75 Display";
 pub const FEEDBACK: f32 = 0.13;
 pub const PAGE: f32 = 0.17;
 pub const PANEL: f32 = 0.22;
-pub const THEME: f32 = 0.20;
+pub const THEME: f32 = 0.36;
 
 pub fn display_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(DISPLAY.into()))
@@ -87,7 +87,13 @@ pub fn animate(ctx: &egui::Context, id: Id, on: bool, seconds: f32) -> f32 {
     if duration == 0. {
         return u8::from(on) as f32;
     }
-    ctx.animate_bool_with_time_and_easing(id, on, duration, ease_out)
+    // egui mirrors the easing function on a closing transition. A symmetric
+    // curve keeps the same position if the user reverses it mid-flight.
+    ctx.animate_bool_with_time_and_easing(id, on, duration, smooth)
+}
+
+pub fn smooth(t: f32) -> f32 {
+    t * t * (3. - 2. * t)
 }
 
 /// Motion follows Windows' "Animation effects" setting.
@@ -164,6 +170,47 @@ struct Colors {
 }
 
 impl Colors {
+    fn wallpaper(self, base: Color32, amount: f32) -> (Self, bool) {
+        // Text contrast follows the actual paper under the controls, not
+        // the saved light/dark preference. No theme setting is overwritten.
+        let ground = mix(self.ground, base, amount);
+        let linear = egui::Rgba::from(ground);
+        let light = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+        let dark = light < 0.18;
+        let ink = if dark { Color32::WHITE } else { Color32::BLACK };
+        let contrast = if (0.10..0.36).contains(&light) {
+            1.
+        } else {
+            0.94
+        };
+        let face = if dark {
+            mix(ground, ink, 0.081)
+        } else {
+            mix(ground, Color32::WHITE, 0.37)
+        };
+        let colors = Self {
+            bright: mix(self.bright, base, amount),
+            ground,
+            cast: mix(self.cast, base, amount),
+            ink: mix(ground, ink, contrast),
+            muted: mix(
+                ground,
+                ink,
+                if (0.08..0.42).contains(&light) {
+                    0.91
+                } else {
+                    0.72
+                },
+            ),
+            face,
+            edge: mix(ground, ink, 0.34),
+            selected: mix(ground, ink, 0.17),
+            trace: mix(ground, ink, 0.28),
+            error: Colors::at(if dark { 1. } else { 0. }).error,
+        };
+        (colors, dark)
+    }
+
     fn at(t: f32) -> Self {
         let gray = |light, dark| mix(Color32::from_gray(light), Color32::from_gray(dark), t);
         // Interpolating dark and light ink would become unreadable halfway
@@ -197,7 +244,7 @@ impl Colors {
     }
 }
 
-fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let channel = |a: u8, b: u8| egui::lerp(a as f32..=b as f32, t).round() as u8;
     Color32::from_rgb(
         channel(a.r(), b.r()),
@@ -213,11 +260,17 @@ fn gray_alpha(color: Color32, alpha: f32) -> Color32 {
 #[derive(Default)]
 pub struct Shell {
     animations: Option<bool>,
+    wave: Option<(f64, Pos2, InterfaceTheme)>,
     tone: Option<u8>,
     surface: Option<(Rect, u8, bool, Arc<Mesh>)>,
+    wallpaper: Option<(Color32, u8)>,
 }
 
 impl Shell {
+    pub fn theme_wave(&mut self, ctx: &egui::Context, origin: Pos2, theme: InterfaceTheme) {
+        self.wave = Some((ctx.input(|i| i.time), origin, theme));
+    }
+
     pub fn clear_color(&self, theme: InterfaceTheme) -> [f32; 4] {
         let tone = self.tone.unwrap_or(if theme == InterfaceTheme::Graphite {
             255
@@ -229,7 +282,13 @@ impl Shell {
             .to_normalized_gamma_f32()
     }
 
-    pub fn paint(&mut self, ctx: &egui::Context, theme: InterfaceTheme, acrylic: bool) {
+    pub fn paint(
+        &mut self,
+        ctx: &egui::Context,
+        theme: InterfaceTheme,
+        acrylic: bool,
+        wallpaper: Option<(Color32, f32)>,
+    ) {
         let enabled = *self.animations.get_or_insert_with(system_animates);
         if self.tone.is_none() {
             ctx.style_mut(|style| style.animation_time = if enabled { PAGE } else { 0. });
@@ -241,16 +300,31 @@ impl Shell {
             THEME,
         );
         let tone = (255. * t).round() as u8;
-        let colors = Colors::at(tone as f32 / 255.);
-        if self.tone != Some(tone) {
+        let wallpaper = wallpaper
+            .map(|(c, a)| (c, (a * 255.).round() as u8))
+            .filter(|(_, a)| *a > 0);
+        let base = Colors::at(tone as f32 / 255.);
+        let (colors, dark) = if let Some((color, alpha)) = wallpaper {
+            base.wallpaper(color, alpha as f32 / 255.)
+        } else {
+            (base, tone >= 118)
+        };
+        let acrylic = acrylic && wallpaper.is_none();
+        if self.tone != Some(tone) || self.wallpaper != wallpaper {
             self.tone = Some(tone);
-            apply_visuals(ctx, colors, tone >= 118);
+            self.wallpaper = wallpaper;
+            self.surface = None;
+            apply_visuals(ctx, colors, dark);
         }
         let rect = ctx.content_rect();
         if rect.is_positive() {
-            if !self.surface.as_ref().is_some_and(|(bounds, step, glass, _)| {
-                *bounds == rect && *step == tone && *glass == acrylic
-            }) {
+            if !self
+                .surface
+                .as_ref()
+                .is_some_and(|(bounds, step, glass, _)| {
+                    *bounds == rect && *step == tone && *glass == acrylic
+                })
+            {
                 self.surface = Some((
                     rect,
                     tone,
@@ -261,6 +335,43 @@ impl Shell {
             if let Some((_, _, _, mesh)) = &self.surface {
                 ctx.layer_painter(egui::LayerId::background())
                     .add(egui::Shape::Mesh(mesh.clone()));
+            }
+            if let Some((started, origin, destination)) = self.wave {
+                let elapsed = (ctx.input(|i| i.time) - started) as f32;
+                let duration = motion_duration(ctx, THEME);
+                if elapsed >= duration {
+                    self.wave = None;
+                } else {
+                    let p = elapsed / duration;
+                    let color = Colors::at(if destination == InterfaceTheme::Graphite {
+                        1.
+                    } else {
+                        0.
+                    })
+                    .ground;
+                    let mut mesh = Mesh::default();
+                    let extent = rect.size().length();
+                    let front = (p * 1.45 - 0.15) * extent;
+                    // Blend only the moving front into the shell. Controls and
+                    // artwork stay untouched and never need a screenshot copy.
+                    for y in 0..=16 {
+                        for x in 0..=24 {
+                            let point =
+                                rect.min + vec2(x as f32 / 24., y as f32 / 16.) * rect.size();
+                            let distance = (front - origin.distance(point)) / (extent * 0.32);
+                            let intensity =
+                                (1. - distance.abs()).max(0.) * (p * std::f32::consts::PI).sin();
+                            mesh.colored_vertex(point, gray_alpha(color, intensity * 0.24));
+                            if y < 16 && x < 24 {
+                                let i = y * 25 + x;
+                                mesh.add_triangle(i, i + 1, i + 25);
+                                mesh.add_triangle(i + 1, i + 26, i + 25);
+                            }
+                        }
+                    }
+                    ctx.layer_painter(egui::LayerId::background()).add(mesh);
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -517,6 +628,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn expanded_preview_uses_one_opaque_ground_in_both_themes() {
+        for theme in [0., 1.] {
+            for (base, dark) in [
+                (Color32::from_rgb(8, 15, 34), true),
+                (Color32::from_rgb(231, 214, 189), false),
+            ] {
+                let (colors, is_dark) = Colors::at(theme).wallpaper(base, 1.);
+                assert_eq!([colors.bright, colors.ground, colors.cast], [base; 3]);
+                assert_eq!(is_dark, dark);
+            }
+        }
+    }
+
+    #[test]
     fn page_reveal_settles_the_controls_without_changing_scroll_extent() {
         let ctx = egui::Context::default();
         let mut reveal = Reveal::default();
@@ -561,5 +686,45 @@ mod tests {
         ctx.style_mut(|style| style.animation_time = 0.);
         let (reduced_motion, _) = sample(1.22, true);
         assert_eq!(reduced_motion, settled);
+    }
+}
+
+/// Brief highlight on the first engraved lip. The bend is the same cubic
+/// as the one in add_case_traces, in the original 1600 × 1000 design space.
+pub fn trace_light(painter: &egui::Painter, rect: Rect, color: Color32, t: f32) {
+    let head = t * 1960. - 40.;
+    let map = |v: Vec2| rect.min + v * (rect.size() / vec2(1600., 1000.));
+    let bend = |f: f32| {
+        let s = 1. - f;
+        vec2(1018., 74.) * s.powi(3)
+            + vec2(1099., 74.) * (3. * s * s * f)
+            + vec2(1112., 29.) * (3. * s * f * f)
+            + vec2(1163., 29.) * f.powi(3)
+    };
+    let segment = |a: Vec2, b: Vec2| {
+        let d = (head - a.x) / 300.;
+        if (0.0..1.0).contains(&d) {
+            let gain = (1. - d).powi(2);
+            painter.line_segment(
+                [map(a), map(b)],
+                Stroke::new(1.4_f32, color.gamma_multiply(gain * 0.91)),
+            );
+        }
+    };
+    for i in 0..126 {
+        let x = i as f32 * 8.;
+        if x + 8. > head - 300. && x < head {
+            segment(vec2(x, 74.), vec2(x + 8., 74.));
+        }
+    }
+    segment(vec2(1008., 74.), bend(0.));
+    for i in 0..16 {
+        segment(bend(i as f32 / 16.), bend((i + 1) as f32 / 16.));
+    }
+    for i in 0..55 {
+        let x = 1163. + i as f32 * 8.;
+        if x + 8. > head - 300. && x < head {
+            segment(vec2(x, 29.), vec2(x + 8., 29.));
+        }
     }
 }

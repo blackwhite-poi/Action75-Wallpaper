@@ -373,9 +373,6 @@
       },
       {
         "$include": "../../../wallpapers-native/keycap-glow/settings.json#/groups/5"
-      },
-      {
-        "$include": "native-library.json#/groups/performance"
       }
     ],
     "presentation": "layered"

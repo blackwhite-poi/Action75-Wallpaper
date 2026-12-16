@@ -8,12 +8,13 @@ namespace {
 struct Probe {
     float x = 0.5f, y = 0.5f;
     double litUntil = -1.0;
-    float foreground = 1.f, background = 1.f;
+    float foreground = 1.f, background = 1.f, backgroundBrightness = 1.f;
     void configure(const char *text) noexcept {
         try {
             auto values = nlohmann::json::parse(text ? text : "{}");
             foreground = std::clamp(values.value("foregroundOpacity", 100.f), 0.f, 100.f) / 100.f;
             background = std::clamp(values.value("backgroundOpacity", 100.f), 0.f, 100.f) / 100.f;
+            backgroundBrightness = std::clamp(values.value("backgroundBrightness", 100.f), 0.f, 200.f) / 100.f;
         } catch (...) {}
     }
 };
@@ -49,7 +50,8 @@ int32_t __cdecl render(void* instance, const A75Frame12* frame) noexcept {
 
     const auto& probe = *static_cast<const Probe*>(instance);
     const float b = probe.background, f = probe.foreground;
-    const float background[] = {0.02f*b, 0.07f*b, 0.12f*b, b};
+    const float gain = b * probe.backgroundBrightness;
+    const float background[] = {0.02f*gain, 0.07f*gain, 0.12f*gain, b};
     frame->commands->ClearRenderTargetView(frame->rtv, background, 0, nullptr);
     if (f == 0 || frame->seconds >= probe.litUntil)
         return -1;

@@ -1,6 +1,7 @@
 use super::Outcome;
 use eframe::egui::{self, Align, DragValue, Layout, RichText};
 use serde_json::{Map, Value, json};
+use std::collections::HashSet;
 
 pub(super) fn is_group(group: &Value) -> bool {
     matches!(
@@ -20,17 +21,21 @@ pub(super) fn regular_controls(group: &Value) -> impl Iterator<Item = &Value> + 
             &playback["interval"],
         ]
     });
-    let options = roles
+    let toggles = roles
         .and_then(|roles| controls.clone().find(|control| &control["id"] == roles[0]))
-        .and_then(|selection| selection["options"].as_array());
+        .and_then(|selection| selection["options"].as_array())
+        .map(|options| {
+            options
+                .iter()
+                .filter_map(|option| option["toggleId"].as_str())
+                .collect::<HashSet<_>>()
+        });
 
     controls.filter(move |control| {
         !legacy
             && control["id"].as_str().is_none_or(|id| {
                 !roles.is_some_and(|roles| roles.iter().any(|role| role.as_str() == Some(id)))
-                    && !options.is_some_and(|options| {
-                        options.iter().any(|option| option["toggleId"] == id)
-                    })
+                    && !toggles.as_ref().is_some_and(|ids| ids.contains(id))
             })
     })
 }
@@ -137,6 +142,12 @@ pub(super) fn show(
     if min == 0 || min > max {
         return Err("击键触发间隔范围无效");
     }
+    let step = match interval.get("step") {
+        None => 1,
+        Some(value) => whole_number(value)
+            .filter(|&s| s > 0 && s <= max - min)
+            .ok_or("击键触发间隔步长无效")?,
+    };
 
     let group_id = group["id"].as_str().unwrap_or(selection_id);
     ui.push_id(("variant-playback", group_id, selection_id), |ui| {
@@ -232,6 +243,7 @@ pub(super) fn show(
                     let prefix = ui.label(RichText::new("每按").size(13.));
                     let field = ui.add(
                         DragValue::new(&mut count)
+                            .speed(f64::from(step))
                             .range(min..=max)
                             .custom_parser(|text| text.trim().parse::<u32>().ok().map(f64::from))
                             .update_while_editing(false),
@@ -248,7 +260,16 @@ pub(super) fn show(
         #[cfg(test)]
         out.rendered.insert(interval_id.into(), response.rect);
         if response.changed() {
-            out.set_value(values, interval_id, json!(count));
+            let snapped = super::slider::canonical(
+                f64::from(count),
+                f64::from(min),
+                f64::from(max),
+                f64::from(step),
+            ) as u32;
+            let original = values.get(interval_id).unwrap_or(&interval["default"]);
+            if original.as_f64() != Some(f64::from(snapped)) {
+                out.set_value(values, interval_id, json!(snapped));
+            }
         }
         ui.add_space(8.);
     });
@@ -275,12 +296,11 @@ mod tests {
                 egui::CentralPanel::default().show(context, |ui| {
                     outcome = ui
                         .push_id(("pack-settings", &draft.selected), |ui| {
-                            super::super::show(
-                                ui,
-                                &draft.bundle.as_ref().unwrap().schema,
-                                &mut draft.values,
-                                &[],
-                            )
+                            // All sections are expanded in this playback fixture. Rendering
+                            // navigation too would force the search tooltip over the last column.
+                            let panel =
+                                super::super::Panel::new(&draft.bundle.as_ref().unwrap().schema);
+                            panel.show(ui, &mut draft.values, &[])
                         })
                         .inner;
                 });
@@ -428,6 +448,45 @@ mod tests {
 
         edit_interval(&context, &mut draft, "keyInterval", "3");
         assert_eq!(draft.patch()["keyInterval"], 3);
+    }
+
+    #[test]
+    fn interval_edits_snap_from_minimum_without_rewriting_an_old_value() {
+        let mut schema: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/variant-playback/replacement/settings.json"
+        ))
+        .unwrap();
+        let interval = schema["groups"][0]["controls"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"] == "keysPerBeat")
+            .unwrap();
+        interval["min"] = json!(2);
+        interval["max"] = json!(11);
+        interval["step"] = json!(3);
+        interval["default"] = json!(2);
+        let mut values = defaults(&schema);
+        values.insert("keysPerBeat".into(), json!(4));
+        let context = Context::default();
+        let mut draft = Draft::default();
+        let selection = draft.select("test".into());
+        assert!(draft.load(
+            "test",
+            selection,
+            Bundle {
+                pack_id: "test".into(),
+                schema,
+                values,
+                revision: json!(1),
+            }
+        ));
+        let (initial, _) = frame(&context, &mut draft, vec![]);
+        assert!(initial.changed_fields.is_empty() && draft.patch().is_empty());
+        assert_eq!(draft.values["keysPerBeat"], 4);
+        edit_interval(&context, &mut draft, "keysPerBeat", "7");
+        assert_eq!(draft.patch()["keysPerBeat"], 8);
+        assert_eq!(draft.patch().len(), 1);
     }
 
     #[test]

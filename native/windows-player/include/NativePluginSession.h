@@ -16,7 +16,7 @@ public:
   NativePluginSession &operator=(const NativePluginSession &) = delete;
   bool start(ID3D11Device *, const std::filesystem::path &packRoot,
              const std::filesystem::path &module, unsigned width, unsigned height,
-             const std::string &settingsJson, std::string &error);
+             const std::string &settingsJson, std::string &error, HANDLE cancel = nullptr);
   bool start12(ID3D12Device *, const std::filesystem::path &packRoot,
                const std::filesystem::path &module, unsigned width, unsigned height,
                const std::string &settingsJson, std::string &error,
@@ -29,10 +29,13 @@ public:
   bool renderComposition(double seconds, int32_t &nextDelay, CompositionFrame frame,
                          HRESULT &present, std::string &error, HANDLE cancel = nullptr);
   bool compositionDeviceLost() const noexcept;
+  // Before returning success, observe workerDone on the CPU and signal (or
+  // enqueue a signal of) workerDone + 1 after the host finishes reading.
   using Copy12 = std::function<bool(ID3D12Resource *,ID3D12Fence *,UINT64,std::string &)>;
   bool render12(double seconds,int32_t &nextDelay,const Copy12 &copy,std::string &error,
                 HANDLE cancel = nullptr);
   bool initializationTimedOutInPlugin() const noexcept { return initializationTimedOutInPlugin_; }
+  bool compositionDeviceUnsupported() const noexcept { return compositionDeviceUnsupported_; }
   bool event(const A75Event &, std::string &error);
   std::string takeSettingsPatch();
   bool hitTest(float x, float y, bool &hit, std::string &error);
@@ -49,5 +52,6 @@ private:
   std::unique_ptr<Impl> impl_;
   bool stoppedWithCompositionDeviceLoss_ = false;
   bool initializationTimedOutInPlugin_ = false;
+  bool compositionDeviceUnsupported_ = false;
 };
 } // namespace action75

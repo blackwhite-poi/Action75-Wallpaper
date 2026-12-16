@@ -19,7 +19,10 @@ pub fn report(controller_renderer: &str, status: &Value, error: &str) -> String 
         let _ = write!(report, " · 工作集 {memory:.1} MiB");
     }
     if status["running"] == true {
-        let renderer = status["renderer"].as_str().unwrap_or("D3D11");
+        let renderer = status["renderer"]
+            .as_str()
+            .filter(|name| !name.is_empty() && *name != "none")
+            .unwrap_or("渲染器未就绪");
         let _ = write!(report, "\n播放器 {renderer}");
         if let Some(adapter) = status["gpuAdapter"]
             .as_str()
@@ -33,13 +36,15 @@ pub fn report(controller_renderer: &str, status: &Value, error: &str) -> String 
         if status["monitorConnected"] == true {
             report.push_str("\n键盘副屏 已连接");
             if let (Some(width), Some(height)) = (
-                status["outputWidth"].as_u64(),
-                status["outputHeight"].as_u64(),
-            ) {
+                status["outputWidth"].as_u64().filter(|&v| v > 0),
+                status["outputHeight"].as_u64().filter(|&v| v > 0),
+            ) && status["outputReady"] != false {
                 let _ = write!(report, " · {width}×{height}");
+            } else {
+                report.push_str(" · 输出未就绪");
             }
             if let Some(fps) = status["fps"].as_u64() {
-                let _ = write!(report, " · {fps} FPS");
+                let _ = write!(report, " · 目标 {fps} FPS");
             }
         } else {
             report.push_str("\n键盘副屏 未连接");
@@ -70,6 +75,20 @@ pub fn working_set_bytes(process: HANDLE) -> Option<u64> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn connected_monitor_does_not_imply_a_rendering_surface() {
+        let status = json!({
+            "running":true, "monitorConnected":true, "outputReady":false,
+            "renderer":"none", "outputWidth":0, "outputHeight":0, "fps":60
+        });
+        let text = report("DirectX 12", &status, "DX12 设备创建失败（0x887A0004）");
+        for expected in ["渲染器未就绪", "已连接 · 输出未就绪", "目标 60 FPS", "0x887A0004"] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("0×0"));
+        assert!(!text.contains("播放器 none"));
+    }
 
     #[test]
     fn diagnostics_include_rendering_details_and_omit_internal_identifiers() {

@@ -123,6 +123,10 @@ add_test(NAME native_paintball_controls COMMAND action75_paintball_controls_test
 add_library(action75_native_plugin STATIC src/NativePluginSession.cpp)
 target_include_directories(action75_native_plugin PUBLIC include)
 target_link_libraries(action75_native_plugin PUBLIC d3d11 dxgi advapi32 userenv user32 ole32)
+option(ACTION75_WORKER_HANG_DIAGNOSTICS "Capture local wallpaper worker minidumps on timeout" OFF)
+if(ACTION75_WORKER_HANG_DIAGNOSTICS)
+    target_compile_definitions(action75_native_plugin PUBLIC ACTION75_WORKER_HANG_DIAGNOSTICS)
+endif()
 add_executable(Action75WallpaperWorker WIN32 src/NativePluginWorker.cpp src/NativePluginWorker12.cpp cmake/ProcessHeap.manifest)
 target_include_directories(Action75WallpaperWorker PRIVATE include)
 target_link_libraries(Action75WallpaperWorker PRIVATE action75_json d3d11 d3d12 dxgi advapi32 shell32 ole32)
@@ -136,6 +140,7 @@ foreach(host Action75Native Action75Perf)
         src/main.cpp src/IpcServer.cpp src/InputRelay.cpp src/Dx12Output.cpp src/KeyboardTaskbar.cpp
         src/SpriteBurst.cpp src/KeycapEffect.cpp src/FieldEffect.cpp src/ProceduralBurst.cpp src/PixelFluid.cpp)
     target_include_directories(${host} PRIVATE include)
+    target_compile_definitions(${host} PRIVATE ACTION75_PLAYER_VERSION="${PROJECT_VERSION}")
     target_link_libraries(${host} PRIVATE action75_pack_backdrop
         action75_input action75_settings action75_wallpaper_catalog action75_display_guard
         action75_effekseer_backend action75_water_surface action75_fireworks action75_glass_shatter
@@ -287,6 +292,12 @@ endforeach()
 add_test(NAME native_monitor_reconnect COMMAND python
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/monitor_reconnect.py" "$<TARGET_FILE:Action75Native>" "${ACTION75_ROOT}")
 set_tests_properties(native_monitor_reconnect PROPERTIES TIMEOUT 45)
+add_test(NAME native_large_catalog COMMAND python -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/large_catalog.py" "$<TARGET_FILE:Action75Native>" "${ACTION75_ROOT}")
+set_tests_properties(native_large_catalog PROPERTIES TIMEOUT 45)
+add_test(NAME native_preview_stream COMMAND python -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_stream.py" "$<TARGET_FILE:Action75Native>" "${ACTION75_ROOT}")
+set_tests_properties(native_preview_stream PROPERTIES TIMEOUT 60)
 
 add_executable(action75_dx12_window_tests tests/Dx12WindowTest.cpp src/Dx12Output.cpp)
 target_link_libraries(action75_dx12_window_tests PRIVATE action75_pack_backdrop d3d12 dcomp)
@@ -295,6 +306,14 @@ set_tests_properties(native_dx12_window PROPERTIES TIMEOUT 20)
 add_test(NAME native_dx12_reconnect COMMAND python
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/monitor_reconnect.py" "$<TARGET_FILE:Action75Native>" "${ACTION75_ROOT}" --dx12)
 set_tests_properties(native_dx12_reconnect PROPERTIES TIMEOUT 45)
+add_test(NAME native_wallpaper_recovery COMMAND python -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/wallpaper_recovery.py" "$<TARGET_FILE:Action75Native>"
+    "$<TARGET_FILE:action75_worker_test_wallpaper>" "${ACTION75_ROOT}")
+set_tests_properties(native_wallpaper_recovery PROPERTIES TIMEOUT 80)
+add_test(NAME native_wallpaper_revisions COMMAND python -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/wallpaper_recovery.py" "$<TARGET_FILE:Action75Native>"
+    "$<TARGET_FILE:action75_worker_test_wallpaper>" "${ACTION75_ROOT}" --versions)
+set_tests_properties(native_wallpaper_revisions PROPERTIES TIMEOUT 90)
 
 add_executable(action75_desktop_shell_fixture tests/DesktopShellFixture.cpp)
 target_link_libraries(action75_desktop_shell_fixture PRIVATE user32)

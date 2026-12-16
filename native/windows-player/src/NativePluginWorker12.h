@@ -9,7 +9,7 @@ public:
   HRESULT initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter, HANDLE targetHandle,
                      HANDLE syncHandle, unsigned width, unsigned height, CompositionMode mode, Mailbox &msg);
   HRESULT render(Mailbox &msg, const A75Wallpaper12 &api, void *state);
-  HRESULT finish();
+  HRESULT finish(Mailbox *callback = nullptr);
   ID3D12Device *device() const { return device_.Get(); }
   HANDLE removalEvent() const { return removed_.value; }
   bool deviceLost() const { return device_ && FAILED(device_->GetDeviceRemovedReason()); }

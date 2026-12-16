@@ -34,9 +34,6 @@
         },
         {
           "$include": "#/groups/field-detail"
-        },
-        {
-          "$include": "#/groups/performance"
         }
       ],
       "presentation": "layered"
@@ -853,11 +850,6 @@
           "advanced": true
         }
       ]
-    },
-    "performance": {
-      "id": "performance",
-      "label": "性能与待机",
-      "controls": []
     }
   },
   "controls": {

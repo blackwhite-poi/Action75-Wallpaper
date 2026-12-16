@@ -8,6 +8,14 @@
 namespace action75 {
 using json = nlohmann::json;
 constexpr size_t MaxMessage = 65536;
+// Older tools expect one array. Only this response may span multiple pipe
+// buffers. Requests and the normal paginated manager protocol stay at 64 KiB.
+static size_t replyLimit(const json &request) {
+  const auto action = request.find("action");
+  if (action != request.end() && *action == "listPacks" && !request.contains("offset"))
+    return 4u * 1024u * 1024u;
+  return MaxMessage;
+}
 constexpr DWORD TransferTimeout = 3000;
 constexpr DWORD CommandTimeout = 6000;
 constexpr DWORD ConnectionTimeout = 2000;
@@ -109,16 +117,18 @@ static std::string_view encodeReply(const IpcServer::Handler &handler, const std
                                     std::string &storage) noexcept {
   try {
     json reply;
+    size_t limit = MaxMessage;
     try {
       const auto request = json::parse(message);
       if (!request.is_object())
         throw std::runtime_error("Expected JSON object");
+      limit = replyLimit(request);
       reply = handler(request);
     } catch (const std::exception &e) {
       reply = {{"ok", false}, {"error", e.what()}};
     }
     storage = reply.dump(-1, ' ', false, json::error_handler_t::replace);
-    if (storage.size() >= MaxMessage - 1)
+    if (storage.size() >= limit - 1)
       return R"({"ok":false,"error":"Player reply exceeds size limit"})" "\n";
     storage.push_back('\n');
     return storage;
@@ -253,14 +263,15 @@ static json exchangeCommand(const std::wstring &name, const json &request, DWORD
     unconfirmedPeer = pid;
     std::string reply;
     char bytes[4096];
-    while (reply.size() < MaxMessage) {
+    const auto limit = replyLimit(request);
+    while (reply.size() < limit) {
       if (!transfer(pipe, nullptr, false, bytes, sizeof(bytes), count, remaining(timeout)) ||
           !count)
         throw std::runtime_error("Native player reply unavailable. Query status before retrying.");
       reply.append(bytes, count);
       size_t newline = reply.find('\n');
       if (newline != std::string::npos) {
-        if (newline >= MaxMessage)
+        if (newline >= limit)
           break;
         reply.resize(newline);
         auto parsed = json::parse(reply);

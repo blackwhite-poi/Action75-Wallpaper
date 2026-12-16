@@ -5,6 +5,7 @@
 #include <json.hpp>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -251,8 +252,106 @@ void checkDebugMessages(ID3D12Device *device, Json &report) {
   }
 }
 
+// Compare two ABI 2 builds, including alpha and the first frame after input.
+// Run each build first in separate processes when measuring cold device caches.
+struct PipelineTrace {
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start;
+  std::vector<double> durations;
+  DWORD owner = GetCurrentThreadId();
+  unsigned decodeCalls = 0;
+  bool wrongThread = false;
+  static void __cdecl record(void *host, uint32_t phase, uint32_t entering) {
+    auto &trace = *static_cast<PipelineTrace *>(host);
+    if (GetCurrentThreadId() != trace.owner) trace.wrongThread = true;
+    if (phase == A75_INIT12_ASSET_DECODE && !entering) ++trace.decodeCalls;
+    if (phase != A75_INIT12_PIPELINE) return;
+    if (entering) trace.start = Clock::now();
+    else trace.durations.push_back(elapsed(trace.start));
+  }
+  static double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  }
+};
+
+void verifySky(Renderer12 &renderer, const fs::path &first, const fs::path &second, Json &report) {
+  std::vector<Readback> reference;
+  for (const auto &pack : {first, second}) {
+    Library library(pack);
+    const auto entry = library.entry<A75GetWallpaper12>("Action75GetWallpaper12");
+    const auto *api = entry ? entry(2) : nullptr;
+    check(api && api->abi == 2 && api->size >= sizeof(A75Wallpaper12Diagnostics), "ABI 2 diagnostics");
+    Size size{1920, 720};
+    renderer.resize(size);
+    PipelineTrace trace;
+    trace.durations.reserve(16);
+    const A75Create12Diagnostics create{{sizeof(create), size.width, size.height, renderer.device.Get(),
+        pack.c_str(), "{}", &trace, nullptr}, PipelineTrace::record};
+    const auto start = PipelineTrace::Clock::now();
+    Instance instance{api->create(&create.create), api->destroy};
+    const auto createMs = PipelineTrace::elapsed(start);
+    check(instance.object && trace.durations.size() == 10 && trace.decodeCalls == 1 && !trace.wrongThread,
+          "Expected ten PSOs and one decode on the create callback thread");
+    Json result{{"pack", pack.u8string()}, {"createMs", createMs}, {"pipelineMs", trace.durations}};
+    const bool baseline = reference.empty();
+    size_t index = 0;
+    const auto frame = [&](const char *name, double time) {
+      const auto before = PipelineTrace::Clock::now();
+      auto current = renderer.frame(*api, instance.object, size, time);
+      result["readbackMs"][name] = PipelineTrace::elapsed(before);
+      if (baseline) {
+        reference.push_back(std::move(current));
+      } else {
+        const auto &expected = reference.at(index++);
+        auto stats = difference(expected.pixels, current.pixels);
+        report["frames"][name] = stats;
+        if (current.delay != expected.delay || current.pixels != expected.pixels)
+          report["pixelFailures"].push_back(name);
+      }
+    };
+    const auto event = [&](UINT type, double time, const char *settings = nullptr) {
+      const A75Event input{sizeof(input), type, size.width, size.height, time, .47f, .48f, "KeyQ", settings};
+      api->on_event(instance.object, &input);
+    };
+    frame("nebula", 1);
+    event(A75_KEY_DOWN, 1);
+    frame("firstKey", 1.12);
+    event(A75_KEY_DOWN, 1.14);
+    frame("repeat", 1.25);
+    size = {853, 287};
+    renderer.resize(size);
+    event(A75_RESIZE, 1.26);
+    event(A75_SETTINGS, 1.27, R"({"skyMode":1})");
+    frame("void", 1.3);
+    event(A75_SETTINGS, 1.31, R"({"skyMode":2})");
+    frame("stars", 1.4);
+    event(A75_SETTINGS, 1.41, R"({"skyMode":2,"backgroundOpacity":50,"holeOpacity":25,"starOpacity":75})");
+    frame("translucent", 1.5);
+    event(A75_SETTINGS, 1.51, R"({"backgroundOpacity":0,"holeOpacity":0,"starOpacity":0})");
+    frame("transparent", 1.6);
+    event(A75_SETTINGS, 1.61, R"({"skyMode":3})");
+    frame("solid", 1.7);
+    event(A75_SETTINGS, 1.71, "{}");
+    frame("restored", 1.8);
+    report["runs"].push_back(result);
+    if (!baseline) {
+      // A file cannot be a pack directory. Force WIC failure, then retry before unloading the DLL.
+      const auto invalid = pack / L"wallpaper.dll";
+      auto retry = create.create;
+      retry.size = sizeof(A75Create12);
+      retry.pack_dir = invalid.c_str();
+      Instance broken{api->create(&retry), api->destroy};
+      check(!broken.object, "Missing artwork must fail creation");
+      retry.pack_dir = pack.c_str();
+      Instance recovered{api->create(&retry), api->destroy};
+      check(recovered.object, "Retry after failed artwork decode");
+    }
+  }
+}
+
 void verify(const fs::path &oldPack, const fs::path &newPack, const fs::path &output,
-            bool probe, std::wstring_view deviceType) {
+            std::wstring_view scene, std::wstring_view deviceType) {
+  const bool probe = scene == L"probe";
   ComPtr<ID3D12Debug> debug;
   if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)))) debug->EnableDebugLayer();
   ComPtr<IDXGIFactory6> factory;
@@ -268,6 +367,17 @@ void verify(const fs::path &oldPack, const fs::path &newPack, const fs::path &ou
   }
   DXGI_ADAPTER_DESC1 adapterInfo{};
   require(adapter->GetDesc1(&adapterInfo), "Identify adapter");
+  if (scene == L"sky-dx12") {
+    Renderer12 renderer(adapter.Get());
+    Json report{{"pixelFailures", Json::array()}};
+    verifySky(renderer, oldPack, newPack, report);
+    checkDebugMessages(renderer.device.Get(), report);
+    fs::create_directories(output);
+    std::ofstream(output / "sky.json") << report.dump(2) << '\n';
+    check(report["pixelFailures"].empty(), "Sky parity: " + report["pixelFailures"].dump());
+    std::wcout << L"Sky parity passed on " << adapterInfo.Description << L'\n';
+    return;
+  }
   Renderer11 legacy(adapter.Get(), warp);
   Renderer12 native(adapter.Get());
   Library old(oldPack), now(newPack);
@@ -276,7 +386,7 @@ void verify(const fs::path &oldPack, const fs::path &newPack, const fs::path &ou
   check(entry11 && entry12 && !entry12(1) && !now.entry<FARPROC>("Action75GetWallpaper"), "ABI isolation");
   const auto *v1 = entry11(1);
   const auto *v2 = entry12(2);
-  check(v1 && v1->abi == 1 && v1->size == sizeof(*v1) && v2 && v2->abi == 2 && v2->size == sizeof(*v2),
+  check(v1 && v1->abi == 1 && v1->size == sizeof(*v1) && v2 && v2->abi == 2 && v2->size >= sizeof(*v2),
         "ABI negotiation");
 
   fs::create_directories(output);
@@ -411,16 +521,16 @@ void verify(const fs::path &oldPack, const fs::path &newPack, const fs::path &ou
 
 int wmain(int argc, wchar_t **argv) {
   if (argc != 6) {
-    std::cerr << "Usage: verify_native_parity <black-hole|probe> <warp|high|low> <ABI1 pack> <ABI2 pack> <output>\n";
+    std::cerr << "Usage: verify_native_parity <black-hole|probe|sky-dx12> <warp|high|low> <reference pack> <ABI2 pack> <output>\n";
     return 2;
   }
   const std::wstring_view scene = argv[1], device = argv[2];
-  if ((scene != L"black-hole" && scene != L"probe") ||
+  if ((scene != L"black-hole" && scene != L"probe" && scene != L"sky-dx12") ||
       (device != L"warp" && device != L"high" && device != L"low")) return 2;
   if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return 3;
   int code = 0;
   try {
-    verify(fs::absolute(argv[3]), fs::absolute(argv[4]), fs::absolute(argv[5]), scene == L"probe", device);
+    verify(fs::absolute(argv[3]), fs::absolute(argv[4]), fs::absolute(argv[5]), scene, device);
   } catch (const std::exception &ex) {
     std::cerr << ex.what() << '\n';
     code = 1;

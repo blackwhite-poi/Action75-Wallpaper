@@ -37,7 +37,7 @@ bool captureOverlayOwner(DWORD pid,std::wstring_view className) noexcept {
   return queried && dg::captureOverlayProcess(className,std::wstring_view(path,length));
 }
 bool sameTopology(const dg::Topology& a,const dg::Topology& b) {
-  if(a.supported!=b.supported || a.targetPresent!=b.targetPresent || a.target!=b.target || a.allowed!=b.allowed || a.virtualBounds!=b.virtualBounds || a.allowedWorkAreas.size()!=b.allowedWorkAreas.size()) return false;
+  if(a.screens!=b.screens || a.supported!=b.supported || a.targetPresent!=b.targetPresent || a.target!=b.target || a.allowed!=b.allowed || a.virtualBounds!=b.virtualBounds || a.allowedWorkAreas.size()!=b.allowedWorkAreas.size()) return false;
   for(std::size_t i=0;i<a.allowedWorkAreas.size();++i) if(a.allowedWorkAreas[i]!=b.allowedWorkAreas[i]) return false;
   return true;
 }
@@ -67,6 +67,40 @@ struct DisplayGuard::Impl {
   std::vector<HWINEVENTHOOK> hooks;
   dg::Topology topology;
   dg::ClipPolicy clip;
+  HHOOK boundaryHook=nullptr;
+  bool correcting=false;
+  static LRESULT CALLBACK boundaryProc(int code,WPARAM wp,LPARAM lp) {
+    auto* self=eventOwner;
+    if(code==HC_ACTION && wp==WM_MOUSEMOVE && self && self->boundaryHook && self->operating &&
+       !self->correcting && !self->stopRequested.load(std::memory_order_relaxed)) {
+      const auto p=reinterpret_cast<const MSLLHOOKSTRUCT*>(lp)->pt;
+      const dg::Point to{p.x,p.y};
+      // No logging, allocation, locking, or input processing on ordinary movement.
+      const auto& t=self->topology;
+      if(!dg::inside(t.target,to))
+        for(const auto& screen:t.screens) if(dg::inside(screen,to))
+          return CallNextHookEx(nullptr,code,wp,lp);
+      POINT cursor{};RECT limit{};
+      if(GetCursorPos(&cursor) && GetClipCursor(&limit)) {
+        const auto edge=dg::boundaryMove(t,{cursor.x,cursor.y},to,fromWin32(limit));
+        if(edge) {
+          if(edge->x!=cursor.x || edge->y!=cursor.y) self->slide(*edge);
+          return 1;
+        }
+      }
+    }
+    return CallNextHookEx(nullptr,code,wp,lp);
+  }
+  bool slide(dg::Point p) noexcept {
+    correcting=true;
+    const bool moved=SetCursorPos(static_cast<int>(p.x),static_cast<int>(p.y))!=FALSE;
+    correcting=false;
+    return moved;
+  }
+  void stopBoundary() noexcept {
+    if(boundaryHook) UnhookWindowsHookEx(boundaryHook);
+    boundaryHook=nullptr;
+  }
   dg::MoveThrottle moveThrottle;
   std::unordered_set<HWND> pendingWindows;
   std::unordered_set<HWND> deferredWindows;
@@ -115,7 +149,7 @@ struct DisplayGuard::Impl {
             // enumerate all desktop windows on a timer or per mouse movement.
             self->processPendingWindows();
             auto deferred=std::move(self->deferredWindows);self->deferredWindows.clear();
-            for(const auto hwnd:deferred) self->processWindow(hwnd);
+            for(const auto deferredWindow:deferred) self->processWindow(deferredWindow);
           }
         }
         return 0;
@@ -150,6 +184,7 @@ struct DisplayGuard::Impl {
     return true;
   }
   void removeHooks() noexcept {
+    stopBoundary();
     for(const auto hook:hooks) UnhookWinEvent(hook);
     hooks.clear();pendingWindows.clear();deferredWindows.clear();moveAttempts.clear();queuePosted=false;clipPosted=false;moveThrottle.clear();
   }
@@ -180,6 +215,29 @@ struct DisplayGuard::Impl {
     if(!operating || !currentRequest()) return;
     RECT observed{};
     if(!GetClipCursor(&observed)) {publish(clip.owned(),"error",winError("GetClipCursor"));return;}
+    if(topology.boundary) {
+      if(clip.owned() && !releaseClip()) {publish(false,"error",releaseError);return;}
+      if(!GetClipCursor(&observed)) {publish(false,"error",winError("GetClipCursor"));return;}
+      const auto limit=fromWin32(observed);
+      // Keep the filter installed across game clip changes. It passes through
+      // while the game confines the pointer and resumes on the very next move.
+      if(!boundaryHook)
+        boundaryHook=SetWindowsHookExW(WH_MOUSE_LL,boundaryProc,GetModuleHandleW(nullptr),0);
+      if(!boundaryHook) {publish(false,"error",winError("SetWindowsHookExW"));return;}
+      if(!dg::intersects(limit,topology.target)) {
+        publish(true,"external-clip",windowError);
+        return;
+      }
+      POINT p{};
+      if(GetCursorPos(&p) && dg::inside(topology.target,{p.x,p.y})) {
+        const auto safe=dg::nearestScreen(topology,{p.x,p.y},limit);
+        if(!safe) {publish(false,"external-clip-conflict");return;}
+        if(!slide(*safe)) {publish(false,"error",winError("SetCursorPos"));return;}
+      }
+      publish(true,windowError.empty()?"boundary":"error",windowError);
+      return;
+    }
+    stopBoundary();
     const auto plan=clip.check(topology,fromWin32(observed));
     if(plan.action==dg::ClipAction::Set) {
       if(!currentRequest()) return;
@@ -212,6 +270,7 @@ struct DisplayGuard::Impl {
       topology=std::move(nextTopology);deactivate(topology.targetPresent ? "unsupported" : "disconnected",topology.reason);return;
     }
     const bool enumerate=!operating || next.target!=previousTarget || !sameTopology(topology,nextTopology);
+    if(enumerate) stopBoundary();
     topology=std::move(nextTopology);releasePending=false;releaseError.clear();windowError.clear();
     if(!installHooks()) {deactivate("error",releaseError);return;}
     operating=true;setTimer(true);

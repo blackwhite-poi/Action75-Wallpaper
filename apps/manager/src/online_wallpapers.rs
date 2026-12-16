@@ -8,7 +8,11 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -197,11 +201,12 @@ fn decode_cover(data: &[u8]) -> Result<egui::ColorImage, String> {
     ))
 }
 
-fn cache_file(path: &Path, bytes: &[u8]) {
+fn cache_file(path: &Path, bytes: &[u8], cancelled: &AtomicBool) {
     let Some(parent) = path.parent() else { return };
     if fs::create_dir_all(parent).is_ok()
         && let Ok(mut file) = tempfile::NamedTempFile::new_in(parent)
         && file.write_all(bytes).is_ok()
+        && !cancelled.load(Ordering::Acquire)
     {
         let _ = file.persist(path);
     }
@@ -215,26 +220,48 @@ pub struct Package {
 }
 
 impl Package {
-    pub fn download(&self, path: &Path) -> Result<(), String> {
+    pub fn download(&self, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        check_download(cancel)?;
         let client = client(Duration::from_secs(90))?;
-        self.download_from(&client, self.source, path)
+        self.download_from(&client, self.source, path, cancel)
             .or_else(|primary| {
-                self.download_from(&client, self.source.fallback(), path)
+                check_download(cancel)?;
+                self.download_from(&client, self.source.fallback(), path, cancel)
                     .map_err(|fallback| format!("{primary}，{fallback}"))
             })
     }
 
-    fn download_from(&self, client: &Client, source: Source, path: &Path) -> Result<(), String> {
+    fn download_from(
+        &self,
+        client: &Client,
+        source: Source,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        check_download(cancel)?;
         let name = package_segment(&self.entry.download).ok_or("壁纸下载地址无效")?;
         let url = format!("{}/packs/{name}", source.base());
         let response = get(client, source, &url)?;
+        check_download(cancel)?;
+        self.save_verified(response, source, path, cancel)
+    }
+
+    fn save_verified(
+        &self,
+        response: impl Read,
+        source: Source,
+        path: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let mut response = response.take(self.entry.size + 1);
         let mut file = File::create(path).map_err(|_| "无法创建临时壁纸文件")?;
         let mut digest = Sha256::new();
         let mut size = 0;
         let mut buffer = [0; 64 * 1024];
         loop {
+            check_download(cancel)?;
             let bytes = response.read(&mut buffer).map_err(|_| "下载壁纸失败")?;
+            check_download(cancel)?;
             if bytes == 0 {
                 break;
             }
@@ -255,6 +282,13 @@ impl Package {
     }
 }
 
+fn check_download(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err("已取消下载".into());
+    }
+    Ok(())
+}
+
 enum Message {
     Catalog(Vec<Entry>, Option<Source>),
     Cover(String, egui::ColorImage),
@@ -264,6 +298,7 @@ enum Message {
 fn load(
     cache: PathBuf,
     sources: &[Source],
+    cancelled: &AtomicBool,
     publish: impl Fn(Message) -> bool,
 ) -> Result<(), String> {
     let client = client(Duration::from_secs(7))?;
@@ -271,13 +306,19 @@ fn load(
     let catalog_path = cache.join("catalog.json");
     let mut catalog = None;
     for &source in sources {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let url = format!("{}/catalog.json", source.base());
         if let Ok(bytes) =
             get(&client, source, &url).and_then(|response| read_bounded(response, CATALOG_LIMIT))
             && let Ok(entries) = parse(&bytes)
         {
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(());
+            }
             if allow_write {
-                cache_file(&catalog_path, &bytes);
+                cache_file(&catalog_path, &bytes, cancelled);
             }
             catalog = Some((entries, Some(source)));
             break;
@@ -294,38 +335,99 @@ fn load(
     if !publish(Message::Catalog(entries.clone(), source)) {
         return Ok(());
     }
-    for entry in entries {
-        let path = cache.join(format!("wallpaper-{}.cover", entry.id));
-        let local = || {
-            File::open(&path)
-                .ok()
-                .and_then(|file| read_bounded(file, COVER_LIMIT).ok())
-                .and_then(|bytes| decode_cover(&bytes).ok())
-        };
-        let cover = source
-            .and_then(|preferred| {
-                [preferred, preferred.fallback()]
-                    .into_iter()
-                    .find_map(|mirror| {
-                        let url = cover_url(mirror, &entry.preview).ok()?;
-                        let bytes =
-                            read_bounded(get(&client, mirror, url.as_str()).ok()?, COVER_LIMIT)
-                                .ok()?;
-                        let cover = decode_cover(&bytes).ok()?;
-                        if allow_write {
-                            cache_file(&path, &bytes);
-                        }
-                        Some(cover)
-                    })
-            })
-            .or_else(local);
-        if let Some(cover) = cover
-            && !publish(Message::Cover(entry.id, cover))
-        {
-            break;
+    Covers {
+        cache,
+        client,
+        source,
+        allow_write,
+        cancelled,
+    }
+    .load(entries, false, publish);
+    Ok(())
+}
+
+struct Covers<'a> {
+    cache: PathBuf,
+    client: Client,
+    source: Option<Source>,
+    allow_write: bool,
+    cancelled: &'a AtomicBool,
+}
+
+impl Covers<'_> {
+    fn load(self, entries: Vec<Entry>, prefer_cache: bool, publish: impl Fn(Message) -> bool) {
+        let Self {
+            cache,
+            client,
+            source,
+            allow_write,
+            cancelled,
+        } = self;
+        for entry in entries {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let path = cache.join(format!("wallpaper-{}.cover", entry.id));
+            let local = || {
+                File::open(&path)
+                    .ok()
+                    .and_then(|file| read_bounded(file, COVER_LIMIT).ok())
+                    .and_then(|bytes| decode_cover(&bytes).ok())
+            };
+            let remote = || {
+                source.and_then(|preferred| {
+                    [preferred, preferred.fallback()]
+                        .into_iter()
+                        .find_map(|mirror| {
+                            if cancelled.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            let url = cover_url(mirror, &entry.preview).ok()?;
+                            let bytes =
+                                read_bounded(get(&client, mirror, url.as_str()).ok()?, COVER_LIMIT)
+                                    .ok()?;
+                            if cancelled.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            let cover = decode_cover(&bytes).ok()?;
+                            if allow_write {
+                                cache_file(&path, &bytes, cancelled);
+                            }
+                            Some(cover)
+                        })
+                })
+            };
+            let cover = if prefer_cache {
+                local().or_else(remote)
+            } else {
+                remote().or_else(|| {
+                    if cancelled.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        local()
+                    }
+                })
+            };
+            if let Some(cover) = cover
+                && !publish(Message::Cover(entry.id, cover))
+            {
+                break;
+            }
         }
     }
-    Ok(())
+}
+
+// Each view owns its own receiver. Dropping it also unblocks a producer
+// waiting for room and prevents late covers from entering the next view.
+struct CatalogWorker {
+    receive: mpsc::Receiver<Message>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for CatalogWorker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 #[derive(Default)]
@@ -335,7 +437,7 @@ pub struct OnlineWallpapers {
     textures: HashMap<String, egui::TextureHandle>,
     source: Option<Source>,
     error: Option<String>,
-    worker: Option<mpsc::Receiver<Message>>,
+    worker: Option<CatalogWorker>,
 }
 
 impl OnlineWallpapers {
@@ -349,19 +451,24 @@ impl OnlineWallpapers {
 
     pub fn close(&mut self) {
         self.visible = false;
+        self.worker = None;
+        self.textures.clear();
     }
 
     pub fn open(&mut self, root: &Path, ctx: &egui::Context) {
         self.visible = true;
-        if self.entries.is_empty() && self.worker.is_none() {
-            self.refresh(root, ctx);
+        if self.worker.is_none() {
+            self.start(root, ctx, !self.entries.is_empty());
         }
     }
 
-    fn refresh(&mut self, root: &Path, ctx: &egui::Context) {
+    fn start(&mut self, root: &Path, ctx: &egui::Context, reopen: bool) {
         self.error = None;
+        let cached = reopen.then(|| (self.entries.clone(), self.source));
         let cache = root.join("data/online-wallpapers-v1");
-        let (send, receive) = mpsc::channel();
+        let (send, receive) = mpsc::sync_channel(4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancelled);
         let ctx = ctx.clone();
         match std::thread::Builder::new()
             .name("online-wallpapers".into())
@@ -371,21 +478,38 @@ impl OnlineWallpapers {
                     ctx.request_repaint();
                     ok
                 };
-                if let Err(error) = load(cache, &[Source::GitHub, Source::Gitee], &publish) {
+                let result = if let Some((entries, source)) = cached {
+                    client(Duration::from_secs(7)).map(|client| {
+                        let allow_write =
+                            !action75_manager::game_compat::is_elevated().unwrap_or(true);
+                        Covers {
+                            cache,
+                            client,
+                            source,
+                            allow_write,
+                            cancelled: &stop,
+                        }
+                        .load(entries, true, &publish);
+                    })
+                } else {
+                    load(cache, &[Source::GitHub, Source::Gitee], &stop, &publish)
+                };
+                if let Err(error) = result {
                     publish(Message::Failed(error));
                 }
                 drop(send);
                 ctx.request_repaint();
             }) {
-            Ok(_) => self.worker = Some(receive),
+            Ok(_) => self.worker = Some(CatalogWorker { receive, cancelled }),
             Err(_) => self.error = Some("无法加载在线壁纸，请刷新后重试".into()),
         }
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let Some(receive) = &self.worker else { return };
-        loop {
-            match receive.try_recv() {
+        let Some(worker) = &self.worker else { return };
+        // Keep a warm-cache burst from uploading the entire catalog in a frame.
+        for _ in 0..4 {
+            match worker.receive.try_recv() {
                 Ok(Message::Catalog(entries, source)) => {
                     self.entries = entries;
                     self.source = source;
@@ -401,13 +525,14 @@ impl OnlineWallpapers {
                     self.textures.insert(id, texture);
                 }
                 Ok(Message::Failed(error)) => self.error = Some(error),
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.worker = None;
-                    break;
+                    return;
                 }
             }
         }
+        ctx.request_repaint();
     }
 
     fn package(&self, entry: &Entry) -> Package {
@@ -435,7 +560,7 @@ impl OnlineWallpapers {
                     .add_enabled(self.worker.is_none(), egui::Button::new("刷新"))
                     .clicked()
                 {
-                    self.refresh(root, ui.ctx());
+                    self.start(root, ui.ctx(), false);
                 }
             });
         });
@@ -552,14 +677,115 @@ mod tests {
     }
 
     #[test]
+    fn download_cancellation_stops_after_a_read_and_integrity_checks_still_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.zip");
+        let body = vec![0x34u8; 130_000];
+        let mut item: Entry = serde_json::from_value(entry()).unwrap();
+        item.size = body.len() as u64;
+        item.sha256 = format!("{:x}", Sha256::digest(&body));
+        let package = Package {
+            id: item.id.clone(),
+            entry: item,
+            source: Source::GitHub,
+        };
+        let cancel = AtomicBool::new(true);
+        assert!(package.download(&path, &cancel).is_err());
+        assert!(!path.exists());
+        struct CancelOnRead<'a>(&'a AtomicBool);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::AcqRel));
+                buf.fill(0x34);
+                Ok(buf.len())
+            }
+        }
+        cancel.store(false, Ordering::Release);
+        let save =
+            |reader: &mut dyn Read| package.save_verified(reader, package.source, &path, &cancel);
+        assert_eq!(save(&mut CancelOnRead(&cancel)).unwrap_err(), "已取消下载");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        cancel.store(false, Ordering::Release);
+        assert!(save(&mut Cursor::new(&body[..400])).is_err());
+        assert!(save(&mut Cursor::new(vec![0; body.len()])).is_err());
+        assert!(save(&mut Cursor::new(vec![0; body.len() + 1])).is_err());
+        save(&mut Cursor::new(&body)).unwrap();
+        assert_eq!(fs::read(path).unwrap(), body);
+    }
+
+    #[test]
+    fn closing_discards_covers_and_disconnects_even_with_pending_images() {
+        let (send, receive) = mpsc::sync_channel(6);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut view = OnlineWallpapers {
+            visible: true,
+            worker: Some(CatalogWorker {
+                receive,
+                cancelled: cancelled.clone(),
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        for i in 0..6 {
+            send.send(Message::Cover(
+                i.to_string(),
+                egui::ColorImage::filled([2, 2], egui::Color32::RED),
+            ))
+            .unwrap();
+        }
+        view.poll(&ctx);
+        assert_eq!(view.textures.len(), 4);
+        view.close();
+        assert!(!view.visible() && !view.loading() && view.textures.is_empty());
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(send.try_send(Message::Failed("late".into())).is_err());
+    }
+
+    #[test]
+    fn reopening_keeps_the_catalog_and_decodes_cached_covers_offline() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("data/online-wallpapers-v1");
+        let path = cache.join("wallpaper-sample.cover");
+        let png = include_bytes!("../../../assets/app.png");
+        cache_file(&path, png, &AtomicBool::new(false));
+        cache_file(&path, b"stale", &AtomicBool::new(true));
+        assert_eq!(fs::read(path).unwrap(), png);
+        let mut view = OnlineWallpapers {
+            entries: vec![serde_json::from_value(entry()).unwrap()],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        for _ in 0..2 {
+            view.open(root.path(), &ctx);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while view.loading() {
+                assert!(std::time::Instant::now() < deadline);
+                view.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(view.textures.contains_key("sample"));
+            view.close();
+            assert_eq!(view.entries.len(), 1);
+            assert!(view.textures.is_empty());
+        }
+    }
+
+    #[test]
     fn offline_load_returns_the_last_valid_catalog() {
         let cache = tempfile::tempdir().unwrap();
         cache_file(
             &cache.path().join("catalog.json"),
             &serde_json::to_vec(&json!({"version": 1, "wallpapers": [entry()]})).unwrap(),
+            &AtomicBool::new(false),
         );
         let (tx, rx) = mpsc::channel();
-        load(cache.path().to_owned(), &[], |item| tx.send(item).is_ok()).unwrap();
+        load(
+            cache.path().to_owned(),
+            &[],
+            &AtomicBool::new(false),
+            |item| tx.send(item).is_ok(),
+        )
+        .unwrap();
         let Message::Catalog(entries, source) = rx.recv().unwrap() else {
             panic!("missing cached catalog")
         };
@@ -589,7 +815,9 @@ mod tests {
                 entry,
                 source,
             };
-            package.download_from(&client, source, &path).unwrap();
+            package
+                .download_from(&client, source, &path, &AtomicBool::new(false))
+                .unwrap();
         }
     }
 }

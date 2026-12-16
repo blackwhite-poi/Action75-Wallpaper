@@ -21,6 +21,8 @@ const MAX_DECODE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_SIDE: u32 = 8192;
 
 pub struct Preview {
+    pub glass: std::cell::OnceCell<egui::TextureHandle>,
+    pub color: egui::Color32,
     pub image: egui::TextureHandle,
     pub frost: Arc<egui::ColorImage>,
 }
@@ -188,18 +190,19 @@ impl Cache {
                 }
                 Decoded::Missing => (None, None),
                 Decoded::Image { stamp, rgba, frost } => {
-                    let image = ctx.load_texture(
-                        &id,
-                        egui::ColorImage::from_rgba_unmultiplied(
-                            [rgba.width() as usize, rgba.height() as usize],
-                            rgba.as_raw(),
-                        ),
-                        egui::TextureOptions::LINEAR,
+                    let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                        [rgba.width() as usize, rgba.height() as usize],
+                        rgba.as_raw(),
                     );
+                    let color = crate::live_preview::backdrop::sample(&pixels)
+                        .unwrap_or(egui::Color32::GRAY);
+                    let image = ctx.load_texture(&id, pixels, egui::TextureOptions::LINEAR);
                     (
                         stamp,
                         Some(Preview {
+                            glass: Default::default(),
                             image,
+                            color,
                             frost: Arc::new(frost),
                         }),
                     )

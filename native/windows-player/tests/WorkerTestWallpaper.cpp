@@ -63,6 +63,10 @@ extern "C" const A75Wallpaper *__cdecl Action75GetWallpaper(uint32_t abi) {
 namespace {
 struct State12 {
   bool failFirstFrame;
+  bool hangRender;
+  bool exitOnKey;
+  bool lateRender;
+  ID3D12Device *removeDuringRender;
 };
 void *__cdecl create12(const A75Create12 *args) {
   const std::filesystem::path root(args->pack_dir);
@@ -71,15 +75,36 @@ void *__cdecl create12(const A75Create12 *args) {
     action75::InitTrace12::Phase pipeline(A75_INIT12_PIPELINE);
     Sleep(6500);
   }
-  if (std::filesystem::exists(root / L"hang-init")) {
+  if (std::filesystem::exists(root / L"slow-trial.json")) {
+    action75::InitTrace12::Phase pipeline(A75_INIT12_PIPELINE);
+    Sleep(9000);
+  }
+  if (std::filesystem::exists(root / L"hang-init") || std::filesystem::exists(root / L"hang-init.json")) {
     action75::InitTrace12::Phase wait(A75_INIT12_GPU_WAIT);
     Sleep(30000);
   }
-  return new State12{std::filesystem::exists(root / L"no-frame")};
+  return new State12{std::filesystem::exists(root / L"no-frame"),
+                     std::filesystem::exists(root / L"hang-render"),
+                     std::filesystem::exists(root / L"exit-on-key"),
+                     std::string(args->settings_json) == R"({"lateRender":true})",
+                     std::string(args->settings_json) == R"({"removeDevice":true})" ? args->device : nullptr};
 }
 int32_t __cdecl render12(void *state, const A75Frame12 *frame) {
-  if (static_cast<State12 *>(state)->failFirstFrame)
+  auto &fixture = *static_cast<State12 *>(state);
+  if (fixture.failFirstFrame)
     return -2;
+  if (fixture.hangRender)
+    Sleep(30000);
+  if (fixture.lateRender)
+    Sleep(2300); // A valid reply, but later than the 2000 ms composition Present deadline.
+  if (fixture.removeDuringRender) {
+    ID3D12Device5 *device = nullptr;
+    if (SUCCEEDED(fixture.removeDuringRender->QueryInterface(IID_PPV_ARGS(&device)))) {
+      device->RemoveDevice();
+      device->Release();
+    }
+    return -2;
+  }
   const float color[]{0.25f, 0.5f, 0.75f, 1.0f};
   frame->commands->ClearRenderTargetView(frame->rtv, color, 0, nullptr);
   return 70;
@@ -90,7 +115,10 @@ int32_t __cdecl render12(void *state, const A75Frame12 *frame) {
 extern "C" const A75Wallpaper12 *__cdecl Action75GetWallpaper12(uint32_t abi) {
   static const auto api = action75::withInitTrace12({
       sizeof(A75Wallpaper12), ACTION75_WALLPAPER_ABI12, create12,
-      [](void *, const A75Event *) {}, render12,
+      [](void *state, const A75Event *event) {
+        if (event->type == A75_KEY_DOWN && static_cast<State12 *>(state)->exitOnKey)
+          ExitProcess(83);
+      }, render12,
       [](void *state) { delete static_cast<State12 *>(state); }, nullptr});
   return abi == ACTION75_WALLPAPER_ABI12 ? &api.api : nullptr;
 }

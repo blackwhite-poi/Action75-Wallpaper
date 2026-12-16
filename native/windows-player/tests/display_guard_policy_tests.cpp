@@ -89,14 +89,62 @@ int main() {
       require(t.virtualBounds==dg::Rect{-1920,-648,2560,1440},"Virtual bounds lost negative coordinates");
       require(!dg::intersects(t.allowed,t.target),"Allowed cursor rectangle intersects keyboard screen");
     });
-    test("all other monitors are supported only as an exact safe rectangle",[] {
+    test("offset displays keep native clipping when keyboard is outside their bounds",[] {
       auto list=monitors();list.push_back({L"right",{2560,0,3840,1440},{2560,0,3840,1440},false});
       const auto t=dg::analyze(list,L"target");
       require(t.supported && t.allowed==dg::Rect{0,0,3840,1440},"Adjacent non-target screens were unnecessarily excluded");
       require(t.allowedWorkAreas.size()==2,"Allowed display work areas were lost");
       list.back().bounds={2560,720,3840,1440};list.back().work=list.back().bounds;
       const auto lShape=dg::analyze(list,L"target");
-      require(!lShape.supported && !lShape.reason.empty(),"L-shaped remainder was incorrectly restricted to its bounding rectangle");
+      require(lShape.supported && !lShape.boundary,"Outside keyboard should use native clip even for L layout");
+      dg::ClipPolicy native;
+      require(native.check(lShape,lShape.virtualBounds).desired==lShape.allowed,"Bounding clip lost a screen");
+    });
+    test("raised green screen and keyboard above red screen",[] {
+      std::vector<dg::Monitor> list={
+        {L"red",{0,0,310,176},{},true},{L"green",{310,-3,550,230},{},false},
+        {L"target",{-60,-82,140,0},{},false}};
+      auto t=dg::analyze(list,L"target");
+      require(t.supported && t.boundary,"Sketch must select boundary mode");
+      const auto v=t.virtualBounds;
+      auto slide=dg::boundaryMove(t,{100,3},{128,-72},v);
+      require(slide && slide->x==128 && slide->y==0,"Diagonal slide lost movement");
+      auto fast=dg::boundaryMove(t,{31,80},{31,-5000},v);
+      require(fast && fast->x==31 && fast->y==0,"Fast sweep passed through keyboard");
+      require(!dg::boundaryMove(t,{0,0},{139,0},v),"Edge should be passable");
+      require(!dg::boundaryMove(t,{0,0},{321,-1},v),"Green display blocked");
+      require(!dg::boundaryMove(t,{321,0},{100,50},v),"Red display blocked");
+      require(!dg::boundaryMove(t,{50,0},{50,-30},list[0].bounds),"Game clip modified");
+      require(!dg::boundaryMove(t,{50,-1},{50,-30},t.target),"Conflicting clip must be left alone");
+      auto recovered=dg::nearestScreen(t,{-55,-50},v);
+      require(recovered && recovered->x==0 && recovered->y==0,"Cursor restored into desktop gap");
+      dg::ClipPolicy policy;
+      require(policy.check(t,v).action==dg::ClipAction::None,"Boundary must not clip the desktop");
+      list.back().bounds.bottom=1;
+      require(!dg::analyze(list,L"target").supported,"Overlapping display accepted");
+    });
+    test("keyboard between screens supports sliding and deliberate screen jumps",[] {
+      std::vector<dg::Monitor> list={{L"red",{-400,0,0,300},{},true},{L"target",{0,0,100,240},{},false},
+                                     {L"green",{100,0,300,300},{},false}};
+      const auto t=dg::analyze(list,L"target");
+      require(t.boundary && t.supported,"In-between target rejected");
+      auto a=dg::boundaryMove(t,{-15,50},{80,90},t.virtualBounds);
+      auto b=dg::boundaryMove(t,{112,50},{0,80},t.virtualBounds);
+      require(a && a->x==-1 && a->y==90 && b && b->x==100 && b->y==80,"Side edges");
+      require(!dg::boundaryMove(t,{-20,50},{120,50},t.virtualBounds),"Physical destination blocked");
+      auto c=dg::boundaryMove(t,{-2,50},{50,80},{-100,0,80,61});
+      require(c && c->x==-1 && c->y==60,"External constraint escaped");
+    });
+    test("boundary output never lands in a hole or on the keyboard at any approach angle",[] {
+      std::vector<dg::Monitor> list={{L"red",{0,0,310,176},{},true},{L"green",{310,-3,550,230},{},false},
+                                    {L"target",{-60,-82,140,0},{},false}};
+      auto t=dg::analyze(list,L"target");
+      for(auto from : {dg::Point{0,0}, dg::Point{308,160}, dg::Point{312,-2}, dg::Point{510,225}})
+        for(int x=-60;x<140;++x) for(int y=-82;y<0;++y) {
+          const auto p=dg::boundaryMove(t,from,{x,y},t.virtualBounds);
+          require(p && !dg::inside(t.target,*p) && (dg::inside(list[0].bounds,*p) ||
+                  dg::inside(list[1].bounds,*p)),"Correction landed outside a real screen");
+        }
     });
     test("disconnected primary sole and ambiguous target configurations fail open",[] {
       auto list=monitors();

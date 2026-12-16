@@ -123,9 +123,13 @@ FieldScene::FieldScene(const A75Create12 &host)
   }
   const auto settings = readJson(folder / L"settings.json");
   for (const auto &group : settings.at("groups"))
-    for (const auto &control : group.at("controls"))
-      if (control.at("id") == "palette")
+    for (const auto &control : group.at("controls")) {
+      const auto &id = control.at("id").get_ref<const std::string &>();
+      if (const auto value = control.find("default"); value != control.end())
+        defaults_.emplace(id, *value);
+      if (id == "palette")
         presets_ = control.at("palettes");
+    }
 
   std::vector<std::uint16_t> noisePixels(256 * 256);
   std::uint32_t seed = 0x5a17d3u;
@@ -153,7 +157,12 @@ FieldScene::FieldScene(const A75Create12 &host)
   textureStride_ = device_->GetDescriptorHandleIncrementSize(shaderTextures.Type);
 }
 
-void FieldScene::configure(const Json &values) {
+void FieldScene::configure(Json values) {
+  // A partial profile should inherit this theme's defaults, including its palette.
+  // Retain the older fallbacks below for controls absent from legacy schemas.
+  for (auto it = defaults_.begin(); it != defaults_.end(); ++it)
+    if (!values.contains(it.key()))
+      values.emplace(it.key(), it.value());
   background_.configure(values);
   lifetime_ = values.value("persistence", 3.f);
   turbulence_ = values.value("turbulence", .9f);
@@ -196,26 +205,33 @@ void FieldScene::press(const A75Event &event) {
   if constexpr (Theme == 1) {
     const auto last = hits_[(nextHit_ + hits_.size() - 1) % hits_.size()];
     const bool recent = last.time >= 0 && now - last.time < 1;
-    std::vector<std::array<float, 2>> targets(centers_.begin(), centers_.end());
-    if (recent)
-      targets.push_back({last.x, last.y});
+    // Keep the same candidate order and tie handling as the original sort:
+    // changing which equidistant key wins changes the seed of the next arc.
+    struct Target { float x, y, distance; };
+    std::array<Target, std::tuple_size_v<decltype(centers_)> + 1> targets;
     const auto distance = [&](float u, float v) { return std::hypot((u - x) * 2.667f, v - y); };
-    std::sort(targets.begin(), targets.end(), [&](const auto &a, const auto &b) {
-      return distance(a[0], a[1]) < distance(b[0], b[1]);
+    auto end = targets.begin();
+    for (const auto &center : centers_)
+      *end++ = {center[0], center[1], distance(center[0], center[1])};
+    const float lastDistance = recent ? distance(last.x, last.y) : 0.f;
+    if (recent)
+      *end++ = {last.x, last.y, lastDistance};
+    std::sort(targets.begin(), end, [](const auto &a, const auto &b) {
+      return a.distance < b.distance;
     });
     const auto link = [&](float u, float v) {
       arcs_[nextArc_ % arcs_.size()] = {x, y, u, v, now, static_cast<float>((nextArc_ * 37) % 101) / 101};
       ++nextArc_;
     };
     unsigned linked = 0;
-    if (recent && distance(last.x, last.y) > .04f) {
+    if (lastDistance > .04f) {
       link(last.x, last.y);
       ++linked;
     }
-    for (const auto &center : targets) {
-      if (distance(center[0], center[1]) < .04f)
+    for (auto it = targets.begin(); it != end; ++it) {
+      if (it->distance < .04f)
         continue;
-      link(center[0], center[1]);
+      link(it->x, it->y);
       if (++linked == 3)
         break;
     }
@@ -333,15 +349,24 @@ int32_t FieldScene::render(const A75Frame12 &frame, bool paused) {
   auto *commands = frame.commands;
   const float foreground = background_.gpu.rows[2][3];
   const float background = background_.gpu.solid[3];
-  if (brightness_ <= 0 || (background == 0 && (foreground == 0 || lastImpulse_ < 0))) {
+  // The graded shader suppresses procedural light on solid backgrounds. Once
+  // the foreground has settled the exact remaining output is the premultiplied
+  // clear colour, including partially transparent and fully transparent solids.
+  const bool stillBackdrop = background == 0 || background_.solid;
+  const auto rest = [&] {
     commands->ClearRenderTargetView(frame.rtv, background_.clearColor().data(), 0, nullptr);
     return -1;
-  }
+  };
+  if (brightness_ <= 0 || (background == 0 && (foreground == 0 || lastImpulse_ < 0)))
+    return rest();
+  // Prepare the solid mode's PSOs before sleeping, not on the first key.
   if (background_.edited && !gradedShade_) {
     const auto vertex = shader(FieldVertex);
     gradedShade_ = graphics_.pipeline(vertex, shader(graded_shadeShader), SurfaceFormat);
     gradedComposite_ = graphics_.pipeline(vertex, shader(graded_compositeShader), OutputFormat);
   }
+  if (background_.solid && (foreground == 0 || lastImpulse_ < 0))
+    return rest();
   resize(frame.width, frame.height);
   if (noisePending_) {
     noise_.record(commands);
@@ -419,6 +444,11 @@ int32_t FieldScene::render(const A75Frame12 &frame, bool paused) {
   const bool hasPendingHit = std::any_of(hits_.begin(), hits_.end(), [](const auto &h) { return h.time >= 0; });
   if (!hasPendingHit && (Theme == 3 || simulationTime_ - lastImpulse_ > 16 * lifetime_))
     lastImpulse_ = -1;
+  if (stillBackdrop && lastImpulse_ < 0) {
+    // Do not feed the residual state of a sleeping simulation into the next key.
+    reset_ = true;
+    return rest();
+  }
   v.geometry[0] = static_cast<float>(live);
   if constexpr (Theme == 1) {
     unsigned count = 0;
@@ -530,6 +560,6 @@ int32_t FieldScene::render(const A75Frame12 &frame, bool paused) {
     weighted(background * (1 - f), backgroundShade_, shader(background_shadeShader), weightedComposite_, shader(graded_compositeShader));
     weighted(f * (1 - background), foregroundShade_, shader(foreground_shadeShader), foregroundComposite_, shader(foreground_compositeShader));
   }
-  return paused || (background == 0 && lastImpulse_ < 0) ? -1 : 0;
+  return paused ? -1 : 0;
 }
 } // namespace wallpaper

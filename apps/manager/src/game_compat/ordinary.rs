@@ -348,19 +348,77 @@ fn playback_state(status: &Value) -> Value {
     )
 }
 
+fn check_playback(expected: &Value, status: &Value) -> Result<Option<String>, String> {
+    if status["running"] != true || status["inputElevated"] != false {
+        return Err("未确认普通权限播放器正在运行".into());
+    }
+    let mut actual = playback_state(status);
+    if &actual == expected {
+        return Ok(None);
+    }
+
+    // A failed startup leaves the saved selection on disk, but the active
+    // pack and its revision are empty. Never accept another pack or revision.
+    let detail = |key: &str| status[key].as_str().filter(|text| !text.trim().is_empty());
+    let error = detail("error");
+    let monitor_error = detail("monitorError");
+    let deferred = status["monitorConnected"] == false
+        && actual["monitorDevice"] == ""
+        && actual["outputReady"] == false
+        && monitor_error.is_some()
+        && status["deferredWallpaperId"] == expected["packId"]
+        && expected["importedRevision"] == "";
+    let missing_pack = expected["packId"].as_str().is_some_and(|id| !id.is_empty())
+        && actual["packId"] == ""
+        && actual["importedRevision"] == ""
+        && (error.is_some() || deferred);
+    if missing_pack {
+        actual["packId"] = expected["packId"].clone();
+        actual["importedRevision"] = expected["importedRevision"].clone();
+    }
+    if actual["outputReady"] == false && (missing_pack || monitor_error.is_some()) {
+        actual["outputReady"] = expected["outputReady"].clone();
+        if status["monitorConnected"] == false && actual["monitorDevice"] == "" && monitor_error.is_some() {
+            actual["monitorDevice"] = expected["monitorDevice"].clone();
+        }
+    }
+    // All other state, including pause, visibility and device settings,
+    // must still match. A bare mismatch is not evidence of a load failure.
+    if &actual != expected {
+        return Err("普通权限播放器未能恢复原来的播放状态".into());
+    }
+    let reason = error.into_iter().chain(monitor_error).collect::<Vec<_>>().join("。");
+    Ok(Some(format!(
+        "普通权限交接完成，壁纸 {} 未能恢复播放或输出，{reason}",
+        expected["packId"].as_str().unwrap_or_default()
+    )))
+}
+
 pub fn restore_playback(root: &Path, encoded: &str) -> Result<(), String> {
+    restore_ordinary(root, encoded).inspect_err(|error| crate::storage::log(root, "ERROR", error))
+}
+
+fn restore_ordinary(root: &Path, encoded: &str) -> Result<(), String> {
     if win::is_elevated()? {
         return Err("恢复普通权限播放需要以普通权限启动".into());
     }
     let playback: Playback = serde_json::from_str(encoded).map_err(|e| e.to_string())?;
     // The ordinary controller creates its own player so the wallpaper AppContainer
     // starts with the same process security as a normal launch from the desktop.
+    let mut warning = None;
     playback.session.restore_checked(root, |value| {
-        if value["inputElevated"] != false || playback_state(value) != playback.expected {
-            return Err("普通权限播放器未能恢复原来的播放状态".into());
+        let pid = identity(root, value)?;
+        let process = win::validate_process(pid, &crate::player(root))?;
+        if !process.verify_peer(pid)? {
+            return Err("目标播放器仍以管理员权限运行".into());
         }
+        warning = check_playback(&playback.expected, value)?;
         Ok(())
-    })
+    })?;
+    if let Some(warning) = warning {
+        crate::storage::log(root, "WARN", &warning);
+    }
+    Ok(())
 }
 
 /// Start the operational panel from an ordinary process so it can open its
@@ -475,6 +533,108 @@ pub fn reopen(root: &Path, settings: bool, background: bool) -> Result<(), Strin
         return Err(error);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn playing() -> Value {
+        json!({
+            "running":true, "inputElevated":false, "packId":"probe", "importedRevision":"v2",
+            "paused":true, "visible":false, "monitorDevice":"panel", "deviceGroup":"keyboard",
+            "calibrationRevision":8, "exclusiveDisplay":true, "hideKeyboardTaskbar":true,
+            "outputReady":true, "monitorConnected":true
+        })
+    }
+
+    #[test]
+    fn failed_wallpaper_retains_the_verified_session_and_original_error() {
+        let mut status = playing();
+        let expected = playback_state(&status);
+        assert_eq!(check_playback(&expected, &status), Ok(None));
+        status["packId"] = json!("");
+        status["importedRevision"] = json!("");
+        for (ready, reason) in [
+            (true, "Wallpaper worker operation 2 failed (0x80004005)"),
+            (false, "Wallpaper worker timed out; operation=Initialize"),
+        ] {
+            status["outputReady"] = json!(ready);
+            status["error"] = json!(reason);
+            let warning = check_playback(&expected, &status).unwrap().unwrap();
+            assert!(warning.contains("probe") && warning.contains(reason));
+        }
+    }
+
+    #[test]
+    fn failure_cannot_mask_an_unverified_or_changed_session() {
+        let mut failed = playing();
+        let expected = playback_state(&failed);
+        failed["packId"] = json!("");
+        failed["importedRevision"] = json!("");
+        failed["error"] = json!("first frame failed");
+        for (key, changed) in [
+            ("error", json!("  ")),
+            ("error", Value::Null),
+            ("running", json!(false)),
+            ("inputElevated", json!(true)),
+            ("inputElevated", Value::Null),
+            ("paused", json!(false)),
+            ("visible", json!(true)),
+            ("exclusiveDisplay", json!(false)),
+            ("hideKeyboardTaskbar", json!(false)),
+            ("monitorDevice", json!("another")),
+            ("deviceGroup", json!("other")),
+            ("calibrationRevision", json!(9)),
+            ("packId", json!("other")),
+            ("importedRevision", json!("v1")),
+            ("outputReady", Value::Null),
+        ] {
+            let mut status = failed.clone();
+            status[key] = changed;
+            assert!(check_playback(&expected, &status).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn disconnected_startup_only_accepts_the_expected_deferred_wallpaper() {
+        let mut status = playing();
+        status["importedRevision"] = json!("");
+        let expected = playback_state(&status);
+        status["packId"] = json!("");
+        status["monitorDevice"] = json!("");
+        status["monitorConnected"] = json!(false);
+        status["outputReady"] = json!(false);
+        status["monitorError"] = json!("副屏已断开");
+        status["deferredWallpaperId"] = json!("probe");
+        assert!(matches!(check_playback(&expected, &status), Ok(Some(_))));
+        for (field, value) in [
+            ("deferredWallpaperId", json!("other")),
+            ("monitorConnected", json!(true)),
+            ("monitorError", Value::Null),
+            ("outputReady", json!(true)),
+        ] {
+            let mut wrong = status.clone();
+            wrong[field] = value;
+            assert!(check_playback(&expected, &wrong).is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn detached_output_requires_a_reported_monitor_error_and_no_replacement() {
+        let mut status = playing();
+        let expected = playback_state(&status);
+        status["outputReady"] = json!(false);
+        status["monitorConnected"] = json!(false);
+        status["monitorDevice"] = json!("");
+        assert!(check_playback(&expected, &status).is_err());
+        status["monitorError"] = json!("副屏已断开");
+        let warning = check_playback(&expected, &status).unwrap().unwrap();
+        assert!(warning.contains("副屏已断开"));
+        status["monitorDevice"] = json!("another");
+        assert!(check_playback(&expected, &status).is_err());
+    }
 }
 
 #[cfg(test)]

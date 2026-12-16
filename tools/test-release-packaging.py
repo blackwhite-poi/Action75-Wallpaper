@@ -4,20 +4,74 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import quote
 from zipfile import ZipFile
 
 from release_build import OUTPUTS, build_inputs, build_release, validate_receipt
-from release_payload import ROOT, WORKER, digest, external_wallpaper_assets, inventory, release_files, stage_assets
+from release_payload import GAME_INPUT, ROOT, WORKER, digest, external_wallpaper_assets, inventory, release_files, stage_assets
+from release_qa_binaries import snapshot, verify_binaries, verify_input_status
 
 
 SOURCE = runpy.run_path(str(ROOT / "tools/package-source.py"))
 RESTORE = runpy.run_path(str(ROOT / "tools/restore-wallpaper-assets.py"))
+LIBRARY = runpy.run_path(str(ROOT / "tools/package-wallpaper-library.py"))
+
+
+class InstalledUpdate(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="Action75UpdateTest-")
+        self.addCleanup(scratch.cleanup)
+        self.app = Path(scratch.name)
+        self.receipt = {}
+        for path in OUTPUTS:
+            installed = self.app / path
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_bytes(path.name.encode())
+            self.receipt[path.as_posix()] = digest(installed)
+
+    def test_upgrade_matches_complete_receipt_and_rejects_changed_helper(self):
+        self.assertIn(GAME_INPUT.as_posix(), self.receipt)
+        self.assertEqual(verify_binaries(self.app, self.receipt), self.receipt)
+        (self.app / GAME_INPUT).write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "Action75GameInput"):
+            verify_binaries(self.app, self.receipt)
+
+    def test_legacy_rollback_detects_leftover_helper(self):
+        helper = self.app / GAME_INPUT
+        helper.unlink()
+        original = snapshot(self.app, legacy=True)
+        self.assertNotIn(GAME_INPUT.as_posix(), original)
+        verify_binaries(self.app, original, legacy=True)
+        with self.assertRaises(FileNotFoundError):
+            verify_binaries(self.app, self.receipt)
+        helper.write_bytes(b"candidate")
+        with self.assertRaisesRegex(RuntimeError, "Action75GameInput"):
+            verify_binaries(self.app, original, legacy=True)
+        (self.app / WORKER).unlink()
+        with self.assertRaises(FileNotFoundError):
+            snapshot(self.app, legacy=True)
+
+    def test_rollback_requires_preexisting_helper_even_in_legacy_mode(self):
+        original = snapshot(self.app, legacy=True)
+        (self.app / GAME_INPUT).unlink()
+        with self.assertRaisesRegex(RuntimeError, "Action75GameInput"):
+            verify_binaries(self.app, original, legacy=True)
+
+    def test_legacy_missing_input_field_does_not_relax_current_checks(self):
+        verify_input_status({}, expected=False)
+        verify_input_status({"gameInputAvailable": True})
+        for status in ({}, {"gameInputAvailable": False}, {"gameInputAvailable": 1}):
+            with self.assertRaises(RuntimeError):
+                verify_input_status(status)
+        with self.assertRaises(RuntimeError):
+            verify_input_status({"gameInputAvailable": True}, expected=False)
 
 
 class ReleasePackaging(unittest.TestCase):
@@ -48,6 +102,50 @@ class ReleasePackaging(unittest.TestCase):
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
+
+    def test_library_catalog_urls_match_manager_and_legacy_staging(self):
+        manager = (ROOT / "apps/manager/src/online_wallpapers.rs").read_text("utf-8")
+        github = re.search(r'const GITHUB: &str =\s*"([^"]+)"', manager)[1]
+        gitee = re.search(r'const GITEE: &str =\s*"([^"]+)"', manager)[1]
+        extension = LIBRARY["EXTENSION"]
+        self.write("extension/manifest.json", json.dumps({"id": extension}))
+        names = {}
+        entries = []
+        for i, key in enumerate([*inventory()["wallpapers"], extension]):
+            name = f"样本 {i}%.zip"
+            names[key] = name
+            prefix = ("", github + "/", gitee + "/")[i % 3]
+            preview = f"previews/{key}.jpg"
+            self.write(preview, "preview")
+            entries.append(dict(id=key, name=key, preview=preview, download=prefix + "packs/" + quote(name)))
+        self.write("catalog.json", json.dumps(dict(version=1, wallpapers=entries)))
+
+        def check_pack(pack, *args, **kwargs):
+            return {"assetsSha256": {"manifest.json": digest(pack / "manifest.json")}, "binarySha256": "stub"}
+
+        template = self.root
+        with patch.dict(LIBRARY["CHECK"], check_pack=check_pack):
+            for mode in ("published", "legacy", "republished"):
+                options = {"relative_downloads": True} if mode == "legacy" else {}
+                result = LIBRARY["prepare"](template, self.root / mode, self.root / "wallpapers-native",
+                                            self.root / "extension", None, **options)
+                catalog = json.loads((result / "catalog.json").read_bytes())["wallpapers"]
+                assets = json.loads((result / "verification.json").read_bytes())["packs"]
+                self.assertEqual([entry["id"] for entry in catalog], list(names))
+                for entry, asset in zip(catalog, assets, strict=True):
+                    name = names[entry["id"]]
+                    expected = "packs/" + quote(name)
+                    self.assertEqual(entry["download"], expected if options else github + "/" + expected)
+                    self.assertEqual(asset["file"], "packs/" + name)
+                    path = result / asset["file"]
+                    self.assertEqual((entry["size"], entry["sha256"]), (path.stat().st_size, digest(path)))
+                    self.assertEqual((asset["bytes"], asset["sha256"]), (entry["size"], entry["sha256"]))
+                template = result
+
+    def test_library_rejects_encoded_separators_and_oversized_url_segments(self):
+        for name in ("folder%2Fsample.zip", "folder%5Csample.zip", "样" * 43 + ".zip"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                LIBRARY["archive_name"]("packs/" + name)
 
     def test_shared_inventory_excludes_personal_files_and_old_payload(self):
         self.write("wallpapers-native/personal-import/manifest.json", '{"id": "personal-import"}')

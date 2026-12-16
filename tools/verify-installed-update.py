@@ -23,8 +23,9 @@ from zipfile import ZipFile
 
 import psutil
 import win32ts
-from release_build import build_release, file_version as version, validate_receipt
-from release_payload import ROOT, MANAGER, PLAYER, WORKER, DEFAULT_COMPILER, build_installer, release_asset, release_files, version as project_version
+from release_build import OUTPUTS, build_release, file_version as version, validate_receipt
+from release_payload import ROOT, MANAGER, PLAYER, GAME_INPUT, DEFAULT_COMPILER, build_installer, release_asset, release_files, version as project_version
+from release_qa_binaries import snapshot, verify_binaries, verify_input_status
 from release_qa_gui import (
     W, checked, client_rect, installer_on_desktop, manager_session, per_monitor_coordinates, post,
     wait_for, wait_for_process, window_dpi,
@@ -86,12 +87,11 @@ def prepare(work, cargo, previous, current, wallpapers=None):
                 (source / path).write_text(text, encoding="utf-8")
             receipt = build_release(work / f"build-{ver}", root=source, qa_id=token,
                                     update_feed=replay, cargo=cargo)
-            _, binaries = validate_receipt(source, receipt, token)
+            build, _ = validate_receipt(source, receipt, token)
             package = build_installer(DEFAULT_COMPILER, receipt, work, root=source, qa_id=token)
             require(version(package) == ver, "Installer PE version mismatch")
             builds[ver] = dict(installer=package.name, installerSha256=qa.digest(package),
-                               managerSha256=qa.digest(binaries[MANAGER]), playerSha256=qa.digest(binaries[PLAYER]),
-                               workerSha256=qa.digest(binaries[WORKER]))
+                               sha256=build["sha256"])
     filename=asset_name(current)
     shutil.copy2(work/builds[current]["installer"],replay/filename)
     release=dict(tag_name="v"+current,draft=False,prerelease=False,assets=[dict(
@@ -137,7 +137,7 @@ def portable_snapshot(portable):
         # --root. Protect the user's session, whose data is actually under portable.
         if "--root" not in args or Path(args[args.index("--root")+1]).resolve()==portable.resolve():
             players.append(proc.pid)
-    return dict(files={str(rel):qa.digest(portable/rel) for rel in (MANAGER,PLAYER,WORKER,Path("data/app-settings.json"),
+    return dict(files={str(rel):qa.digest(portable/rel) for rel in (*OUTPUTS,Path("data/app-settings.json"),
                 Path("data/fm-calibration.json")) if (portable/rel).is_file()},
                 players=sorted(players))
 
@@ -145,6 +145,8 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
     config=read(work/"build.json");token=config["qaId"];packs=config["packages"]
     previous,current=packs
     upgrade_versions(previous,current)
+    require(all(set(pack.get("sha256", {})) == {path.as_posix() for path in OUTPUTS}
+                for pack in packs.values()), "Rebuild the QA replay with complete executable receipts")
     run=work/("trial-"+uuid.uuid4().hex[:12]);run.mkdir();app=run/"installed";data=app/"data"
     reg="Action75WallpaperQA-"+token
     require(qa.registration(reg) is None,"QA installation identity already in use")
@@ -160,10 +162,10 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
         subprocess.run([work/packs[previous]["installer"],*qa.SILENT,"/NOICONS",f"/DIR={app}",f"/LOG={run/'baseline-install.log'}"],
                        check=True,timeout=90,creationflags=qa.FLAGS)
         require(version(app/MANAGER)==previous and qa.registration(reg)["DisplayVersion"][0]==previous,"Wrong installed baseline")
-        require(qa.digest(app/PLAYER)==packs[previous]["playerSha256"] and qa.digest(app/WORKER)==packs[previous]["workerSha256"],"Wrong baseline native binaries")
+        verify_binaries(app, packs[previous]["sha256"])
         data.mkdir(exist_ok=True)
         prefs={"setupComplete":True,"panelOpen":False,"theme":"graphite","gpuPreference":"integrated",
-               "wallpaperDir":"","logDir":""}
+               "wallpaperDir":"","logDir":"","previewHidden":True}
         write(data/"app-settings.json",prefs)
         calibration=read(app/"assets/defaults/fm-calibration.json")
         calibration["points"]["KeyA"]["x"]+=.001
@@ -212,6 +214,11 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
             finally:
                 with asset.open("r+b") as f:f.write(first)
             require(qa.digest(asset)==packs[current]["installerSha256"],"Replay asset not restored")
+            # The failed verification opens an egui modal. Dismiss it on the
+            # private test panel before clicking the update button again.
+            checked(post(window, 0x0100, 0x1B, 0x00010001))
+            checked(post(window, 0x0101, 0x1B, 0xC0010001))
+            time.sleep(.25)
             report["oldManagerPid"]=old.pid;report["oldPlayerPid"]=worker.pid;write(path,report)
             if simulate_lock:
                 # Deny replacement of the QA manager to exercise actual Inno rollback.
@@ -250,8 +257,8 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
             require(read(data/"app-settings.json").items()>=prefs.items(),"App preferences changed")
             require(all(qa.digest(run/k)==v for k,v in before.items()),"Calibration, package or user profile changed")
             expected=previous if simulate_lock else current
-            require(qa.digest(app/MANAGER)==packs[expected]['managerSha256'],"Unexpected installed manager digest")
-            require(qa.digest(app/PLAYER)==packs[expected]["playerSha256"] and qa.digest(app/WORKER)==packs[expected]["workerSha256"],"Wrong restored native binaries")
+            report["binaries"] = verify_binaries(app, packs[expected]["sha256"])
+            verify_input_status(status)
             require(qa.registration(reg)['DisplayVersion'][0]==expected,"Unexpected registry version")
             report["rollbackAfterFileLock"]=simulate_lock
             if playing:
@@ -275,7 +282,7 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
             report["maxPlayersSampled"]=max(map(len,samples),default=0)
             report["playerPolls"]=len(samples)
             if report["maxPlayersSampled"]!=1:report["completed"]=False
-        for rel in (MANAGER,PLAYER,WORKER):
+        for rel in OUTPUTS:
             for proc in own_processes(app,rel):
                 try:proc.terminate();proc.wait(5)
                 except psutil.NoSuchProcess:pass
@@ -353,14 +360,17 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
         require(registration["DisplayVersion"][0] == previous
                 and Path(registration["InstallLocation"][0]).resolve() == app.resolve()
                 and version(app / MANAGER) == previous, "Wrong real baseline installation")
-        originals = {relative.as_posix(): qa.digest(app / relative) for relative in (MANAGER, PLAYER, WORKER)}
+        legacy = tuple(map(int, previous.split("."))) < (0, 4, 5)
+        originals = snapshot(app, legacy=legacy)
+        report["originalBinaries"] = originals
         data.mkdir(exist_ok=True)
         prefs = {"setupComplete": True, "panelOpen": False, "wallpaperDir": "", "logDir": ""}
         write(data / "app-settings.json", prefs)
         calibration = data / "fm-calibration.json"
         shutil.copy2(app / "assets/defaults/fm-calibration.json", calibration)
         preserved = qa.digest(calibration)
-        with qa.headless_playback(run, app, "afterimage", paused=rollback) as (player, status):
+        with qa.headless_playback(run, app, "afterimage", paused=rollback,
+                                  expect_game_input=GAME_INPUT.as_posix() in originals) as (player, status):
             pipe = status["playerExplicitPipe"]
             state = status["playerStateDirectory"]
             token = uuid.uuid4().hex
@@ -388,7 +398,8 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
                     require(player.wait(timeout=10) == 0, "Original player did not exit normally")
                     qa.assert_process_exited(status["nativeWorkerPid"])
                     panel_processes = wait_for(lambda: own_processes(app, MANAGER), "restored controller", 45)
-                    restored = qa.pipe_request(pipe, "status")
+                    restored = wait_for(lambda: qa.settled_playback(partial(qa.pipe_request, pipe)),
+                                        "restored wallpaper after handoff", 42)
                     player_processes = own_processes(app, PLAYER)
                     require(len(panel_processes) == len(player_processes) == 1
                             and panel_processes[0].pid != panel.pid
@@ -400,8 +411,9 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
                     expected = previous if rollback else receipt["version"]
                     require(registered()["DisplayVersion"][0] == expected
                             and version(app / MANAGER) == expected, "Unexpected installed version after handoff")
-                    digests = {relative.as_posix(): qa.digest(app / relative) for relative in (MANAGER, PLAYER, WORKER)}
-                    require(digests == (originals if rollback else receipt["sha256"]), "Wrong executable bytes")
+                    digests = verify_binaries(app, originals if rollback else receipt["sha256"],
+                                              legacy=rollback and legacy)
+                    verify_input_status(restored, GAME_INPUT.as_posix() in digests)
                     require(qa.digest(calibration) == preserved and read(data / "app-settings.json").items() >= prefs.items(),
                             "Preferences or calibration changed during upgrade")
                     require(not resume.exists(), "Upgrade session record was not consumed")

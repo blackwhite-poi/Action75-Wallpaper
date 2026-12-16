@@ -58,12 +58,79 @@ impl Draft {
     }
     pub fn reload(&mut self, id: &str, selection: u64, bundle: Bundle) -> bool {
         let patch = self.patch();
+        // A refresh following a failed save must not discard removed controls
+        // or turn a versioned retry into an unconditional write.
+        if !patch.is_empty()
+            && (patch.keys().any(|key| !bundle.values.contains_key(key))
+                || (self.bundle.as_ref().is_some_and(|b| !b.revision.is_null())
+                    && bundle.revision.as_u64().unwrap_or(0) == 0))
+        {
+            return false;
+        }
         if !self.load(id, selection, bundle) {
             return false;
         }
         for (key, value) in patch {
             if let Some(current) = self.values.get_mut(&key) {
                 *current = value;
+            }
+        }
+        true
+    }
+    /// Compare the latest local draft (including edits made during the write)
+    /// with both the saved baseline and the newly read player values.
+    pub fn can_rebase(&self, fresh: &Bundle) -> bool {
+        let Some(base) = &self.bundle else {
+            return false;
+        };
+        if fresh.pack_id != self.selected
+            || fresh.schema != base.schema
+            || !matches!((base.revision.as_u64(), fresh.revision.as_u64()),
+                (Some(old), Some(new)) if old > 0 && new > old)
+        {
+            return false;
+        }
+        let local = |key: &str| self.values.get(key) != base.values.get(key);
+        let remote = |key: &str| fresh.values.get(key) != base.values.get(key);
+        let needs_write = |key: &str| local(key) && self.values.get(key) != fresh.values.get(key);
+        if self.values.keys().any(|key| {
+            needs_write(key) && (remote(key) || !fresh.values.contains_key(key))
+        })
+        {
+            return false;
+        }
+        // The native player can move the opposite endpoint when one crosses
+        // it. Treat that endpoint as a write dependency too.
+        let range = match base.schema.get("orderedRange") {
+            Some(range) => match (range[0].as_str(), range[1].as_str()) {
+                (Some(low), Some(high)) => Some([low, high]),
+                _ => return false,
+            },
+            None if matches!(self.selected.as_str(), "stillwater" | "glass-shatter") => {
+                Some(["impactMin", "impactMax"])
+            }
+            None => None,
+        };
+        if let Some([low, high]) = range
+            && ((needs_write(low) && remote(high)) || (needs_write(high) && remote(low)))
+        {
+            return false;
+        }
+        // Selection and toggles are published as a single variant choice.
+        for group in base.schema["groups"].as_array().into_iter().flatten() {
+            if !matches!(
+                group["presentation"].as_str(),
+                Some("variant-playback" | "fireworks-playback")
+            ) {
+                continue;
+            }
+            let mut keys = group["controls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|control| control["id"].as_str());
+            if keys.clone().any(needs_write) && keys.any(remote) {
+                return false;
             }
         }
         true
@@ -178,6 +245,67 @@ mod tests {
     fn bundle(id: &str, value: i32) -> Bundle {
         serde_json::from_value(json!({"packId":id,"schema":{"version":1,"groups":[]},"values":{"arbitrary":value},"revision":value})).unwrap()
     }
+    #[test]
+    fn rebase_requires_a_newer_compatible_profile_and_preserves_concurrent_edits() {
+        let mut draft = Draft::default();
+        let selection = draft.select("a".into());
+        let mut base = bundle("a", 20);
+        base.values.insert("other".into(), json!(1));
+        draft.load("a", selection, base.clone());
+        draft.values.insert("arbitrary".into(), json!(70));
+        let mut fresh = base.clone();
+        fresh.values.insert("other".into(), json!(2));
+        for revision in [json!(null), json!(19), json!(20)] {
+            fresh.revision = revision;
+            assert!(!draft.can_rebase(&fresh));
+        }
+        fresh.revision = json!(21);
+        assert!(draft.can_rebase(&fresh));
+        let mut invalid = fresh.clone();
+        invalid.pack_id = "b".into();
+        assert!(!draft.can_rebase(&invalid));
+        invalid = fresh.clone();
+        invalid.schema["version"] = json!(2);
+        assert!(!draft.can_rebase(&invalid));
+        invalid = fresh.clone();
+        invalid.values.remove("arbitrary");
+        assert!(!draft.can_rebase(&invalid));
+        assert!(!draft.reload("a", selection, invalid.clone()));
+        assert_eq!(draft.values["arbitrary"], 70);
+        assert_eq!(draft.bundle.as_ref().unwrap().revision, 20);
+        invalid.values.insert("arbitrary".into(), json!(50));
+        assert!(!draft.can_rebase(&invalid));
+        invalid.values.insert("arbitrary".into(), json!(70));
+        assert!(draft.can_rebase(&invalid));
+        invalid.revision = Value::Null;
+        assert!(!draft.reload("a", selection, invalid));
+        assert!(draft.reload("a", selection, fresh));
+        assert_eq!(draft.values["other"], 2);
+        assert_eq!(Value::Object(draft.patch()), json!({"arbitrary":70}));
+    }
+
+    #[test]
+    fn rebase_never_splits_linked_controls() {
+        for schema in [
+            json!({"orderedRange":["arbitrary","other"]}),
+            json!({"groups":[{"presentation":"variant-playback",
+                "controls":[{"id":"arbitrary"},{"id":"other"}]}]}),
+        ] {
+            let mut draft = Draft::default();
+            let selection = draft.select("a".into());
+            let mut base = bundle("a", 20);
+            base.schema = schema;
+            base.values.insert("other".into(), json!(80));
+            draft.load("a", selection, base.clone());
+            draft.values.insert("arbitrary".into(), json!(70));
+            let mut fresh = base;
+            fresh.revision = json!(21);
+            assert!(draft.can_rebase(&fresh));
+            fresh.values.insert("other".into(), json!(60));
+            assert!(!draft.can_rebase(&fresh));
+        }
+    }
+
     #[test]
     fn switching_profiles_restores_each_value() {
         let mut d = Draft::default();

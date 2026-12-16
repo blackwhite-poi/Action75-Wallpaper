@@ -71,7 +71,17 @@ int wmain(int argc,wchar_t **argv) {
         auto idle=sample(0,-1,80,60);
         emit(A75_KEY_DOWN,1); auto beacon=sample(1.1,0,80,60);
         check(beacon[0]==63 && beacon[1]==190 && beacon[2]==161,"Default key pixel");
-        check(sample(1.2,0,290,18)[1]<50,"Key effect localized");
+        const auto sky=sample(1.2,0,290,18);
+        check(sky[1]<50,"Key effect localized");
+        emit(A75_SETTINGS,1.2,R"({"backgroundBrightness":0})");
+        check(sample(1.2,0,80,60)==beacon,"Darkened background changed beacon");
+        check(sample(1.2,0,290,18)==std::array<int,3>{0,0,0},"Zero background brightness");
+        emit(A75_SETTINGS,1.2,R"({"backgroundBrightness":200})");
+        check(sample(1.2,0,80,60)==beacon,"Brightened background changed beacon");
+        check(sample(1.2,0,290,18)[1]>sky[1],"Brightness did not reach the sky");
+        emit(A75_SETTINGS,1.2,R"({"backgroundBrightness":200,"backgroundOpacity":0})");
+        check(sample(1.2,0,290,18)==std::array<int,3>{0,0,0},"Bright transparent sky leaked");
+        check(sample(1.2,0,80,60)==beacon,"Transparent sky changed beacon");
         emit(A75_SETTINGS,1.2,R"({"signal_rgb":[240,60,20],"radiance":0.5})");
         check(sample(1.3,0,80,60)==std::array<int,3>{120,30,10},"Color and brightness");
         check(sample(4,-1,80,60)==idle,"Expiration and sleep");

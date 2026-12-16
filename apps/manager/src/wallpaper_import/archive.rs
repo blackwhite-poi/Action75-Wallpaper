@@ -4,20 +4,45 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
 };
-use zip::ZipArchive;
+use zip::{ZipArchive, result::ZipError};
+
+const COPY_CHUNK: u64 = 64 * 1024;
+
+fn check_cancelled(cancelled: bool) -> Result<(), String> {
+    if cancelled {
+        return Err("已取消导入".to_owned());
+    }
+    Ok(())
+}
 
 pub fn prepare_zip(root: &Path, source: &Path) -> Result<Preparation, String> {
-    prepare_archive(root, source, None)
+    prepare_archive(root, source, None, None)
 }
 
 pub fn prepare_catalog_zip(root: &Path, source: &Path, id: &str) -> Result<Preparation, String> {
-    prepare_archive(root, source, Some(id))
+    prepare_archive(root, source, Some(id), None)
 }
 
-fn prepare_archive(root: &Path, source: &Path, id: Option<&str>) -> Result<Preparation, String> {
+pub fn prepare_zip_cancellable(
+    root: &Path,
+    source: &Path,
+    id: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Preparation, String> {
+    prepare_archive(root, source, id, Some(cancel))
+}
+
+fn prepare_archive(
+    root: &Path,
+    source: &Path,
+    id: Option<&str>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Preparation, String> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire));
+    check_cancelled(cancelled())?;
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
     let file = File::open(source).map_err(|e| format!("无法打开 ZIP 文件，{e}"))?;
-    let package = extract(file, scratch.path())?;
+    let package = extract(file, scratch.path(), cancelled)?;
     if let Some(id) = id {
         let file = File::open(package.join("manifest.json")).map_err(|_| "壁纸包缺少清单")?;
         let mut bytes = Vec::new();
@@ -29,7 +54,10 @@ fn prepare_archive(root: &Path, source: &Path, id: Option<&str>) -> Result<Prepa
             return Err("下载的壁纸与在线目录不匹配".into());
         }
     }
-    prepare(root, &package)
+    match cancel {
+        Some(flag) => super::prepare_cancellable(root, &package, flag),
+        None => prepare(root, &package),
+    }
 }
 
 fn package_path(name: &str) -> Result<PathBuf, String> {
@@ -69,19 +97,33 @@ fn package_path(name: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn extract(file: File, dest: &Path) -> Result<PathBuf, String> {
+fn archive_error(error: ZipError) -> String {
+    match error {
+        ZipError::InvalidArchive(_) => {
+            "无法读取 ZIP，文件可能已损坏或下载不完整，请重新下载".into()
+        }
+        ZipError::UnsupportedArchive(ZipError::PASSWORD_REQUIRED) | ZipError::InvalidPassword => {
+            "无法读取加密的 ZIP，请先解压，再用「壁纸文件夹」导入".into()
+        }
+        ZipError::UnsupportedArchive(_) => {
+            "不支持这个 ZIP 的压缩格式，请先解压，再用「壁纸文件夹」导入".into()
+        }
+        _ => format!("无法读取 ZIP，{error}"),
+    }
+}
+
+fn extract(file: File, dest: &Path, mut cancelled: impl FnMut() -> bool) -> Result<PathBuf, String> {
     if file.metadata().map_err(|e| e.to_string())?.len() > PACKAGE_BYTES + 2 * 1024 * 1024 {
         return Err("壁纸 ZIP 超过大小限制".into());
     }
-    let mut zip = ZipArchive::new(file).map_err(|e| format!("无法读取 ZIP，{e}"))?;
+    let mut zip = ZipArchive::new(file).map_err(archive_error)?;
     if zip.len() > MAX_ENTRIES + 1 {
         return Err("ZIP 内的文件和目录过多".into());
     }
     let mut total = 0;
     for i in 0..zip.len() {
-        let mut entry = zip
-            .by_index(i)
-            .map_err(|e| format!("无法读取 ZIP 条目，{e}"))?;
+        check_cancelled(cancelled())?;
+        let mut entry = zip.by_index(i).map_err(archive_error)?;
         let path = dest.join(package_path(entry.name())?);
         if entry
             .unix_mode()
@@ -99,13 +141,24 @@ fn extract(file: File, dest: &Path) -> Result<PathBuf, String> {
         }
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         let mut out = File::create_new(path).map_err(|e| format!("无法写入 ZIP 条目，{e}"))?;
-        let copied = io::copy(&mut (&mut entry).take(size + 1), &mut out)
-            .map_err(|e| format!("ZIP 解压失败，{e}"))?;
+        // Keep the extra byte for size/CRC validation, but bound work between cancellation checks.
+        let mut source = (&mut entry).take(size + 1);
+        let mut copied = 0;
+        loop {
+            check_cancelled(cancelled())?;
+            let n = io::copy(&mut (&mut source).take(COPY_CHUNK), &mut out)
+                .map_err(|e| format!("ZIP 解压失败，{e}"))?;
+            copied += n;
+            if n < COPY_CHUNK {
+                break;
+            }
+        }
         if copied != size {
             return Err("ZIP 条目的实际大小与目录记录不符".into());
         }
         total += copied;
     }
+    check_cancelled(cancelled())?;
     let mut root = dest.to_owned();
     while !root.join("manifest.json").is_file() {
         let mut files = fs::read_dir(&root).map_err(|e| e.to_string())?;
@@ -136,7 +189,59 @@ mod tests {
                 .unwrap();
             writer.write_all(b"{}").unwrap();
         }
-        extract(writer.finish().unwrap(), dir)
+        extract(writer.finish().unwrap(), dir, || false)
+    }
+
+    #[test]
+    fn cancellation_stops_inside_a_large_entry_and_cleans_only_the_current_package() {
+        let batch = tempdir().unwrap();
+        let published = batch.path().join("previous");
+        fs::write(&published, b"already imported").unwrap();
+        let scratch = tempfile::tempdir_in(batch.path()).unwrap();
+        let partial = scratch.path().join("large.bin");
+        let mut writer = ZipWriter::new(tempfile::tempfile().unwrap());
+        writer.start_file("large.bin", SimpleFileOptions::default()).unwrap();
+        writer.write_all(&vec![42; 3 * COPY_CHUNK as usize]).unwrap();
+        writer.start_file("manifest.json", SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"{}").unwrap();
+
+        // Stop at the second copy checkpoint, independent of scheduler or disk speed.
+        let mut started = false;
+        let result = extract(writer.finish().unwrap(), scratch.path(), || {
+            partial.exists() && std::mem::replace(&mut started, true)
+        });
+        assert_eq!(result.unwrap_err(), "已取消导入");
+        assert_eq!(fs::metadata(&partial).unwrap().len(), COPY_CHUNK);
+        assert!(!scratch.path().join("manifest.json").exists());
+        drop(scratch);
+        assert!(!partial.parent().unwrap().exists());
+        assert_eq!(fs::read(published).unwrap(), b"already imported");
+    }
+
+    #[test]
+    fn cancellation_between_directory_entries_skips_the_next_entry() {
+        let dir = tempdir().unwrap();
+        let mut writer = ZipWriter::new(tempfile::tempfile().unwrap());
+        writer.add_directory("first/", SimpleFileOptions::default()).unwrap();
+        writer.add_directory("next/", SimpleFileOptions::default()).unwrap();
+        let result = extract(writer.finish().unwrap(), dir.path(), || {
+            dir.path().join("first").is_dir()
+        });
+        assert_eq!(result.unwrap_err(), "已取消导入");
+        assert!(!dir.path().join("next").exists());
+    }
+
+    #[test]
+    fn uninterrupted_extraction_keeps_exact_chunk_boundaries() {
+        for size in [COPY_CHUNK, COPY_CHUNK + 1] {
+            let dir = tempdir().unwrap();
+            let mut writer = ZipWriter::new(tempfile::tempfile().unwrap());
+            writer.start_file("manifest.json", SimpleFileOptions::default()).unwrap();
+            let data = vec![42; size as usize];
+            writer.write_all(&data).unwrap();
+            let root = extract(writer.finish().unwrap(), dir.path(), || false).unwrap();
+            assert_eq!(fs::read(root.join("manifest.json")).unwrap(), data);
+        }
     }
 
     #[test]

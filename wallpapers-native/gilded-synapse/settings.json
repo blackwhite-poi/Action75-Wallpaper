@@ -498,11 +498,6 @@
         }
       ],
       "advancedLabel": "材质与渲染"
-    },
-    {
-      "id": "performance",
-      "label": "性能与待机",
-      "controls": []
     }
   ],
   "presentation": "layered"

@@ -26,8 +26,8 @@ cbuffer Globals : register(b0) {
     float4 gGrid;      // cols, rows, cellGap, pixelShape (0..7)
     float4 gPhys;      // dt, viscosity, turbulence, impulseCount
     float4 gLook;      // themeMode (0..2), colorMode (0..4), glowIntensity, gridLineOpacity
-    float4 gBgColor;   // rgb, unused
-    float4 gGridColor; // rgb, unused
+    float4 gBgColor;   // rgb, background opacity
+    float4 gGridColor; // rgb, background brightness
     float4 gPrimColor; // rgb, unused
     float4 gSecColor;  // rgb, unused
     float4 gFx;        // motionStyle (0..10), timeSec, sizePulse (0..1), waveCount
@@ -325,6 +325,10 @@ float4 PSDisplay(VSOut i) : SV_Target {
     float3 bg = gBgColor.rgb;
     float3 resting = lerp(bg, gGridColor.rgb, gLook.w);
     float3 col = lerp(bg, resting, cellMask);
+    // Only the resting grid changes. Keep the paper tint used by active
+    // cells untouched and spread the light theme's headroom over 100..200%.
+    float gain = gGridColor.a;
+    col = gain <= 1.0 ? col * gain : col + min(col, 1.0 - col) * (gain - 1.0);
 
     float3 foreground = 0.0;
     float coverage = 0.0;

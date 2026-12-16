@@ -7,7 +7,7 @@ namespace wallpaper {
 class FieldScene {
 public:
   explicit FieldScene(const A75Create12 &host);
-  void configure(const Json &values);
+  void configure(Json values);
   void press(const A75Event &event);
   void clear();
   int32_t render(const A75Frame12 &frame, bool paused);
@@ -36,7 +36,7 @@ private:
   bool noisePending_ = true, palettePending_ = true, reset_ = true;
 
   Background background_;
-  Json presets_ = Json::array();
+  Json defaults_ = Json::object(), presets_ = Json::array();
   std::array<std::array<float, 2>, 84> centers_{};
   std::vector<Rgb> colors_;
   std::array<Hit, 24> hits_{};

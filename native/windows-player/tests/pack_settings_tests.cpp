@@ -395,6 +395,68 @@ static int runPackSettingsTests() {
         rejects([&]{store.current(id);},"Invalid schema produced values");
       }
     });
+    test("visibility dependencies may cross groups but must not form cycles",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      auto definition=json::parse(R"json({
+        "version":1,"groups":[
+          {"id":"base","label":"Base","controls":[
+            {"id":"a","type":"toggle","label":"A","default":false,"visibleWhen":{"id":"b","equals":true}},
+            {"id":"b","type":"toggle","label":"B","default":false,"visibleWhen":{"id":"c","equals":true}}]},
+          {"id":"other","label":"Other","controls":[
+            {"id":"c","type":"toggle","label":"C","default":false}]}]
+      })json");
+      const auto installNative=[&](const std::string& id) {
+        const auto dir=install(t,id,definition);
+        store.registerPack(id,dir,dir/"settings.json","native");
+      };
+      installNative("chain");require(store.hasSchema("chain"),store.schemaError("chain"));
+      for(const auto* ref:{"a","b","c"}) {
+        definition["groups"][1]["controls"][0]["visibleWhen"]={{"id",ref},{"equals",true}};
+        const auto id=std::string("cycle-")+ref;
+        installNative(id);
+        require(!store.hasSchema(id) && store.schemaError(id).find("Cyclic")!=std::string::npos,
+                "A cycle made visibility settings impossible to reach");
+      }
+      require(store.prepare("chain",{{"c",true}}).values.at("c")==true,"Rejected pack affected a valid chain");
+    });
+    test("select captions and values identify usable options",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      auto definition=allControls();
+      auto& options=definition["groups"][0]["controls"][3]["options"];
+      const auto installNative=[&](const std::string& id) {
+        const auto dir=install(t,id,definition);
+        store.registerPack(id,dir,dir/"settings.json","native");
+      };
+      options[2]["value"]=1.0;
+      installNative("same");require(!store.hasSchema("same"),"Numeric aliases accepted as distinct choices");
+      options[2]["value"]="1";
+      installNative("string");require(store.hasSchema("string"),store.schemaError("string"));
+      options[2]["label"]=" \t";
+      installNative("blank");require(!store.hasSchema("blank"),"Blank option accepted");
+    });
+    test("sparse patches are safe and committed profiles stay complete",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const auto dir=install(t,"patches",allControls());
+      store.registerPack("patches",dir,dir/"settings.json","native");
+      const auto original=store.current("patches");
+      auto values=original.values;
+      values.erase("brightness");values["obsolete"]=42;
+      try {
+        store.prepare("patches",values);
+        throw std::runtime_error("Wrong key accepted");
+      } catch(const std::exception& error) {
+        require(std::string(error.what()).find("obsolete")!=std::string::npos,"Unknown setting ID was lost");
+      }
+      auto changed=store.prepare("patches",{{"enabled",false}});
+      require(changed.values.size()==original.values.size() && changed.values.at("enabled")==false,
+              "Sparse patch did not merge with the original profile");
+      changed.values.erase("size");
+      rejects([&]{store.commit(changed,false);},"Incomplete candidate was committed");
+      changed.values["other"]=1;
+      rejects([&]{store.evaluate(changed);},"Wrong key survived evaluation");
+      rejects([&]{store.commit(changed);},"Wrong key was persisted");
+      require(store.current("patches").values==original.values,"Rejected candidate changed the live profile");
+    });
     test("revisiting an evicted schema preserves in-memory revisions and failed profile reads",[] {
       Temporary t;PackSettingsStore store(t.root/"state");
       for(const auto* id:{"one","two"}) registerAt(store,id,install(t,id,allControls()));
@@ -558,6 +620,62 @@ static int runPackSettingsTests() {
       require(result["packId"]=="bundle" && result["schema"]==candidate.schema &&
         result["values"]==candidate.values && result["revision"]==candidate.revision,"Settings bundle lost protocol fields");
       require(result.dump().size()<60*1024,"Bounded schema did not fit the named-pipe reply");
+    });
+    test("commit and reply agree on the exact compact protocol budget after eviction",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const std::string large(30400,'x');
+      auto definition=schema(json::array({{
+        {"id","preset"},{"type","select"},{"label","Preset"},{"default","small"},
+        {"options",json::array({{{"value","small"},{"label","Small"}},{{"value",large},{"label","Large"}}})}
+      }}));
+      definition["padding"]="";
+      const json envelope={{"packId","edge0"},{"schema",definition},{"values",{{"preset",large}}},{"revision",2}};
+      require(envelope.dump().size()<60*1024,"Test fixture already too large");
+      const auto padding=60*1024-envelope.dump().size();
+      for(int extra=0;extra<2;++extra) {
+        const auto id="edge"+std::to_string(extra);
+        definition["padding"]=std::string(padding+extra,'p');
+        const auto dir=install(t,id,definition);
+        store.registerPack(id,dir,dir/"settings.json","native");
+        const auto initial=store.current(id);
+        store.commit(initial,false);
+        store.registerPack("evict",dir,{});store.current("evict");
+        const auto candidate=store.prepare(id,{{"preset",large}});
+        if(extra==0) {
+          require(store.bundle(candidate).dump().size()==60*1024,"Reply should fit exactly");
+          store.commit(candidate,false);
+        } else {
+          rejects([&]{store.bundle(candidate);},"Oversized reply accepted");
+          rejects([&]{store.commit(candidate,false);},"Oversized reply was committed");
+          require(store.current(id).values==initial.values,"Oversized candidate replaced a usable profile");
+        }
+      }
+    });
+    test("native background brightness has one reserved slot regardless of order",[] {
+      Temporary t;
+      PackSettingsStore store(t.root/"state");
+      auto light=slider("backgroundBrightness","",0,200,100);
+      light.erase("binding");
+      light["surface"]="background";
+      light["appearance"]="brightness";
+      json controls=json::array({light});
+      for(int i=0;i<64;++i) controls.push_back({{"id","item"+std::to_string(i)},{"label","Option"},{"type","toggle"},{"default",true}});
+      auto check=[&](const std::string& id,bool valid) {
+        const auto dir=install(t,id,schema(controls));
+        store.registerPack(id,dir,dir/"settings.json","native");
+        require(store.hasSchema(id)==valid,id+": "+store.schemaError(id));
+        if(valid) require(store.current(id).values.size()==65,"Lost a native setting");
+      };
+      check("light-first",true);
+      controls[0]["surface"]="foreground";
+      check("mislabelled",false);
+      controls.erase(controls.begin());
+      controls.push_back(light);
+      check("light-last",true);
+      controls.push_back(light);
+      check("two-lights",false);
+      controls.back()["id"]="extra";
+      check("over-capacity",false);
     });
     test("native controls retain their author IDs and values without renderer bindings",[] {
       Temporary t;

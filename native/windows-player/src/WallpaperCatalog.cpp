@@ -1,3 +1,4 @@
+#include "NativePath.h"
 #include "WallpaperCatalog.h"
 #include "BundledWallpaperIds.h"
 #include "Diagnostics.h"
@@ -57,12 +58,19 @@ static fs::path strictPackPath(const fs::path &root, const fs::path &relative) {
   if (relative.empty() || relative.has_root_path())
     throw std::runtime_error("Native wallpaper path must be relative");
   auto path = fs::absolute(root).lexically_normal();
+  // canonical() may remove the verbatim prefix from the short parent.
+  // Restore it before checking each component of a long nested entry.
+  const bool longEntry = (path / relative).native().size() >= 248;
+  const auto consistent = [longEntry](const fs::path &item) {
+    return longEntry ? nativeAbsolutePath(item) : item;
+  };
+  path = consistent(path);
   const auto checkAttributes = [](const fs::path &item) {
     if (!existingNonReparsePath(item))
       throw std::runtime_error("Native wallpaper paths must exist and cannot be reparse points");
   };
   checkAttributes(path);
-  const auto base = fs::canonical(path);
+  const auto base = consistent(fs::canonical(path));
   for (const auto &part : relative) {
     const auto &name = part.native();
     if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
@@ -71,7 +79,7 @@ static fs::path strictPackPath(const fs::path &root, const fs::path &relative) {
     path /= part;
     checkAttributes(path);
   }
-  const auto resolved = fs::canonical(path);
+  const auto resolved = consistent(fs::canonical(path));
   const auto relation = resolved.lexically_relative(base);
   if (relation.empty() || relation == L"." || *relation.begin() == L"..")
     throw std::runtime_error("Native wallpaper asset escapes its resource directory");

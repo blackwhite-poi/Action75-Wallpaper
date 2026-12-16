@@ -78,7 +78,7 @@ HRESULT WorkerTarget12::initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter
   return completed_.value ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
-HRESULT WorkerTarget12::finish() {
+HRESULT WorkerTarget12::finish(Mailbox *callback) {
   if (!submitted_)
     return S_OK;
   // The composition worker watches device removal separately. Once it has
@@ -86,12 +86,15 @@ HRESULT WorkerTarget12::finish() {
   if (removed_.value && completedSubmission_ == submitted_)
     return S_OK;
   const auto done = fence_->GetCompletedValue();
-  if (done == UINT64_MAX)
-    return DXGI_ERROR_DEVICE_REMOVED;
-  if (done >= submitted_) {
-    completedSubmission_ = submitted_;
+  if (done != UINT64_MAX && done >= submitted_) {
+    // On a shared fence this may already include the host's return signal.
+    completedSubmission_ = done;
     return S_OK;
   }
+  if (callback)
+    tracePhase(*callback, WorkerPhase::RenderGpuWait);
+  if (done == UINT64_MAX)
+    return DXGI_ERROR_DEVICE_REMOVED;
   HRESULT hr = fence_->SetEventOnCompletion(submitted_, completed_.value);
   if (FAILED(hr))
     return hr;
@@ -135,7 +138,11 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
   tracePhase(msg, WorkerPhase::RenderSubmit);
   std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
   commands_->ResourceBarrier(1, &barrier);
-  if (FAILED(hr = commands_->Close()) || (!chain_ && FAILED(hr = queue_->Wait(fence_.Get(), msg.waitValue))))
+  // The host may have only enqueued its return signal. Wait on the queue
+  // unless finish() already observed that value (including the initial 0).
+  if (FAILED(hr = commands_->Close()) ||
+      (!chain_ && msg.waitValue > completedSubmission_ &&
+       FAILED(hr = queue_->Wait(fence_.Get(), msg.waitValue))))
     return hr;
   ID3D12CommandList *lists[]{commands_.Get()};
   queue_->ExecuteCommandLists(1, lists);

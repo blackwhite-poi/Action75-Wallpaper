@@ -89,6 +89,14 @@ def exercise(binary, source, root, dx12, hardware):
             check(selected["renderer"] == renderer, selected)
             worker = selected["nativeWorkerPid"]
             check(selected["monitorConnected"] and worker, selected)
+            original = call("getPackSettings", id=pack)
+            patch = dict(id=pack, values={control: value}, expectedRevision=original["revision"])
+            preview = call("previewPackSettings", **patch)
+            check(preview["values"][control] == value and preview["schema"] == original["schema"], preview)
+            compact = call("previewPackSettings", compactReply=True, **patch)
+            check(compact == {"packId": pack, "revision": preview["revision"]}, compact)
+            check(call("getPackSettings", id=pack, compactReply=True) == original,
+                  "Preview persisted or changed the read protocol")
             unchanged = call("selectPack", id="afterimage" if dx12 else "black-hole", onlyIfEmpty=True)
             check(unchanged["packId"] == pack and unchanged["nativeWorkerPid"] == worker, unchanged)
 

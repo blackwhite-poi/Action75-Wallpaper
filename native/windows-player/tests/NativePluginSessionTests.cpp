@@ -1,11 +1,208 @@
 #include "NativePluginSession.h"
+#include <dcomp.h>
 #include <wrl/client.h>
 #include <iostream>
+#include <algorithm>
+#include <fstream>
+#include <string_view>
+#include <sddl.h>
+#include <userenv.h>
+#include <objbase.h>
+#include <winioctl.h>
+#include <stdexcept>
+#pragma comment(lib, "dcomp.lib")
+#pragma comment(lib, "d3d12.lib")
 using action75::NativePluginSession;
 using Microsoft::WRL::ComPtr;
+namespace fs = std::filesystem;
+namespace action75::detail {
+void retryWorkerCleanup(const fs::path &, decltype(&DeleteAppContainerProfile));
+}
+namespace {
+void require(bool condition, const char *what) {
+  if (!condition)
+    throw std::runtime_error(what);
+}
+std::wstring uniqueId() {
+  GUID id{};
+  wchar_t text[40]{};
+  require(SUCCEEDED(CoCreateGuid(&id)) && StringFromGUID2(id, text, 40), "test GUID");
+  return std::wstring(text + 1, 36);
+}
+struct TestDirectory {
+  fs::path path;
+  ~TestDirectory() {
+    std::error_code ignored;
+    fs::remove_all(path, ignored);
+  }
+};
+void makeOld(const fs::path &stage) {
+  FILETIME time{};
+  GetSystemTimeAsFileTime(&time);
+  ULARGE_INTEGER ticks{};
+  ticks.LowPart = time.dwLowDateTime;
+  ticks.HighPart = time.dwHighDateTime;
+  ticks.QuadPart -= 48ull * 3600 * 10000000;
+  time = {ticks.LowPart, ticks.HighPart};
+  HANDLE h = CreateFileW(stage.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  require(h != INVALID_HANDLE_VALUE, "open test stage");
+  const BOOL ok = SetFileTime(h, &time, nullptr, &time);
+  CloseHandle(h);
+  require(ok, "age test stage");
+}
+// Junctions work on NTFS without the symlink privilege or Developer Mode.
+void createTestJunction(const fs::path &link, const fs::path &target) {
+  const auto substitute = L"\\??\\" + target.native();
+  struct Junction {
+    DWORD tag = IO_REPARSE_TAG_MOUNT_POINT;
+    WORD length{}, reserved{}, substituteOffset{}, substituteLength{}, printOffset{}, printLength{};
+    wchar_t paths[2 * MAX_PATH + 8]{};
+  } data;
+  require(substitute.size() + target.native().size() + 2 <= std::size(data.paths), "junction length");
+  data.substituteLength = static_cast<WORD>(substitute.size() * sizeof(wchar_t));
+  data.printOffset = data.substituteLength + sizeof(wchar_t);
+  data.printLength = static_cast<WORD>(target.native().size() * sizeof(wchar_t));
+  data.length = static_cast<WORD>(8 + data.printOffset + data.printLength + sizeof(wchar_t));
+  std::copy(substitute.begin(), substitute.end(), data.paths);
+  std::copy(target.native().begin(), target.native().end(), data.paths + substitute.size() + 1);
+  require(fs::create_directory(link), "junction directory");
+  HANDLE h = CreateFileW(link.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  require(h != INVALID_HANDLE_VALUE, "open junction");
+  DWORD bytes = 0;
+  const BOOL ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &data, data.length + 8,
+                                  nullptr, 0, &bytes, nullptr);
+  CloseHandle(h);
+  require(ok, "set junction");
+}
+void testCleanup(const fs::path &root) {
+  constexpr auto image = L"Action75WallpaperWorker.exe";
+  constexpr auto asset = L"pack/nested/wallpaper.dll";
+  auto fixture = [&](bool matching = true, bool old = true) {
+    const auto id = uniqueId();
+    auto dir = root / (L"Action75-worker-" + id);
+    const auto profile = L"Action75.Wallpaper." + (matching ? id : uniqueId());
+    PSID sid = nullptr;
+    LPWSTR text = nullptr;
+    require(SUCCEEDED(DeriveAppContainerSidFromAppContainerName(profile.c_str(), &sid)) &&
+            ConvertSidToStringSidW(sid, &text), "derive test SID");
+    const auto acl = L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;GRGX;;;" + std::wstring(text) + L")";
+    FreeSid(sid);
+    LocalFree(text);
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    require(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                acl.c_str(), SDDL_REVISION_1, &descriptor, nullptr), "test ACL");
+    SECURITY_ATTRIBUTES access{sizeof(access), descriptor, FALSE};
+    const BOOL created = CreateDirectoryW(dir.c_str(), &access);
+    LocalFree(descriptor);
+    require(created && fs::create_directories((dir / asset).parent_path()), "test stage");
+    require((std::ofstream(dir / asset) << "data") && (std::ofstream(dir / image) << "copy"),
+            "write test files");
+    if (old)
+      makeOld(dir);
+    return dir;
+  };
+  auto marker = [](fs::path dir) { return dir += L".cleanup"; };
+  auto scan = [&] {
+    action75::detail::retryWorkerCleanup(root, [](PCWSTR) -> HRESULT { return S_OK; });
+  };
+  const auto orphan = fixture(), recent = fixture(true, false), mismatch = fixture(false);
+  const auto partial = fixture(), extra = fixture(), locked = fixture(), linked = fixture();
+  const auto malformed = fixture(), live = fixture(), pending = fixture(true, false);
+  const auto foreign = root / (L"Action75-worker-" + uniqueId());
+  fs::create_directories((foreign / asset).parent_path());
+  std::ofstream(foreign / asset) << "keep";
+  std::ofstream(foreign / image) << "keep";
+  makeOld(foreign);
+  fs::remove(partial / image);
+  makeOld(partial);
+  std::ofstream(extra / L"extra") << "keep";
+  makeOld(extra);
+  std::ofstream(marker(malformed)) << "invalid";
+  std::ofstream(marker(pending)) << "Action75WorkerCleanupV1";
+  std::ofstream(marker(mismatch)) << "Action75WorkerCleanupV1";
+  struct {
+    char tag[sizeof("Action75WorkerCleanupV2")] = "Action75WorkerCleanupV2";
+    DWORD pid = GetCurrentProcessId();
+    FILETIME created{};
+  } record;
+  FILETIME exit{}, kernel{}, user{};
+  require(GetProcessTimes(GetCurrentProcess(), &record.created, &exit, &kernel, &user), "test PID");
+  std::ofstream(marker(live), std::ios::binary).write(reinterpret_cast<char *>(&record), sizeof(record));
+  const auto recycled = fixture(true, false);
+  record.created.dwLowDateTime ^= 1;
+  std::ofstream(marker(recycled), std::ios::binary).write(reinterpret_cast<char *>(&record), sizeof(record));
+  const auto sentinel = root / L"outside";
+  fs::create_directory(sentinel);
+  std::ofstream(sentinel / L"keep") << "protected";
+  fs::create_hard_link(sentinel / L"keep", linked / L"pack/link");
+  const auto reparse = fixture();
+  const auto link = reparse / L"pack/nested/reparse";
+  createTestJunction(link, sentinel);
+  const auto alias = root.parent_path() / L"alias";
+  createTestJunction(alias, root);
+  action75::detail::retryWorkerCleanup(alias, [](PCWSTR) -> HRESULT { return S_OK; });
+  require(fs::exists(orphan / image) && fs::exists(marker(pending)), "scanned a redirected temp root");
+  require(RemoveDirectoryW(alias.c_str()), "remove test alias");
+  const auto mapped = fixture();
+  wchar_t self[32768]{};
+  require(GetModuleFileNameW(nullptr, self, 32768) &&
+          fs::copy_file(self, mapped / image, fs::copy_options::overwrite_existing), "copy test image");
+  makeOld(mapped);
+  HANDLE exe = CreateFileW((mapped / image).c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+  require(exe != INVALID_HANDLE_VALUE, "open image");
+  HANDLE section = CreateFileMappingW(exe, nullptr, PAGE_READONLY | SEC_IMAGE, 0, 0, nullptr);
+  CloseHandle(exe);
+  require(section != nullptr, "map image section");
+  auto view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0);
+  CloseHandle(section);
+  require(view != nullptr, "image view");
+  HANDLE held = CreateFileW((locked / asset).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                            OPEN_EXISTING, 0, nullptr);
+  require(held != INVALID_HANDLE_VALUE, "lock nested asset");
+  scan();
+  CloseHandle(held);
+  UnmapViewOfFile(view);
+  require(!fs::exists(orphan) && !fs::exists(pending) && !fs::exists(marker(pending)),
+          "old or recorded stage survived");
+  require(!fs::exists(recycled) && !fs::exists(marker(recycled)), "recycled PID blocked cleanup");
+  for (const auto &dir : {recent, mismatch, extra, locked, linked, malformed, live, foreign, mapped})
+    require(fs::exists(dir / image) && fs::exists(dir / asset), "unsafe partial deletion");
+  require(fs::exists(partial / asset) && fs::exists(marker(malformed)) && fs::exists(marker(live)) &&
+          fs::exists(marker(mismatch)) && fs::exists(sentinel / L"keep"), "lost protected data");
+  require(fs::exists(reparse / image) && fs::exists(reparse / asset) && fs::exists(link / L"keep"),
+          "walked a reparse point");
+  require(RemoveDirectoryW(link.c_str()), "remove test junction");
+  scan();
+  require(!fs::exists(locked) && !fs::exists(mapped), "released stage not retried");
+  std::cout << "isolated worker stage cleanup passed\n";
+}
+} // namespace
+
 int wmain(int argc, wchar_t **argv) {
   if (argc < 2)
     return 1;
+  // Keep the entire session suite, including its startup scan, off the real temp tree.
+  const auto isolated = fs::temp_directory_path() / (L"a75-" + uniqueId());
+  if (!fs::create_directory(isolated))
+    return 30;
+  TestDirectory privateTemp{isolated};
+  if (!SetEnvironmentVariableW(L"TMP", isolated.c_str()) ||
+      !SetEnvironmentVariableW(L"TEMP", isolated.c_str()) || !fs::equivalent(fs::temp_directory_path(), isolated))
+    return 31;
+  try {
+    const auto cleanupRoot = isolated / L"cleanup";
+    require(fs::create_directory(cleanupRoot), "cleanup fixture");
+    testCleanup(cleanupRoot);
+  } catch (const std::exception &error) {
+    std::cerr << "cleanup: " << error.what() << '\n';
+    return 32;
+  }
+  if (std::wstring_view(argv[1]) == L"--cleanup-only")
+    return 0;
   // The manager's import trial already puts the host in a two-process job.
   HANDLE trialJob = CreateJobObjectW(nullptr, nullptr);
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION trial{};
@@ -46,6 +243,16 @@ int wmain(int argc, wchar_t **argv) {
     std::cerr << n << " " << error << std::endl;
     return n;
   };
+  // A superseded launch must stop before inspecting the target or staging a pack.
+  HANDLE cancelled = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+  if (!cancelled)
+    return 19;
+  const bool launched = session.start12(nullptr, dll.parent_path(), dll.filename(), 32, 16,
+                                        "{}", error, 15000, cancelled);
+  CloseHandle(cancelled);
+  if (launched || session.active() || error != "Wallpaper selection cancelled")
+    return fail(20);
+  error.clear();
   if (!session.start(device.Get(), dll.parent_path(), dll.filename(), 32, 16, "{}", error))
     return fail(5);
   bool hit = false;
@@ -95,19 +302,12 @@ int wmain(int argc, wchar_t **argv) {
     return fail(18);
   std::cout << error << '\n';
 
-  namespace fs = std::filesystem;
   const auto root = fs::temp_directory_path() /
                     (L"Action75WorkerNestedTest-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
                      std::to_wstring(GetTickCount64()));
   if (!fs::create_directory(root))
     return fail(16);
-  struct TestDirectory {
-    fs::path path;
-    ~TestDirectory() {
-      std::error_code ignored;
-      fs::remove_all(path, ignored);
-    }
-  } fixture{fs::path(LR"(\\?\)" + root.native())};
+  TestDirectory fixture{fs::path(LR"(\\?\)" + root.native())};
   const auto nested = fs::path(std::wstring(91, L'a')) / std::wstring(91, L'b') /
                       std::wstring(60, L'c') / L"wallpaper.dll";
   const auto module = fixture.path / nested;
@@ -117,7 +317,81 @@ int wmain(int argc, wchar_t **argv) {
       !session.render(out.Get(), 4, delay, error) || delay != 70)
     return fail(17);
   session.stop();
+  // An unbound composition surface needs neither a window nor a desktop switch.
+  // A timed-out render must never leave its response available for the next event.
+  ComPtr<IDXGIDevice> dxgi;
+  ComPtr<IDXGIAdapter> adapter;
+  DXGI_ADAPTER_DESC info{};
+  HANDLE surface = nullptr;
+  if (FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) ||
+      FAILED(adapter->GetDesc(&info)))
+    return fail(21);
+  auto startComposition = [&](const char *settings) {
+    if (FAILED(DCompositionCreateSurfaceHandle(0x0003, nullptr, &surface)))
+      return false;
+    const bool started = session.startComposition(info.AdapterLuid, surface, dll.parent_path(),
+        dll.filename(), 32, 16, settings, error, false, 15000);
+    CloseHandle(surface);
+    return started;
+  };
+  if (!startComposition(R"({"lateRender":true})"))
+    return fail(22);
+  HRESULT present = S_OK;
+  if (session.renderComposition(5, delay, NativePluginSession::CompositionFrame::Present,
+                                present, error) ||
+      error.find("timed out") == std::string::npos ||
+      error.find("last_phase=PluginRender") == std::string::npos ||
+      error.find("deadline_ms=2000") == std::string::npos ||
+      session.active() || session.exitHandle() || session.workerPid() ||
+      session.compositionDeviceLost() || session.compositionDeviceUnsupported())
+    return fail(23);
+  if (session.event(key, error) || error != "Wallpaper worker is inactive")
+    return fail(24);
+  // Inject removal only on a private software device in the Worker.
+  if (driver == D3D_DRIVER_TYPE_WARP) {
+    if (!startComposition(R"({"removeDevice":true})"))
+      return fail(25);
+    if (session.renderComposition(6, delay, NativePluginSession::CompositionFrame::Validate,
+                                  present, error) ||
+        session.active() || !session.compositionDeviceLost() ||
+        session.compositionDeviceUnsupported() || error.find("timed out") != std::string::npos)
+      return fail(26);
+  }
+
+  ComPtr<ID3D12Device> shared;
+  if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&shared))) ||
+      !session.start12(shared.Get(), dll.parent_path(), dll.filename(), 32, 16, "{}", error, 15000) ||
+      session.compositionDeviceLost())
+    return fail(27);
+  // First return the texture immediately. Then deliberately hold value 4
+  // until the Worker has enqueued its next submission. It must not signal 5.
+  HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (!ready)
+    return fail(28);
+  UINT64 expected = 1;
+  auto handoff = [&](ID3D12Resource *, ID3D12Fence *fence, UINT64 done, std::string &) {
+    if (done != expected || FAILED(fence->SetEventOnCompletion(done, ready)))
+      return false;
+    if (done == 5) {
+      const auto blocked = WaitForSingleObject(ready, 100);
+      if (FAILED(fence->Signal(4)) || blocked != WAIT_TIMEOUT)
+        return false;
+    }
+    if (WaitForSingleObject(ready, 2000) != WAIT_OBJECT_0 || fence->GetCompletedValue() != done)
+      return false;
+    return done == 3 || SUCCEEDED(fence->Signal(done + 1));
+  };
+  for (; expected <= 5; expected += 2) {
+    if (!session.render12(7 + double(expected), delay, handoff, error) || delay != 70 ||
+        !session.event(key, error)) {
+      CloseHandle(ready);
+      return fail(29);
+    }
+  }
+  CloseHandle(ready);
+  session.stop();
   std::cout
-      << "isolated render, events, write denial, hit test, patch, timeout, early exit and long entry passed\n";
+      << "isolated render, events, write denial, hit test, patch, timeout, early exit, long entry, "
+         "late reply and DX12 fence handoff passed\n";
   return 0;
 }

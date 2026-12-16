@@ -1,6 +1,9 @@
+#include "NativePath.h"
 #include "NativePluginSession.h"
 #include "NativePluginWire.h"
 #include <userenv.h>
+#include <aclapi.h>
+#include <deque>
 #include <sddl.h>
 #include <objbase.h>
 #include <filesystem>
@@ -12,13 +15,74 @@
 #include <string_view>
 #include <vector>
 #include <cstring>
-#include <cwctype>
 #include <stdexcept>
+#ifdef ACTION75_WORKER_HANG_DIAGNOSTICS
+#include <dbghelp.h>
+#endif
 
 namespace action75 {
 namespace fs = std::filesystem;
 using namespace worker;
 namespace {
+#ifdef ACTION75_WORKER_HANG_DIAGNOSTICS
+std::string captureWorkerTimeout(HANDLE process, const char *operation, std::string &detail) {
+  try {
+    const auto directory = [] {
+      if (const wchar_t *override = _wgetenv(L"ACTION75_HANG_DUMP_DIR"); override && *override)
+        return fs::absolute(override);
+      if (const wchar_t *local = _wgetenv(L"LOCALAPPDATA"); local && *local)
+        return fs::path(local) / L"Action75Wallpaper-HangDiagnostics";
+      return fs::path{};
+    }();
+    if (directory.empty())
+      return "unavailable(no-local-directory)";
+    const DWORD pid = GetProcessId(process);
+    if (!pid || WaitForSingleObject(process, 0) != WAIT_TIMEOUT)
+      return "unavailable(worker-exited)";
+
+    // DbgHelp is single-threaded. Candidate loads and active playback can time out together.
+    static std::mutex dumpMutex;
+    std::lock_guard lock(dumpMutex);
+    fs::create_directories(directory);
+    unsigned dumpCount = 0;
+    for (const auto &file : fs::directory_iterator(directory)) {
+      if (file.path().extension() == L".dmp" && ++dumpCount >= 8)
+        return "unavailable(directory-limit)";
+    }
+    static const auto writeDump = [] {
+      HMODULE dbghelp = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      return dbghelp ? reinterpret_cast<decltype(&MiniDumpWriteDump)>(
+                           GetProcAddress(dbghelp, "MiniDumpWriteDump")) : nullptr;
+    }();
+    if (!writeDump)
+      return "unavailable(dbghelp)";
+    const auto name = "worker-" + std::to_string(pid) + '-' + operation + '-' +
+                      std::to_string(GetTickCount64()) + ".dmp";
+    const auto finalPath = directory / name;
+    auto temporaryPath = finalPath;
+    temporaryPath += L".partial";
+    Handle file(CreateFileW(temporaryPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE)
+      return "failed(create=" + std::to_string(GetLastError()) + ')';
+
+    MINIDUMP_USER_STREAM stream{CommentStreamA, static_cast<ULONG>(detail.size() + 1), detail.data()};
+    MINIDUMP_USER_STREAM_INFORMATION streams{1, &stream};
+    constexpr auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpFilterMemory);
+    const BOOL captured = writeDump(process, pid, file.value, type, nullptr, &streams, nullptr);
+    const DWORD captureError = captured ? ERROR_SUCCESS : GetLastError();
+    file.reset();
+    if (captured && MoveFileW(temporaryPath.c_str(), finalPath.c_str()))
+      return name;
+    const DWORD error = captured ? GetLastError() : captureError;
+    DeleteFileW(temporaryPath.c_str());
+    return "failed(write=" + std::to_string(error) + ')';
+  } catch (...) {
+    return "failed(filesystem)";
+  }
+}
+#endif
+
 void check(bool ok, const char *operation) {
   if (!ok)
     throw std::runtime_error(std::string(operation) + " (Win32 " + std::to_string(GetLastError()) +
@@ -74,7 +138,15 @@ bool ordinaryPath(const fs::path &path) {
   DWORD flags = GetFileAttributesW(path.c_str());
   return flags != INVALID_FILE_ATTRIBUTES && !(flags & FILE_ATTRIBUTE_REPARSE_POINT);
 }
-void copyNewFile(const fs::path &source, const fs::path &dest) {
+void checkCancellation(HANDLE cancel) {
+  if (!cancel)
+    return;
+  const auto state = WaitForSingleObject(cancel, 0);
+  if (state == WAIT_OBJECT_0)
+    throw std::runtime_error("Wallpaper selection cancelled");
+  check(state == WAIT_TIMEOUT, "Check wallpaper cancellation");
+}
+void copyNewFile(const fs::path &source, const fs::path &dest, HANDLE cancel) {
   Handle in(CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
   check(in.value != INVALID_HANDLE_VALUE, "Open staged source");
@@ -88,18 +160,20 @@ void copyNewFile(const fs::path &source, const fs::path &dest) {
   char buffer[65536];
   DWORD n = 0, written = 0;
   for (;;) {
+    checkCancellation(cancel);
     check(ReadFile(in.value, buffer, sizeof(buffer), &n, nullptr), "Read staged source");
     if (!n)
       break;
     check(WriteFile(out.value, buffer, n, &written, nullptr) && written == n, "Write staged file");
   }
 }
-void copyPack(const fs::path &root, const fs::path &destination) {
+void copyPack(const fs::path &root, const fs::path &destination, HANDLE cancel) {
   check(ordinaryPath(root), "Invalid wallpaper directory");
   fs::create_directory(destination);
   size_t count = 0;
   uintmax_t bytes = 0;
   for (const auto &item : fs::recursive_directory_iterator(root)) {
+    checkCancellation(cancel);
     if (++count > 512 || !ordinaryPath(item.path()))
       throw std::runtime_error("Unsupported wallpaper tree");
     auto target = destination / item.path().lexically_relative(root);
@@ -109,7 +183,7 @@ void copyPack(const fs::path &root, const fs::path &destination) {
       if (!item.is_regular_file() || (bytes += item.file_size()) > (128ull << 20))
         throw std::runtime_error("Unsupported wallpaper file");
       // A new file inherits the private staging ACL. Never preserve source permissions.
-      copyNewFile(item.path(), target);
+      copyNewFile(item.path(), target, cancel);
     }
   }
 }
@@ -153,16 +227,18 @@ DWORD removeStage(const fs::path &stage) {
   return static_cast<DWORD>(error.value());
 }
 
-std::wstring_view cleanupIdentity(std::wstring_view fileName) noexcept {
+std::wstring_view stageIdentity(std::wstring_view fileName) noexcept {
   constexpr size_t GuidSize = 36;
-  if (fileName.size() != StagePrefix.size() + GuidSize + CleanupSuffix.size() ||
-      fileName.substr(0, StagePrefix.size()) != StagePrefix ||
-      fileName.substr(StagePrefix.size() + GuidSize) != CleanupSuffix)
+  if (fileName.size() != StagePrefix.size() + GuidSize ||
+      fileName.substr(0, StagePrefix.size()) != StagePrefix)
     return {};
   const auto identity = fileName.substr(StagePrefix.size(), GuidSize);
   for (size_t i = 0; i < identity.size(); ++i) {
     const bool separator = i == 8 || i == 13 || i == 18 || i == 23;
-    if (separator ? identity[i] != L'-' : !std::iswxdigit(identity[i]))
+    const auto c = identity[i];
+    const bool hex = (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'F') ||
+                     (c >= L'a' && c <= L'f');
+    if (separator ? c != L'-' : !hex)
       return {};
   }
   return identity;
@@ -177,11 +253,16 @@ bool cleanupReady(const char *bytes, DWORD size) noexcept {
   std::memcpy(&record, bytes, sizeof(record));
   if (std::memcmp(record.tag, PendingExitTag, sizeof(PendingExitTag)) != 0 || !record.pid)
     return false;
+  if (!record.created.dwLowDateTime && !record.created.dwHighDateTime)
+    return false;
   Handle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, record.pid));
   if (!process.value)
     return GetLastError() == ERROR_INVALID_PARAMETER;
-  if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0)
+  const auto state = WaitForSingleObject(process.value, 0);
+  if (state == WAIT_OBJECT_0)
     return true;
+  if (state != WAIT_TIMEOUT)
+    return false;
   // A recycled PID does not identify the Worker that owned this stage.
   FILETIME created{}, exit{}, kernel{}, user{};
   return GetProcessTimes(process.value, &created, &exit, &kernel, &user) &&
@@ -191,44 +272,6 @@ bool cleanupReady(const char *bytes, DWORD size) noexcept {
 bool profileRemoved(HRESULT result) noexcept {
   return SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
          result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-}
-
-// Unmarked directories may still be in use by another player instance.
-void retryRecordedCleanup(const fs::path &temp) {
-  std::error_code ec;
-  unsigned attempted = 0;
-  for (fs::directory_iterator it(temp, ec), end; !ec && it != end && attempted < 16;
-       it.increment(ec)) {
-    const auto name = it->path().filename().wstring();
-    const auto identity = cleanupIdentity(name);
-    if (identity.empty())
-      continue;
-    auto path = extendedPath(it->path());
-    Handle marker(CreateFileW(path.c_str(), GENERIC_READ | DELETE, FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
-    if (marker.value == INVALID_HANDLE_VALUE)
-      continue;
-    BY_HANDLE_FILE_INFORMATION attributes{};
-    char record[sizeof(PendingExitRecord) + 1]{};
-    DWORD bytes = 0;
-    if (!GetFileInformationByHandle(marker.value, &attributes) ||
-        (attributes.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
-        !ReadFile(marker.value, record, sizeof(record), &bytes, nullptr) ||
-        !cleanupReady(record, bytes))
-      continue;
-    ++attempted;
-    const auto failure = removeStage(temp / (std::wstring(StagePrefix) + std::wstring(identity)));
-    const auto profile = L"Action75.Wallpaper." + std::wstring(identity);
-    const auto result = DeleteAppContainerProfile(profile.c_str());
-    if (!failure && profileRemoved(result)) {
-      FILE_DISPOSITION_INFO disposition{TRUE};
-      if (!SetFileInformationByHandle(marker.value, FileDispositionInfo, &disposition,
-                                      sizeof(disposition)))
-        cleanupDiagnostic("remove pending record", GetLastError());
-    } else {
-      cleanupDiagnostic("retry pending cleanup", failure ? failure : static_cast<DWORD>(result));
-    }
-  }
 }
 
 void recordPendingCleanup(const fs::path &stage, HANDLE awaitingExit = nullptr) {
@@ -263,6 +306,212 @@ void recordPendingCleanup(const fs::path &stage, HANDLE awaitingExit = nullptr) 
     cleanupDiagnostic("record pending cleanup", GetLastError());
 }
 
+// Old players wrote a cleanup record only after a failed shutdown. Match the
+// private ACL created in launch(), including the SID derived from this GUID.
+bool ownedStage(HANDLE directory, const std::wstring &profile) {
+  LocalMemory descriptor;
+  PSID owner = nullptr;
+  PACL acl = nullptr;
+  SECURITY_DESCRIPTOR_CONTROL control{};
+  DWORD revision = 0, needed = 0;
+  alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+  if (GetSecurityInfo(directory, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                      &owner, nullptr, &acl, nullptr, &descriptor.value) != ERROR_SUCCESS ||
+      !owner || !acl || acl->AceCount != 3 ||
+      !GetSecurityDescriptorControl(descriptor.value, &control, &revision) ||
+      !(control & SE_DACL_PROTECTED) ||
+      !GetTokenInformation(GetCurrentProcessToken(), TokenUser, user, sizeof(user), &needed) ||
+      !EqualSid(owner, reinterpret_cast<TOKEN_USER *>(user)->User.Sid))
+    return false;
+  PSID sid = nullptr;
+  if (FAILED(DeriveAppContainerSidFromAppContainerName(profile.c_str(), &sid)))
+    return false;
+  unsigned matches = 0;
+  for (DWORD i = 0; i < acl->AceCount; ++i) {
+    void *entry = nullptr;
+    if (!GetAce(acl, i, &entry))
+      break;
+    const auto ace = static_cast<ACCESS_ALLOWED_ACE *>(entry);
+    if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE ||
+        ace->Header.AceFlags != (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))
+      break;
+    if (ace->Mask == FILE_ALL_ACCESS && IsWellKnownSid(&ace->SidStart, WinCreatorOwnerRightsSid))
+      matches |= 1;
+    if (ace->Mask == FILE_ALL_ACCESS && IsWellKnownSid(&ace->SidStart, WinLocalSystemSid))
+      matches |= 2;
+    if (ace->Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) && EqualSid(&ace->SidStart, sid))
+      matches |= 4;
+  }
+  FreeSid(sid);
+  return matches == 7;
+}
+
+bool oldStage(const BY_HANDLE_FILE_INFORMATION &info) noexcept {
+  FILETIME now{};
+  GetSystemTimeAsFileTime(&now);
+  const auto ticks = [](FILETIME t) { return (ULONGLONG{t.dwHighDateTime} << 32) | t.dwLowDateTime; };
+  constexpr ULONGLONG day = 24ull * 60 * 60 * 10000000;
+  return ticks(info.ftCreationTime) && ticks(info.ftLastWriteTime) &&
+         ticks(info.ftCreationTime) < ticks(now) - day && ticks(info.ftLastWriteTime) < ticks(now) - day;
+}
+
+bool dispose(Handle &file) {
+  FILE_DISPOSITION_INFO disposition{TRUE};
+  if (!SetFileInformationByHandle(file.value, FileDispositionInfo, &disposition, sizeof(disposition)))
+    return false;
+  file.reset();
+  return true;
+}
+
+constexpr DWORD NoFollow = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+
+// Pin every component before deleting anything. Never walk a junction or use a
+// second path-based remove_all which could see a different tree after validation.
+bool reclaimStage(const fs::path &stage, const std::wstring &profile, bool recorded,
+                  unsigned &attempts) {
+  std::deque<Handle> tree;
+  tree.emplace_back(CreateFileW(stage.c_str(), READ_CONTROL | FILE_READ_ATTRIBUTES | DELETE,
+                                FILE_SHARE_READ, nullptr, OPEN_EXISTING, NoFollow, nullptr));
+  if (tree.front().value == INVALID_HANDLE_VALUE) {
+    if (!recorded || GetLastError() != ERROR_FILE_NOT_FOUND)
+      return false;
+    ++attempts;
+    return true; // Profile-only retry after the directory was already removed.
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!GetFileInformationByHandle(tree.front().value, &info) ||
+      !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || (!recorded && !oldStage(info)) ||
+      !ownedStage(tree.front().value, profile))
+    return false;
+
+  ++attempts;
+  std::deque<fs::path> directories{stage};
+  Handle *image = nullptr;
+  bool pack = false;
+  for (size_t i = 0; i < directories.size(); ++i) {
+    std::error_code ec;
+    for (fs::directory_iterator it(directories[i], ec), end; !ec && it != end; it.increment(ec)) {
+      if (tree.size() >= 515) // stage + exe + pack + copyPack's 512 entries
+        return false;
+      const auto &path = it->path();
+      const bool exe = !i && path.filename() == L"Action75WallpaperWorker.exe";
+      // An open executable image denies write access even for a suspended
+      // Worker. Keep the exclusive handle through disposition to block launches.
+      const DWORD access = FILE_READ_ATTRIBUTES | DELETE | (exe ? GENERIC_WRITE : 0);
+      tree.emplace_back(CreateFileW(path.c_str(), access, exe ? 0 : FILE_SHARE_READ,
+                                    nullptr, OPEN_EXISTING, NoFollow, nullptr));
+      if (tree.back().value == INVALID_HANDLE_VALUE ||
+          !GetFileInformationByHandle(tree.back().value, &info) ||
+          (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_READONLY)))
+        return false;
+      const bool directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      if (!directory && info.nNumberOfLinks != 1)
+        return false;
+      if (!i) {
+        if (exe && !directory)
+          image = &tree.back();
+        else if (directory && path.filename() == L"pack")
+          pack = true;
+        else
+          return false;
+      }
+      if (directory)
+        directories.push_back(path);
+    }
+    if (ec)
+      return false;
+  }
+  if (!recorded && (!image || !pack))
+    return false;
+  // Deleting the image is the final OS check for an active mapping. A failure
+  // here must leave the entire pack intact.
+  if (image && !dispose(*image))
+    return false;
+  while (!tree.empty()) {
+    if (tree.back().value && !dispose(tree.back())) {
+      if (!recorded)
+        recordPendingCleanup(stage);
+      return false;
+    }
+    tree.pop_back();
+  }
+  return true;
+}
+} // namespace
+
+namespace detail {
+void retryWorkerCleanup(const fs::path &temp, decltype(&DeleteAppContainerProfile) removeProfile) {
+  // Only local drive paths. Hold the ancestors against rename/reparse swaps.
+  if (!temp.is_absolute() || temp.root_name().native().size() != 2 ||
+      GetDriveTypeW(temp.root_path().c_str()) != DRIVE_FIXED)
+    return;
+  std::deque<Handle> parents;
+  auto current = temp.root_path();
+  for (const auto &part : temp.lexically_normal().relative_path()) {
+    if (part.empty())
+      continue;
+    current /= part;
+    parents.emplace_back(CreateFileW(current.c_str(), FILE_READ_ATTRIBUTES,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                     NoFollow, nullptr));
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (parents.back().value == INVALID_HANDLE_VALUE ||
+        !GetFileInformationByHandle(parents.back().value, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+      return;
+  }
+  std::error_code ec;
+  unsigned recordedAttempts = 0, legacyAttempts = 0;
+  for (fs::directory_iterator it(extendedPath(current), ec), end; !ec && it != end; it.increment(ec)) {
+    auto name = it->path().filename().wstring();
+    const bool recorded = name.size() >= CleanupSuffix.size() &&
+        name.compare(name.size() - CleanupSuffix.size(), CleanupSuffix.size(), CleanupSuffix) == 0;
+    if (recorded)
+      name.resize(name.size() - CleanupSuffix.size());
+    const auto identity = stageIdentity(name);
+    if (identity.empty())
+      continue;
+    const auto stage = it->path().parent_path() / name;
+    Handle marker;
+    auto &attempts = recorded ? recordedAttempts : legacyAttempts;
+    if (attempts >= 16)
+      continue;
+    if (recorded) {
+      marker.reset(CreateFileW(it->path().c_str(), GENERIC_READ | DELETE, 0, nullptr,
+                               OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr));
+      BY_HANDLE_FILE_INFORMATION attributes{};
+      char record[sizeof(PendingExitRecord) + 1]{};
+      DWORD bytes = 0;
+      if (marker.value == INVALID_HANDLE_VALUE ||
+          !GetFileInformationByHandle(marker.value, &attributes) || attributes.nNumberOfLinks != 1 ||
+          (attributes.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ||
+          !ReadFile(marker.value, record, sizeof(record), &bytes, nullptr) || !cleanupReady(record, bytes))
+        continue;
+    } else {
+      // Never fall back to legacy rules for a live, malformed or inaccessible record.
+      auto pending = stage;
+      pending += CleanupSuffix;
+      if (GetFileAttributesW(pending.c_str()) != INVALID_FILE_ATTRIBUTES ||
+          GetLastError() != ERROR_FILE_NOT_FOUND)
+        continue;
+    }
+    const auto profile = L"Action75.Wallpaper." + std::wstring(identity);
+    if (!reclaimStage(stage, profile, recorded, attempts))
+      continue;
+    const auto result = removeProfile(profile.c_str());
+    if (!profileRemoved(result)) {
+      if (!recorded)
+        recordPendingCleanup(stage);
+      cleanupDiagnostic("retry pending profile", static_cast<DWORD>(result));
+    } else if (recorded && !dispose(marker)) {
+      cleanupDiagnostic("remove pending record", GetLastError());
+    }
+  }
+}
+} // namespace detail
+
+namespace {
 bool cleanExitedWorker(const fs::path &stage, const wchar_t *profile) noexcept {
   try {
     DWORD removal = removeStage(stage);
@@ -275,8 +524,17 @@ bool cleanExitedWorker(const fs::path &stage, const wchar_t *profile) noexcept {
       removal = removeStage(stage);
     }
     const auto result = profile ? DeleteAppContainerProfile(profile) : S_OK;
-    if (!removal && profileRemoved(result))
+    if (!removal && profileRemoved(result)) {
+      if (!stage.empty()) {
+        auto marker = extendedPath(stage);
+        marker += CleanupSuffix;
+        std::error_code error;
+        fs::remove(marker, error);
+        if (error)
+          cleanupDiagnostic("remove completed cleanup record", error.value());
+      }
       return true;
+    }
     cleanupDiagnostic("clear exited Worker", removal ? removal : static_cast<DWORD>(result));
     recordPendingCleanup(stage);
   } catch (...) {
@@ -298,19 +556,7 @@ struct DeferredWorkerCleanup {
     if (result != WAIT_OBJECT_0)
       return;
     CallbackMayRunLong(callback);
-    const bool cleaned = cleanExitedWorker(cleanup->stage, cleanup->profile.empty() ? nullptr : cleanup->profile.c_str());
-    if (cleaned && !cleanup->stage.empty()) {
-      try {
-        auto marker = extendedPath(cleanup->stage);
-        marker += CleanupSuffix;
-        std::error_code error;
-        fs::remove(marker, error);
-        if (error)
-          cleanupDiagnostic("remove completed cleanup record", error.value());
-      } catch (...) {
-        OutputDebugStringA("Action75 Worker cleanup: could not remove completed cleanup record\n");
-      }
-    }
+    cleanExitedWorker(cleanup->stage, cleanup->profile.empty() ? nullptr : cleanup->profile.c_str());
   }
 };
 
@@ -343,7 +589,10 @@ struct NativePluginSession::Impl {
   HDESK desktop = nullptr;
   Handle process, job, request, response, mapping, shared, sharedFence;
   bool composition = false;
+  // The mailbox holds one request. Only a reply gives it back to the host.
+  bool mailboxIdle = false;
   bool initializationTimedOutInPlugin = false;
+  bool compositionDeviceUnsupported = false;
   ComPtr<ID3D12Resource> surface12;
   ComPtr<ID3D12Fence> fence12;
   UINT64 handoff=0;
@@ -356,13 +605,13 @@ struct NativePluginSession::Impl {
   std::string patch;
   ~Impl() {
     if (process.value) {
-      if (msg && request.value) {
+      if (mailboxIdle) {
         msg->operation = Operation::Exit;
         SetEvent(request.value);
       }
-      // A healthy D3D12 Worker can spend longer in driver/DLL teardown than
-      // it spends in a normal event callback.
-      if (WaitForSingleObject(process.value, 250) != WAIT_OBJECT_0)
+      // Never overwrite an unacknowledged operation on timeout/cancellation.
+      // Only a responsive Worker gets the normal DLL teardown grace period.
+      if (!mailboxIdle || WaitForSingleObject(process.value, 250) != WAIT_OBJECT_0)
         TerminateProcess(process.value, 1);
     }
     job.reset();
@@ -467,6 +716,9 @@ struct NativePluginSession::Impl {
     return out.str();
   }
   void call(Operation operation, DWORD timeout, HANDLE cancel = nullptr) {
+    checkCancellation(cancel);
+    // Shared DX12 copyFrame already waits for workerDone before returning.
+    // Composition alone can still have the prior submission in flight here.
     if (composition && (operation == Operation::Event || operation == Operation::HitTest ||
                         operation == Operation::Render)) {
       // A callback first waits for the prior submission. Validation also waits for its new frame.
@@ -478,10 +730,12 @@ struct NativePluginSession::Impl {
     msg->operation = operation;
     msg->diagnostic[0] = 0;
     msg->status = E_PENDING;
+    mailboxIdle = false;
     check(SetEvent(request.value), "Signal wallpaper worker");
     HANDLE wait[] = {response.value, process.value, cancel};
     const DWORD result = WaitForMultipleObjects(cancel ? 3 : 2, wait, FALSE, timeout);
-    if (result == WAIT_OBJECT_0 && SUCCEEDED(msg->status))
+    mailboxIdle = result == WAIT_OBJECT_0;
+    if (mailboxIdle && SUCCEEDED(msg->status))
       return;
     const DWORD waitError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
     constexpr const char *operations[] = {"Initialize", "Event", "Render", "HitTest", "Exit"};
@@ -497,6 +751,11 @@ struct NativePluginSession::Impl {
     } else if (result == WAIT_OBJECT_0 + 2) {
       detail << "Wallpaper selection cancelled";
     } else if (result == WAIT_OBJECT_0) {
+      // Only a completed device-creation failure qualifies for another adapter.
+      // Plugin errors, including an identical HRESULT returned later, do not.
+      compositionDeviceUnsupported = composition && operation == Operation::Initialize &&
+          msg->status == DXGI_ERROR_UNSUPPORTED &&
+          InterlockedCompareExchange(&msg->lastPhase, 0, 0) == static_cast<LONG>(WorkerPhase::D3D12Device) + 1;
       detail << std::string(msg->diagnostic, strnlen_s(msg->diagnostic, sizeof(msg->diagnostic)));
     } else {
       detail << "Wallpaper worker wait failed (Win32 " << waitError << ')';
@@ -504,16 +763,25 @@ struct NativePluginSession::Impl {
     detail << "; operation=" << operations[static_cast<unsigned>(operation)]
            << " waited_ms=" << GetTickCount64() - started << " deadline_ms=" << timeout
            << ' ' << diagnosticSummary();
-    throw std::runtime_error(detail.str());
+    auto message = detail.str();
+#ifdef ACTION75_WORKER_HANG_DIAGNOSTICS
+    if (result == WAIT_TIMEOUT && (operation == Operation::Initialize || operation == Operation::Render ||
+                                   operation == Operation::Event)) {
+      const auto dump = captureWorkerTimeout(process.value, operations[static_cast<unsigned>(operation)], message);
+      message += " worker_dump=" + dump;
+    }
+#endif
+    throw std::runtime_error(message);
   }
   void launch(ID3D11Device *device, ID3D12Device *device12, const fs::path &packPath, const fs::path &module,
               unsigned width, unsigned height, const std::string &json,
               LUID compositionAdapter = {}, HANDLE compositionSurface = nullptr,
               bool premultipliedAlpha = false, DWORD initializeTimeout = 5000,
               HANDLE cancel = nullptr) {
+    checkCancellation(cancel);
     const fs::path root = fs::absolute(packPath).lexically_normal();
     const fs::path relative =
-        (module.is_absolute() ? module.lexically_relative(root) : module).lexically_normal();
+        (module.is_absolute() ? nativeAbsolutePath(module).lexically_relative(nativeAbsolutePath(root)) : module).lexically_normal();
     if (relative.empty() || relative.has_root_path() || *relative.begin() == L".." ||
         relative.native().find(L':') != std::wstring::npos ||
         _wcsicmp(relative.extension().c_str(), L".dll") != 0)
@@ -525,11 +793,12 @@ struct NativePluginSession::Impl {
     static std::once_flag cleanup;
     std::call_once(cleanup, [&] {
       try {
-        retryRecordedCleanup(temp);
+        detail::retryWorkerCleanup(temp, DeleteAppContainerProfile);
       } catch (...) {
         OutputDebugStringA("Action75 Worker cleanup: could not scan pending records\n");
       }
     });
+    checkCancellation(cancel);
     auto identity = idString();
     profile = L"Action75.Wallpaper." + identity;
     checkHr(CreateAppContainerProfile(profile.c_str(), L"Action75 Wallpaper",
@@ -549,9 +818,10 @@ struct NativePluginSession::Impl {
     check(CreateDirectoryW(newStage.c_str(), &stageAccess), "Create private worker directory");
     stage = newStage;
     const auto pack = stage / L"pack";
-    copyPack(extendedPath(root), extendedPath(pack));
+    copyPack(extendedPath(root), extendedPath(pack), cancel);
+    checkCancellation(cancel);
     const auto exe = stage / L"Action75WallpaperWorker.exe";
-    copyNewFile(fs::path(hostFile()).parent_path() / exe.filename(), exe);
+    copyNewFile(fs::path(hostFile()).parent_path() / exe.filename(), exe, cancel);
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     request.reset(CreateEventW(&inherit, FALSE, FALSE, nullptr));
     response.reset(CreateEventW(&inherit, FALSE, FALSE, nullptr));
@@ -626,6 +896,7 @@ struct NativePluginSession::Impl {
               "Share wallpaper texture");
       device->GetImmediateContext(&context);
     }
+    checkCancellation(cancel);
     job.reset(CreateJobObjectW(nullptr, nullptr));
     check(job.value != nullptr, "Create worker job");
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
@@ -694,6 +965,7 @@ struct NativePluginSession::Impl {
     startup.StartupInfo.lpDesktop = desktopName.data();
     startup.lpAttributeList = attributes.list;
     PROCESS_INFORMATION info{};
+    checkCancellation(cancel);
     check(CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE,
                          CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW |
                              CREATE_UNICODE_ENVIRONMENT,
@@ -704,6 +976,9 @@ struct NativePluginSession::Impl {
     for (auto handle : handles)
       check(SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0), "Seal inherited handle");
     check(AssignProcessToJobObject(job.value, process.value), "Confine wallpaper to job");
+    // A forced host exit bypasses both the destructor and deferred cleanup.
+    // Record the worker identity before it runs, never reclaim a live stage.
+    recordPendingCleanup(stage, process.value);
     msg->width = width;
     msg->height = height;
     textField(msg->settings, sizeof(msg->settings), json.c_str());
@@ -740,10 +1015,10 @@ HANDLE NativePluginSession::exitHandle() const noexcept {
 }
 bool NativePluginSession::start(ID3D11Device *device, const fs::path &root, const fs::path &module,
                                 unsigned width, unsigned height, const std::string &json,
-                                std::string &error) {
+                                std::string &error, HANDLE cancel) {
   try {
     auto candidate = std::make_unique<Impl>();
-    candidate->launch(device, nullptr, root, module, width, height, json);
+    candidate->launch(device, nullptr, root, module, width, height, json, {}, nullptr, false, 5000, cancel);
     impl_ = std::move(candidate);
     return true;
   } catch (const std::exception &e) {
@@ -766,6 +1041,7 @@ bool NativePluginSession::startComposition(LUID adapter, HANDLE surface, const f
                                             const std::string &json, std::string &error, bool premultipliedAlpha,
                                             DWORD initializeTimeout, HANDLE cancel) {
   initializationTimedOutInPlugin_ = false;
+  compositionDeviceUnsupported_ = false;
   auto candidate = std::make_unique<Impl>();
   try {
     candidate->launch(nullptr, nullptr, root, module, width, height, json, adapter, surface,
@@ -774,6 +1050,7 @@ bool NativePluginSession::startComposition(LUID adapter, HANDLE surface, const f
     return true;
   } catch (const std::exception &failure) {
     initializationTimedOutInPlugin_ = candidate->initializationTimedOutInPlugin;
+    compositionDeviceUnsupported_ = candidate->compositionDeviceUnsupported;
     error = failure.what();
     return false;
   }
@@ -797,6 +1074,9 @@ bool NativePluginSession::renderComposition(double seconds, int32_t &delay, Comp
     return true;
   } catch (const std::exception &failure) {
     error = failure.what();
+    // A late, untagged Render reply must not satisfy a later Event/HitTest.
+    // stop() preserves the removal report for the player's recovery decision.
+    stop();
     return false;
   }
 }

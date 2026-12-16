@@ -265,19 +265,41 @@ fn select_async(
                     "壁纸 {id} 加载请求 {}，{state}，{detail}",
                     result["requestId"]
                 ));
-                let message = if state == "cancelled" {
-                    "壁纸加载已取消"
-                } else if detail.contains("Wallpaper worker timed out") {
-                    "壁纸加载超时，详细信息已记录到日志"
+                return Err(if state == "cancelled" {
+                    "壁纸加载已取消".to_owned()
                 } else {
-                    "壁纸加载失败，详细信息已记录到日志"
-                };
-                return Err(message.to_owned().into());
+                    describe_worker_failure(detail)
+                        .unwrap_or("壁纸加载失败，详细信息已记录到日志")
+                        .to_owned()
+                }.into());
             }
             _ => return Err("播放器返回了未知的壁纸加载状态".to_owned().into()),
         }
         std::thread::sleep(SELECT_POLL_INTERVAL.min(remaining()));
     }
+}
+
+#[cfg(windows)]
+fn describe_worker_failure(detail: &str) -> Option<&'static str> {
+    // The composition attempt and the shared-texture retry may both be present.
+    // Classify the final operation only. A deadline in the log is not a timeout.
+    let result = detail.rsplit_once(" error=").map_or(detail, |(_, last)| last);
+    if result.contains("Wallpaper worker timed out") {
+        return Some(if result.contains("operation=Render") {
+            "壁纸绘制超时，详细信息已记录到日志"
+        } else {
+            "壁纸加载超时，详细信息已记录到日志"
+        });
+    }
+    if result.contains("0x887A0004") && result.contains("operation=Initialize") {
+        if result.contains("last_phase=D3D12Device") {
+            return Some("壁纸进程创建 DX12 设备失败（0x887A0004）。可在设置中切换显卡后重试。");
+        }
+        if result.contains("last_phase=D3D11Device") {
+            return Some("壁纸进程创建 DX11 设备失败（0x887A0004）。可在设置中切换显卡后重试。");
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -323,7 +345,12 @@ fn select_legacy(
     if let Ok(reply) = &reply
         && reply["ok"] == false
     {
-        return Err(rejection(reply).into());
+        let detail = rejection(reply);
+        if let Some(message) = describe_worker_failure(&detail) {
+            crate::storage::log(root, "WARN", &format!("壁纸 {id} 加载失败，{detail}"));
+            return Err(message.to_owned().into());
+        }
+        return Err(detail.into());
     }
     match reply.and_then(|reply| {
         let status = reply_result(reply)?;
@@ -518,6 +545,24 @@ fn reply_result(mut reply: Value) -> Result<Value, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_device_errors_are_not_timeouts_or_transport_errors() {
+        for api in ["D3D11", "D3D12"] {
+            let detail = format!(
+                "Wallpaper worker operation 0 failed (0x887A0004); operation=Initialize waited_ms=16 deadline_ms=15000 last_phase={api}Device"
+            );
+            let message = describe_worker_failure(&detail).unwrap();
+            assert!(message.contains("0x887A0004") && message.contains(&api.replace("D3D", "DX")));
+            assert!(!message.contains("超时"));
+            assert!(!selection_transport_interrupted(message));
+            let retry = format!("{detail} error=Wallpaper worker timed out; operation=Render");
+            assert!(describe_worker_failure(&retry).unwrap().contains("绘制超时"));
+        }
+        assert_eq!(describe_worker_failure("Wallpaper is not available"), None);
+        assert_eq!(describe_worker_failure("0x887A0004 operation=Initialize last_phase=PluginCreate"), None);
+    }
 
     #[cfg(windows)]
     #[test]

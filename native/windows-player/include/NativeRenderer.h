@@ -11,6 +11,8 @@
 #include <wrl/client.h>
 
 namespace action75 {
+// Pixels are valid only during the callback. The row pitch may include GPU padding.
+using FrameReader = std::function<bool(UINT rowPitch, BYTE *pixels)>;
 bool saveRgbaFrame(const std::filesystem::path &file,unsigned width,unsigned height,UINT rowPitch,BYTE *pixels,std::string &error);
 class VideoBackground;
 enum class GpuPreference { Discrete, Integrated };
@@ -65,6 +67,7 @@ public:
   bool deviceLost() const noexcept;
   HANDLE deviceRemovedEvent() const noexcept { return deviceRemovedEvent_; }
   bool saveFrame(const std::filesystem::path &file, std::string &error);
+  bool readFrame(const FrameReader &read, std::string &error);
   ID3D11Device *device() const { return device_.Get(); }
   uint64_t adapterLuid() const noexcept { return adapterLuid_; }
   const std::wstring &adapterName() const noexcept { return adapterName_; }
@@ -97,6 +100,7 @@ private:
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGISwapChain1> swapChain_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> target_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> readback_;
   Microsoft::WRL::ComPtr<ID3D11RenderTargetView> targetView_;
   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> backgroundView_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> opaqueBackdrop_;

@@ -113,6 +113,7 @@ struct Settings {
     float glowIntensity = 1.05f;
     float gridLineOpacity = 0.08f;
     float backgroundOpacity = 1.0f;
+    float backgroundBrightness = 100.f;
     int motionStyle = 0;      // 0..10
     float sizePulse = 0.35f;
     // Per-mode dedicated parameters
@@ -145,6 +146,7 @@ struct Settings {
         };
         sel("themeMode", themeMode, 0, 2);
         num("backgroundOpacity", backgroundOpacity, 0.f, 1.f);
+        num("backgroundBrightness", backgroundBrightness, 0.f, 200.f);
         sel("colorMode", colorMode, 0, 4);
         sel("palettePreset", palettePreset, 0, 4);
         primaryColor = read_color(v, "primaryColor", primaryColor);
@@ -413,6 +415,7 @@ struct Scene {
         g.look[0] = float(set.themeMode); g.look[1] = float(set.colorMode);
         g.look[2] = set.glowIntensity; g.look[3] = set.gridLineOpacity;
         g.bgColor[3] = set.backgroundOpacity;
+        g.gridColor[3] = set.backgroundBrightness / 100.f;
 
         if (set.themeMode == 0) {
             g.bgColor[0] = 0.035f; g.bgColor[1] = 0.039f; g.bgColor[2] = 0.051f;

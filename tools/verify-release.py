@@ -14,6 +14,7 @@ import time
 import uuid
 import winreg
 
+from release_qa_binaries import verify_input_status
 from release_payload import (
     ROOT, DEFAULT_COMPILER, GAME_INPUT, MANAGER, PLAYER, WORKER,
     build_installer, digest, inventory, release_asset, release_files,
@@ -367,7 +368,9 @@ def verify_install(run, installer, qa_id, report, options):
         data.mkdir()
         shutil.copy2(app / "assets/defaults/fm-calibration.json", calibration)
         calibration_hash = digest(calibration)
-        preferences = {"setupComplete": True, "panelOpen": False, "wallpaperDir": "", "logDir": ""}
+        # The import fixture clicks the gallery toolbar at a fixed height.
+        preferences = {"setupComplete": True, "panelOpen": False, "previewHidden": True,
+                       "wallpaperDir": "", "logDir": ""}
         settings.write_text(json.dumps(preferences), encoding="utf-8")
         if not options.install_only:
             verify_runtime(run, app, preferences, report, options)
@@ -414,7 +417,7 @@ def verify_install(run, installer, qa_id, report, options):
 
 
 @contextmanager
-def headless_playback(run, app, pack_id, paused=False):
+def headless_playback(run, app, pack_id, paused=False, *, expect_game_input=True):
     data = app / "data"
     data.mkdir(exist_ok=True)
     pipe = "Action75ReleaseQA-" + uuid.uuid4().hex
@@ -432,7 +435,7 @@ def headless_playback(run, app, pack_id, paused=False):
             status = wait_for(lambda: settled_playback(partial(pipe_request, pipe)),
                               "saved wallpaper restore", seconds=42)
             assert status["playerPid"] == process.pid and status["headless"], status
-            assert status["gameInputAvailable"], status
+            verify_input_status(status, expect_game_input)
             assert status["packId"] == pack_id and status["paused"] == paused, status
             assert status["nativeWorkerPid"] > 0, status
             yield process, status

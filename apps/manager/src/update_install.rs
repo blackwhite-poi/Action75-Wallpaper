@@ -178,7 +178,7 @@ impl Resume {
     pub(crate) fn restore_checked(
         &self,
         root: &Path,
-        check: impl Fn(&Value) -> Result<(), String>,
+        mut check: impl FnMut(&Value) -> Result<(), String>,
     ) -> Result<(), String> {
         let load_timeout = crate::player_control::SELECT_LOAD_TIMEOUT;
         if let Some(mut existing) = status(root)? {

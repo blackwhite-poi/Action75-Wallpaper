@@ -59,7 +59,12 @@ def player(root):
         def call(action="status", **data):
             return pipe_request(name, action, expectedPlayerPid=process.pid, expectedRuntimeRoot=str(root), **data)
 
-        status = call()
+        # A newly visible pipe can precede the first frame and adapter receipt.
+        def restored():
+            current = call()
+            return current if not current.get("restoringWallpaper") else None
+
+        status = qa.wait_for(restored, "initial wallpaper restore", 43)
         assert status["headless"] and status["headlessHardware"] and not status["rawInputRegistered"], status
         assert status["gpuPreference"] == "integrated" and "Intel" in status["gpuAdapter"], status
         yield call
@@ -109,6 +114,21 @@ def throughput(call, status):
                 workerWorkingMiB=round(workers[1].memory_info().rss / 1048576, 2))
 
 
+def check_solid_sleep(call, pack_id):
+    commit(call, pack_id, {"backgroundStyle": 1, "backgroundColor": [32, 64, 96]})
+    # Host pause clears pending effects. Resume must settle without a render loop.
+    assert call("pause")["paused"]
+    assert not call("resume")["paused"]
+    time.sleep(.25)
+    resting = call()
+    time.sleep(.55)
+    assert call()["framesRendered"] == resting["framesRendered"], "Solid field stayed active"
+    assert call("testTrigger", code="KeyG")["acceptedTriggers"] == 1
+    qa.wait_for(lambda: call()["framesRendered"] >= resting["framesRendered"] + 2,
+                "solid field to wake and animate")
+    assert call()["nativeWorkerPid"] == resting["nativeWorkerPid"], "Worker restarted while waking"
+
+
 def test_upgraded_package(call, root, pack_id, profile, output):
     status = call("selectPack", id=pack_id)
     assert status["renderer"] == "D3D12/NativePlugin" and status["nativeWorkerPid"], status
@@ -126,6 +146,8 @@ def test_upgraded_package(call, root, pack_id, profile, output):
     call("testFrame")
     shutil.copy2(root / "state/test-frame.png", output / f"{pack_id}-resized.png")
     keycap = "flowSpeed" in restored["values"]
+    if not keycap:
+        check_solid_sleep(call, pack_id)
     idle = {"flowSpeed": 0} if keycap else {"brightness": 0}
     commit(call, pack_id, idle)
     time.sleep(.95 if keycap else .20)

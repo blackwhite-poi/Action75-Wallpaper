@@ -28,8 +28,11 @@ pub enum GpuPreference {
 #[serde(default, rename_all = "camelCase")]
 pub struct InterfacePreferences {
     pub wallpaper_order: Vec<String>,
+    pub favorite_wallpapers: std::collections::BTreeSet<String>,
     pub panel_open: Option<bool>,
     pub panel_width: Option<f32>,
+    pub navigation_hidden: bool,
+    pub preview_hidden: bool,
     pub theme: InterfaceTheme,
 }
 

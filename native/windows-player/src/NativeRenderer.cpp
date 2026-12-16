@@ -57,6 +57,7 @@ void NativeRenderer::releaseResources() noexcept {
     frameReady_ = nullptr;
   }
   clearBackground();
+  readback_.Reset();
   targetView_.Reset();
   target_.Reset();
   swapChain_.Reset();
@@ -261,6 +262,7 @@ bool NativeRenderer::resize(unsigned width, unsigned height,
     return false;
   }
   context_->OMSetRenderTargets(0, nullptr, nullptr);
+  readback_.Reset();
   targetView_.Reset();
   target_.Reset();
   HRESULT hr;
@@ -719,27 +721,33 @@ bool NativeRenderer::present(std::string &error) {
 }
 bool NativeRenderer::saveFrame(const std::filesystem::path &file,
                                std::string &error) {
-  D3D11_TEXTURE2D_DESC desc{};
-  target_->GetDesc(&desc);
-  desc.Usage = D3D11_USAGE_STAGING;
-  desc.BindFlags = 0;
-  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-  desc.MiscFlags = 0;
-  ComPtr<ID3D11Texture2D> readback;
-  HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &readback);
-  if (FAILED(hr)) {
-    error = hrError("Create readback", hr);
-    return false;
+  return readFrame([&](UINT pitch, BYTE *pixels) {
+    return saveRgbaFrame(file, width_, height_, pitch, pixels, error);
+  }, error);
+}
+bool NativeRenderer::readFrame(const FrameReader &read, std::string &error) {
+  if (!readback_) {
+    D3D11_TEXTURE2D_DESC desc{};
+    target_->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    desc.MiscFlags = 0;
+    const auto hr = device_->CreateTexture2D(&desc, nullptr, &readback_);
+    if (FAILED(hr)) {
+      error = hrError("Create readback", hr);
+      return false;
+    }
   }
-  context_->CopyResource(readback.Get(), target_.Get());
+  context_->CopyResource(readback_.Get(), target_.Get());
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  hr = context_->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+  const auto hr = context_->Map(readback_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
   if (FAILED(hr)) {
     error = hrError("Read back render target", hr);
     return false;
   }
-  const bool saved=saveRgbaFrame(file,width_,height_,mapped.RowPitch,static_cast<BYTE*>(mapped.pData),error);
-  context_->Unmap(readback.Get(),0);
+  const bool saved = read(mapped.RowPitch, static_cast<BYTE *>(mapped.pData));
+  context_->Unmap(readback_.Get(), 0);
   return saved;
 }
 bool saveRgbaFrame(const std::filesystem::path &file,unsigned width,unsigned height,UINT rowPitch,BYTE *pixels,std::string &error) {

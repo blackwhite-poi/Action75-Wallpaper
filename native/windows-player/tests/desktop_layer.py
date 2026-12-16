@@ -114,10 +114,64 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     assert call("getPackSettings",id=pack_id)["values"][control]==opaque
                     assert win.visible(host) and call("status")["nativeWorkerPid"]==worker
                 else:
+                    if layout == "modern":
+                        # An old per-wallpaper binding must never become a global default.
+                        config = root / "data/interactive-backgrounds.json"
+                        config.write_text(json.dumps({pack_id: "test-underlay"}))
+                        opacity(opaque / 2)
+                        unbound = call("status")
+                        assert not unbound["mediaBackgroundId"] and not unbound["mediaBackgroundReady"], unbound
+                        config.write_text(json.dumps({"*": "test-underlay"}))
+                        win.wait_for(lambda: call("status")["mediaBackgroundReady"], "global background")
+                        if pack_id == "tidal-signal":
+                            # Change files atomically, as the manager does. Exercise both timer
+                            # ticks and profile changes while keeping the same transparent worker.
+                            def replace(path, data):
+                                staging = path.with_suffix(".tmp")
+                                staging.write_bytes(data)
+                                staging.replace(path)
+
+                            baseline = call("status")
+                            reads = baseline["mediaBackgroundConfigReads"]
+                            attempts = baseline["mediaBackgroundLoadAttempts"]
+                            image = root / "wallpapers-native/test-underlay/test.png"
+                            original = image.read_bytes()
+                            replace(image, b"invalid image")
+                            win.wait_for(lambda: call("status")["mediaBackgroundError"], "bad media")
+                            time.sleep(1.2)
+                            for value in (40, 55, 45):
+                                opacity(value)
+                            failed = call("status")
+                            assert failed["mediaBackgroundId"] == "test-underlay", failed
+                            assert not failed["mediaBackgroundReady"] and failed["mediaBackgroundError"], failed
+                            assert failed["mediaBackgroundConfigReads"] == reads, failed
+                            assert failed["mediaBackgroundLoadAttempts"] == attempts + 1, failed
+                            replace(image, original)
+                            win.wait_for(lambda: call("status")["mediaBackgroundReady"], "repaired media")
+                            restored = call("status")
+                            assert not restored["mediaBackgroundError"], restored
+                            assert restored["mediaBackgroundLoadAttempts"] == attempts + 2, restored
+                            assert restored["mediaBackgroundConfigReads"] == reads, restored
+                            replace(config, b"{")
+                            win.wait_for(lambda: call("status")["mediaBackgroundError"], "invalid config")
+                            opacity(60)
+                            opacity(45)
+                            invalid = call("status")
+                            assert invalid["mediaBackgroundConfigReads"] == reads + 1, invalid
+                            assert not invalid["mediaBackgroundId"] and not invalid["mediaBackgroundReady"], invalid
+                            config.unlink()
+                            win.wait_for(lambda: not call("status")["mediaBackgroundError"], "removed config")
+                            replace(config, b'{"*":"test-underlay"}')
+                            win.wait_for(lambda: call("status")["mediaBackgroundReady"], "repaired config")
+                            restored = call("status")
+                            assert restored["mediaBackgroundConfigReads"] == reads + 2, restored
+                            assert not restored["mediaBackgroundError"] and restored["nativeWorkerPid"] == worker
                     for value in (opaque/2,0,opaque,opaque*0.7):
                         opacity(value)
                         status=call("status")
                         assert status["nativeWorkerPid"]==worker and status["desktopLayerActive"]==(value<opaque),status
+                        assert status["mediaBackgroundReady"]==(value<opaque),status["mediaBackgroundError"]
+                        assert status["mediaBackgroundId"]==("test-underlay" if value<opaque else "")
                         check_taskbars(True)
                         layers=child(parent_window,"Action75DesktopSurface")
                         assert bool(win.visible(host))==(value==opaque)
@@ -181,8 +235,18 @@ with tempfile.TemporaryDirectory(prefix="a75-desktop-qa-") as temp:
                     ("existing-resources/finalmouse/action75-ue-keymap.json","existing-resources/finalmouse/action75-ue-keymap.json")]:
         (root/dst).parent.mkdir(parents=True,exist_ok=True)
         shutil.copyfile(repo/src,root/dst)
+    media=root/"wallpapers-native/test-underlay"
+    media.mkdir(parents=True)
+    shutil.copyfile(repo/"wallpapers-native/afterimage/background.png",media/"test.png")
+    (media/"manifest.json").write_text(json.dumps(dict(version=1,id="test-underlay",name="Back",kind="image",background="test.png")))
+    (root/"data/interactive-backgrounds.json").write_text(json.dumps({
+        "*":"test-underlay"}))
     pack=root/"wallpapers-native/tidal-signal"
     shutil.copytree(repo/"examples/native-wallpapers/tidal-signal/pack",pack)
+    marker="stage-"+uuid.uuid4().hex
+    (pack/marker).touch()
+    def fixture_stages():
+        return [p.parent.parent for p in Path(tempfile.gettempdir()).glob("Action75-worker-*/pack/"+marker)]
     for file in ("manifest","settings"):
         path=pack/(file+".json")
         obj=json.loads(path.read_text(encoding="utf8"))
@@ -193,6 +257,12 @@ with tempfile.TemporaryDirectory(prefix="a75-desktop-qa-") as temp:
         path.write_text(json.dumps(obj),encoding="utf8")
     for layout,presentation in (("modern","native"),("classic","native"),("modern","shared")):
         exercise(root,layout,presentation)
+        if layout=="classic":
+            # This case forcibly terminates the host before its destructor runs.
+            stages=fixture_stages()
+            assert len(stages)==1 and stages[0].with_suffix(".cleanup").is_file(),stages
+        else:
+            assert not fixture_stages(), "A previous fixture's worker directory was not reclaimed"
         print(layout,presentation,"passed",flush=True)
     legacy="patatap-custom-7535a978"
     shutil.copytree(repo/"wallpapers-native"/legacy, root/"wallpapers-native"/legacy)

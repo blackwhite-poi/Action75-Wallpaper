@@ -4,6 +4,7 @@
 
 #include <dxgi1_6.h>
 
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -198,6 +199,147 @@ Json defaults(const fs::path &pack) {
   return values;
 }
 
+// Compare a previous ABI 2 field build with a new one. The candidate starts
+// with a partial profile and must resolve every omitted value from the pack.
+void checkFields(const fs::path &oldPack, const fs::path &newPack, bool hardware) {
+  ComPtr<IDXGIFactory6> factory;
+  check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create DXGI factory");
+  ComPtr<IDXGIAdapter1> adapter;
+  if (hardware)
+    check(factory->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IID_PPV_ARGS(&adapter)),
+          "Select adapter");
+  else
+    check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "Select WARP");
+  DXGI_ADAPTER_DESC1 info{};
+  check(adapter->GetDesc1(&info), "Identify adapter");
+  require(!hardware || !(info.Flags & DXGI_ADAPTER_FLAG_SOFTWARE), "Expected a hardware adapter");
+  Render12 gpu(adapter.Get());
+  const Size size = hardware ? Size{1920, 720} : Size{384, 144};
+  gpu.resize(size);
+  const auto profile = defaults(oldPack);
+  require(profile == defaults(newPack) && profile.contains("palette"), "Expected matching field settings");
+  Pack old(oldPack), candidate(newPack);
+  const auto load = [&](Pack &pack, const fs::path &dir, const std::string &settings) -> const A75Wallpaper12 & {
+    const auto get = reinterpret_cast<A75GetWallpaper12>(GetProcAddress(pack.module, "Action75GetWallpaper12"));
+    require(get && get(2), "Expected a D3D12 field pack");
+    const auto &api = *get(2);
+    A75Create12 create{sizeof(A75Create12), size.width, size.height, gpu.device.Get(), dir.c_str(),
+                       settings.c_str(), nullptr, nullptr};
+    pack.destroy = api.destroy;
+    pack.instance = api.create(&create);
+    require(pack.instance != nullptr, "Could not create field");
+    return api;
+  };
+  const auto &before = load(old, oldPack, profile.dump());
+  const auto &after = load(candidate, newPack, "{}");
+  const auto send = [&](unsigned type, double t, const Json &settings = Json::object()) {
+    const auto text = settings.dump();
+    A75Event event{sizeof(A75Event), type, size.width, size.height, t, .49f, .44f, "KeyG", text.c_str()};
+    after.on_event(candidate.instance, &event);
+    if (type == A75_SETTINGS || type == A75_INPUT_RESET)
+      before.on_event(old.instance, &event);
+  };
+  const auto draw = [&](double t, int hint) { return gpu.draw(after, candidate, size, t, hint); };
+  require(gpu.draw(before, old, size, 0, 0) == draw(0, 0), "Schema defaults changed idle pixels");
+  std::vector<A75Event> keys;
+  const auto layout = wallpaper::readJson(oldPack / L"layout.json");
+  for (const auto &key : layout.at("keys")) {
+    const auto &pos = key.at("centerPx");
+    keys.push_back({sizeof(A75Event), A75_KEY_DOWN, size.width, size.height, 0,
+                    std::clamp(pos.at("x").get<float>() / 1920, 0.f, 1.f),
+                    std::clamp(pos.at("y").get<float>() / 720, 0.f, 1.f), "KeyG", "{}"});
+  }
+  require(keys.size() == 84, "Expected 84 calibrated centers");
+  for (unsigned i = 0; i < keys.size(); ++i) {
+    auto &event = keys[(i * 17) % keys.size()];
+    event.seconds = .01 * i + .01;
+    before.on_event(old.instance, &event);
+    after.on_event(candidate.instance, &event);
+    if (i == 0 || i % 12 == 11) {
+      const auto t = event.seconds + .009;
+      require(gpu.draw(before, old, size, t, 0) == draw(t, 0), "Key response changed RGBA pixels");
+    }
+  }
+
+  send(A75_INPUT_RESET, 1);
+  auto solid = profile;
+  solid["backgroundStyle"] = 1;
+  solid["backgroundColor"] = {32, 64, 96};
+  solid["speed"] = 3;
+  solid["persistence"] = .4;
+  send(A75_SETTINGS, 1, solid);
+  const auto resting = draw(1, -1);
+  require(resting == gpu.draw(before, old, size, 1, 0), "Solid colour differs from baseline");
+  for (std::size_t i = 0; i < resting.size(); i += 4)
+    require(resting[i] == 32 && resting[i+1] == 64 && resting[i+2] == 96 && resting[i+3] == 255,
+            "Solid backdrop has incorrect pixels");
+  send(A75_KEY_DOWN, 1.1);
+  draw(1.1, 0); // A zero-age hit has no visible energy yet.
+  require(draw(1.2, 0) != resting, "Solid backdrop did not wake on input");
+  send(A75_PAUSE, 1.21);
+  draw(1.22, -1);
+  send(A75_RESUME, 1.23);
+  draw(1.24, 0);
+  for (unsigned i = 1; i <= 30; ++i) {
+    const double t = 1.24 + i * .1;
+    // Textile has no emissive fluid tail. The other themes keep the tail
+    // until 16 simulated lifetimes have elapsed after the final impulse.
+    const bool textile = oldPack.filename() == "harmonic-textile";
+    const bool finished = i >= (textile ? 7u : 28u);
+    const auto pixels = draw(t, finished ? -1 : 0);
+    if (finished)
+      require(pixels == resting, "An expired pulse left residual light");
+  }
+  send(A75_KEY_DOWN, 4.3);
+  require(draw(4.4, 0) != resting, "Expired field did not wake");
+  send(A75_INPUT_RESET, 4.5);
+  require(draw(4.6, -1) == resting, "Reset did not restore idle output");
+  solid["backgroundOpacity"] = 50;
+  send(A75_SETTINGS, 5, solid);
+  const auto translucent = draw(5, -1);
+  const auto oldTranslucent = gpu.draw(before, old, size, 5, 0);
+  require(translucent == oldTranslucent, "Translucent pixels differ from the old blend on this adapter");
+  // At exactly 50% one UNORM8 step straddles 127.5. Compare to the original
+  // implementation on the same device as well as checking the alpha range.
+  require(translucent[0] == 16 && translucent[1] == 32 && translucent[2] == 48 &&
+          (translucent[3] == 127 || translucent[3] == 128),
+          "Solid colour must be premultiplied");
+  solid["backgroundOpacity"] = 0;
+  send(A75_SETTINGS, 6, solid);
+  const Pixels transparent(resting.size());
+  require(draw(6, -1) == transparent, "Transparent background leaked colour");
+  send(A75_KEY_DOWN, 6.1);
+  require(draw(6.2, 0) != transparent, "Transparent background swallowed the effect");
+  solid["foregroundOpacity"] = 0;
+  send(A75_SETTINGS, 6.3, solid);
+  require(draw(6.3, -1) == transparent, "Invisible foreground kept rendering");
+  send(A75_INPUT_RESET, 7);
+  send(A75_SETTINGS, 7, {{"brightness", 0}});
+  const auto black = draw(7, -1);
+  require(!black[0] && !black[1] && !black[2] && black[3] == 255, "Zero brightness must preserve alpha");
+  send(A75_SETTINGS, 8);
+  require(draw(8, 0) != black, "Restoring procedural light did not restart the field");
+
+  Json result{{"pack", oldPack.filename().string()}, {"hardware", hardware}, {"rgbaMatches", 11},
+              {"adapterVendor", info.VendorId}, {"adapterDevice", info.DeviceId}, {"halfAlpha", translucent[3]},
+              {"width", size.width}, {"height", size.height}, {"sleepWake", true}};
+  if (oldPack.filename() == "gilded-synapse") {
+    const auto bench = [&](const A75Wallpaper12 &api, Pack &pack) {
+      using Clock = std::chrono::steady_clock;
+      const auto start = Clock::now();
+      for (unsigned i = 0; i < 10000; ++i) {
+        auto &event = keys[(i * 17) % keys.size()];
+        event.seconds = 10. + i * .01;
+        api.on_event(pack.instance, &event);
+      }
+      return std::chrono::duration<double, std::micro>(Clock::now() - start).count() / 10000;
+    };
+    result["oldEventUs"] = bench(before, old);
+    result["newEventUs"] = bench(after, candidate);
+  }
+  std::cout << result.dump() << std::endl;
+}
+
 void compare(const fs::path &oldPack, const fs::path &newPack, const fs::path &output,
              bool hardware) {
   const auto original = defaults(oldPack);
@@ -373,11 +515,15 @@ void compare(const fs::path &oldPack, const fs::path &newPack, const fs::path &o
 
 int wmain(int argc, wchar_t **argv) {
   if (argc != 4 && argc != 5) {
-    std::cerr << "Usage: action75_field_compare old-pack new-pack output [--hardware]\n";
+    std::cerr << "Usage: action75_field_compare old-pack new-pack output [--hardware]\n"
+                 "       action75_field_compare --check-fields abi2-baseline abi2-candidate [--hardware]\n";
     return 2;
   }
   try {
-    compare(fs::absolute(argv[1]), fs::absolute(argv[2]), argv[3], argc == 5);
+    if (std::wstring(argv[1]) == L"--check-fields")
+      checkFields(fs::absolute(argv[2]), fs::absolute(argv[3]), argc == 5);
+    else
+      compare(fs::absolute(argv[1]), fs::absolute(argv[2]), argv[3], argc == 5);
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

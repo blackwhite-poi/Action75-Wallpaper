@@ -30,30 +30,11 @@ inline Rect unite(const Rect& a,const Rect& b) noexcept {
 }
 struct Monitor {std::wstring device;Rect bounds,work;bool primary=false;};
 struct Topology {
-  bool targetPresent=false,supported=false;
+  bool targetPresent=false,supported=false,boundary=false;
   Rect target,allowed,virtualBounds;
-  std::vector<Rect> allowedWorkAreas;
+  std::vector<Rect> allowedWorkAreas,screens;
   std::string reason;
 };
-inline bool rectangularUnion(const std::vector<Rect>& rectangles,const Rect& bounds) {
-  if(!bounds.valid() || rectangles.empty() || rectangles.size()>32) return false;
-  std::vector<std::int64_t> xs;
-  for(const auto& rectangle:rectangles) {if(!rectangle.valid()) return false;xs.push_back(rectangle.left);xs.push_back(rectangle.right);}
-  std::sort(xs.begin(),xs.end());xs.erase(std::unique(xs.begin(),xs.end()),xs.end());
-  for(std::size_t x=1;x<xs.size();++x) {
-    std::vector<std::pair<std::int64_t,std::int64_t>> intervals;
-    for(const auto& rectangle:rectangles)
-      if(rectangle.left<=xs[x-1] && rectangle.right>=xs[x]) intervals.emplace_back(rectangle.top,rectangle.bottom);
-    std::sort(intervals.begin(),intervals.end());
-    auto covered=bounds.top;
-    for(const auto& interval:intervals) {
-      if(interval.first>covered) return false;
-      covered=(std::max)(covered,interval.second);
-    }
-    if(covered<bounds.bottom) return false;
-  }
-  return true;
-}
 inline Topology analyze(const std::vector<Monitor>& monitors,const std::wstring& targetDevice) {
   Topology result;
   if(monitors.size()>32) {result.reason="Monitor topology exceeds the supported limit";return result;}
@@ -72,10 +53,60 @@ inline Topology analyze(const std::vector<Monitor>& monitors,const std::wstring&
   }
   if(!result.targetPresent) {result.reason="Target display is disconnected";return result;}
   if(others.empty()) {result.reason="No other display remains available";return result;}
-  if(intersects(result.allowed,result.target) || !rectangularUnion(others,result.allowed)) {
-    result.reason="Remaining displays cannot be represented by one safe rectangle";return result;
+  for(const auto& screen:others) if(intersects(screen,result.target)) {
+    result.reason="Keyboard display overlaps another physical display";return result;
   }
+  // Empty parts of the bounding rectangle have no display. Windows already
+  // excludes those holes. Only a keyboard in the envelope needs edge handling.
+  result.screens=std::move(others);
+  result.boundary=intersects(result.allowed,result.target);
   result.supported=true;return result;
+}
+
+struct Point {std::int64_t x,y;};
+inline bool inside(Rect r,Point p) noexcept {
+  return r.left<=p.x && p.x<r.right && r.top<=p.y && p.y<r.bottom;
+}
+inline std::optional<Point> nearestScreen(const Topology& t,Point p,Rect constraint) noexcept {
+  double best=-1;
+  std::optional<Point> result;
+  for(const auto& s:t.screens) {
+    const auto r=intersection(s,constraint);
+    if(!r.valid()) continue;
+    Point q{std::clamp(p.x,r.left,r.right-1),std::clamp(p.y,r.top,r.bottom-1)};
+    const double x=double(p.x-q.x),y=double(p.y-q.y);
+    if(best<0 || x*x+y*y<best) {best=x*x+y*y;result=q;}
+  }
+  return result;
+}
+// Intersect the swept motion with the keyboard. Keep the tangential component
+// on the entry edge. A jump that lands on another actual display is legal:
+// otherwise a keyboard separating two screens would trap the user on one side.
+inline std::optional<Point> boundaryMove(const Topology& t,Point from,Point to,Rect constraint) noexcept {
+  if(!t.supported || !t.boundary || !constraint.valid()) return {};
+  const Rect r=t.target;
+  if(!intersects(r,constraint)) return {};
+  if(!inside(r,to)) {
+    for(const auto& s:t.screens) if(inside(s,to)) return {};
+  }
+  if(inside(r,from)) return nearestScreen(t,to,constraint);
+  double first=0,last=1;
+  Point edge=to;
+  auto slab=[&](std::int64_t a,std::int64_t b,std::int64_t lo,std::int64_t hi,bool horizontal) {
+    if(a==b) return lo<=a && a<hi;
+    const bool positive=b>a;
+    const double enter=(double(positive?lo:hi)-.5-a)/double(b-a);
+    const double leave=(double(positive?hi:lo)-.5-a)/double(b-a);
+    if(enter>first) {
+      first=enter;
+      edge=to;
+      (horizontal?edge.x:edge.y)=positive?lo-1:hi;
+    }
+    last=(std::min)(last,leave);
+    return first<last;
+  };
+  if(!slab(from.x,to.x,r.left,r.right,true) || !slab(from.y,to.y,r.top,r.bottom,false)) return {};
+  return nearestScreen(t,edge,constraint);
 }
 
 enum class ClipAction {None,Set,Release};
@@ -94,6 +125,7 @@ public:
     observe(current);
     ClipPlan result;result.observed=current;
     if(!topology.supported || !current.valid()) {result.mode="unsupported";return result;}
+    if(topology.boundary) {result.mode="boundary";return result;}
     const auto constraint=owned_ ? restore_.value_or(topology.virtualBounds) : current;
     const auto safe=intersection(topology.allowed,constraint);
     if(safe==current && safe.valid()) {

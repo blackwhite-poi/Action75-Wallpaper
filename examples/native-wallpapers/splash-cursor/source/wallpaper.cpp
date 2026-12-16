@@ -104,6 +104,7 @@ struct Settings {
     int themeMode = 0;        // 0=Dark, 1=Light, 2=Midnight, 3=Custom
     RGB bgColor{0.02f, 0.024f, 0.04f};
     float backgroundOpacity = 1.0f;
+    float backgroundBrightness = 100.f;
     int colorMode = 0;        // 0=Rainbow, 1=Preset, 2=Dual, 3=Custom4, 4=Mono, 5=Random
     int palettePreset = 0;    // 0..7
     RGB primaryColor{0.31f, 0.55f, 1.0f};
@@ -148,6 +149,7 @@ struct Settings {
         };
         integer("themeMode", themeMode, 0, 3);
         num("backgroundOpacity", backgroundOpacity, 0.f, 1.f);
+        num("backgroundBrightness", backgroundBrightness, 0.f, 200.f);
         bgColor = read_color(v, "bgColor", bgColor);
         integer("colorMode", colorMode, 0, 5);
         integer("palettePreset", palettePreset, 0, 7);
@@ -751,8 +753,17 @@ struct Instance {
         pc.display[0] = settings.shading;
         pc.display[1] = settings.glow > 0.001f ? 1.0f : 0.0f;
         pc.display[2] = is_light_theme() ? 1.0f : 0.0f;
-        RGB bg = effective_bg_color();
-        pc.bgColor[0] = bg[0]; pc.bgColor[1] = bg[1]; pc.bgColor[2] = bg[2]; pc.bgColor[3] = settings.backgroundOpacity;
+        const RGB bg = effective_bg_color();
+        const float gain = settings.backgroundBrightness / 100.f;
+        // A custom black base has no RGB to multiply. Above 100%, lift it
+        // gradually towards the dark theme's luminance instead of clipping.
+        const float lift = std::max(0.f, 0.039f - std::max({bg[0], bg[1], bg[2]}));
+        for (int i = 0; i < 3; ++i) {
+            pc.bgColor[i] = bg[i];
+            pc.colorA[i] = gain <= 1.f ? bg[i] * gain
+                : bg[i] + std::min(bg[i] + lift, 1.f - bg[i]) * (gain - 1.f);
+        }
+        pc.bgColor[3] = settings.backgroundOpacity;
 
         ID3D11ShaderResourceView *bloomSrv = (settings.glow > 0.001f && bloomBase.srv) ? bloomBase.srv.Get() : dye.read().srv.Get();
         draw_pass(psDisplay.Get(), target, w, h, pc, dye.read().srv.Get(), bloomSrv);

@@ -14,9 +14,19 @@ from release_payload import ROOT, digest, inventory, wallpaper_abi, wallpaper_fi
 
 CHECK = runpy.run_path(str(ROOT / "tools/verify-native-wallpapers.py"))
 EXTENSION = "meniscus-ferrofluid-v1"
+GITHUB = "https://raw.githubusercontent.com/blackwhite-poi/Action75-Wallpaper-Library/main"
 
 
-def prepare(template, output, builtin_dir, ferrofluid, dumpbin, baseline=None):
+def archive_name(download):
+    # Decode the final component once. An encoded slash must not change the filename.
+    name = unquote(PurePosixPath(urlsplit(download).path).name, errors="strict")
+    if (not name.endswith(".zip") or any(char in name for char in '/\\:*?"<>|')
+            or any(ord(char) < 32 for char in name) or len(quote(name)) > 384):
+        raise ValueError(f"Invalid archive name: {name!r}")
+    return name
+
+
+def prepare(template, output, builtin_dir, ferrofluid, dumpbin, baseline=None, *, relative_downloads=False):
     template = template.resolve(strict=True)
     output = output.resolve()
     if output.exists():
@@ -44,9 +54,8 @@ def prepare(template, output, builtin_dir, ferrofluid, dumpbin, baseline=None):
             declared = wallpaper_files(inventory_data, pack_id, pack) if pack_id in builtins else None
             evidence = CHECK["check_pack"](pack, wallpaper_abi(inventory_data, pack_id), dumpbin,
                                             declared=declared, expected_id=pack_id, baseline=original)
-            pack_name = PurePosixPath(unquote(urlsplit(item["download"]).path)).name
-            if (not pack_name.endswith(".zip") or any(char in pack_name for char in '\\:*?"<>|')
-                    or pack_name.casefold() in used_names):
+            pack_name = archive_name(item["download"])
+            if pack_name.casefold() in used_names:
                 raise ValueError(f"Invalid or duplicate archive name: {pack_name}")
             used_names.add(pack_name.casefold())
             original_preview = CHECK["package_file"](template, item["preview"])
@@ -64,7 +73,10 @@ def prepare(template, output, builtin_dir, ferrofluid, dumpbin, baseline=None):
                 manifest = json.loads(archive.read(f"{pack_id}/manifest.json"))
                 if manifest["id"] != pack_id or archive.testzip() is not None:
                     raise ValueError(f"Invalid library ZIP: {archive_path}")
-            item.update(download=f"packs/{quote(pack_name)}", size=archive_path.stat().st_size,
+            # The manager validates the canonical URL before choosing its mirror.
+            relative_url = f"packs/{quote(pack_name)}"
+            item.update(download=relative_url if relative_downloads else f"{GITHUB}/{relative_url}",
+                        size=archive_path.stat().st_size,
                         sha256=digest(archive_path))
             assets.append({"id": pack_id, "file": f"packs/{pack_name}", "bytes": item["size"],
                            "sha256": item["sha256"], "binarySha256": evidence["binarySha256"],
@@ -84,7 +96,10 @@ if __name__ == "__main__":
     parser.add_argument("--builtins", type=Path, default=ROOT / "wallpapers-native")
     parser.add_argument("--ferrofluid", type=Path, default=ROOT / "examples/native-wallpapers/ferrofluid/Ferrofluid")
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--relative-downloads", action="store_true",
+                        help="Legacy staging only: the publisher must prefix packs/ URLs before publishing.")
     parser.add_argument("--dumpbin", type=Path)
     args = parser.parse_args()
     print(prepare(args.template, args.output, args.builtins, args.ferrofluid,
-                  args.dumpbin or CHECK["find_dumpbin"](), args.baseline))
+                  args.dumpbin or CHECK["find_dumpbin"](), args.baseline,
+                  relative_downloads=args.relative_downloads))

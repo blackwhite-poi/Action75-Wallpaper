@@ -4,12 +4,12 @@
 cbuffer PassConstants : register(b0) {
     float4 uTexelSize;   // xy = texelSize, zw = unused
     float4 uPointA;      // xy = pointA (or point), zw = pointB
-    float4 uColorA;      // rgb = colorA (or vel/color), w = radius
+    float4 uColorA;      // rgb = colorA (or vel/color, adjusted paper in PSDisplay), w = radius
     float4 uColorB;      // rgb = colorB, w = aspectRatio
     float4 uParams0;     // x = dt, y = dissipation/value/strength/curl, z = seed, w = intensity
     float4 uCurve;       // xyz = bloom curve, w = threshold
     float4 uDisplay;     // x = shading, y = bloom, z = light, w = unused
-    float4 uBgColor;     // rgb = background color, w = 1.0
+    float4 uBgColor;     // rgb = background color, w = background opacity
 };
 
 SamplerState uLinearClamp : register(s0);
@@ -194,14 +194,18 @@ float4 PSDisplay(VSOut i) : SV_TARGET {
     float3 opaqueColor;
     float3 ink;
     float coverage;
+    float3 bg = uBgColor.rgb;
+    float3 paper = uColorA.rgb;
     if (light > 0.5) {
         float3 transmit = exp(-2.4 * c);
-        opaqueColor = saturate(uBgColor.rgb * transmit + grain);
         // Resolve the dark ink as an alpha layer over an implicit white base.
         coverage = 1.0 - min(transmit.r, min(transmit.g, transmit.b));
         ink = clamp(transmit - (1.0 - coverage) + grain, 0.0, coverage);
+        // Change only the unoccluded paper. Recoloring the transmitted ink
+        // itself would make the effect disappear over a black background.
+        opaqueColor = saturate(bg * transmit + grain + (paper - bg) * (1.0 - coverage));
     } else {
-        opaqueColor = saturate(uBgColor.rgb + c + grain);
+        opaqueColor = saturate(paper + c + grain);
         ink = saturate(c + grain);
         coverage = max(ink.r, max(ink.g, ink.b));
     }

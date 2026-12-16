@@ -2,7 +2,7 @@
 //! a revision directory, so the player can keep its loaded version during an update.
 mod archive;
 mod media;
-pub use archive::{prepare_catalog_zip, prepare_zip};
+pub use archive::{prepare_catalog_zip, prepare_zip, prepare_zip_cancellable};
 mod trial;
 pub use media::{media_filter_pattern, prepare_media};
 
@@ -841,6 +841,27 @@ pub fn prepare(root: &Path, source: &Path) -> Result<Preparation, String> {
     prepare_with_trial(root, source, PreparedImport::verify_trial)
 }
 
+pub fn prepare_cancellable(
+    root: &Path,
+    source: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Preparation, String> {
+    let check = || {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            Err("已取消导入".to_owned())
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    let result = prepare_with_trial(root, source, |pack| {
+        check()?;
+        pack.verify_trial_cancellable(Some(cancel))
+    })?;
+    check()?;
+    Ok(result)
+}
+
 fn author_source(
     source: PathBuf,
     before: Vec<u8>,
@@ -991,11 +1012,18 @@ impl PreparedImport {
     ) -> Result<(), String> {
         let stage = &self.stage;
         let native = self.manifest["kind"] == "native";
+        let kind = if !native {
+            trial::Kind::Other
+        } else if self.manifest["renderer"] == "d3d12" && self.manifest["abi"] == 2 {
+            trial::Kind::Native12
+        } else {
+            trial::Kind::Native11
+        };
         let child = trial::run(
             &crate::player(&self.root),
             &stage.directory,
             &stage.revision,
-            native,
+            kind,
             (self.manifest["renderer"] == "d3d12" || self.manifest["kind"] == "video")
                 && crate::storage::Preferences::load(&self.root).gpu_preference
                     == crate::storage::GpuPreference::Integrated,
@@ -1024,7 +1052,10 @@ impl PreparedImport {
             ),
         );
         if child.timed_out {
-            return Err("壁纸试播超过 8 秒，已结束试播。请检查资源，或减少素材后重试".into());
+            return Err(format!(
+                "壁纸试播超过 {} 秒，已结束试播。请检查资源，或减少素材后重试",
+                kind.timeout_seconds()
+            ));
         }
         if child.status != 0
             || frames == 0
@@ -1405,6 +1436,72 @@ mod wallpaper_library_regression {
             .unwrap(),
         );
         assert!(!recovered.publish().unwrap().updated);
+    }
+
+    #[test]
+    fn cancelling_before_opening_a_folder_or_zip_skips_the_trial() {
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let fixture = Fixture::new();
+        let missing = fixture.root.join("missing");
+        for result in [
+            prepare_cancellable(&fixture.root, &missing, &cancel),
+            prepare_zip_cancellable(&fixture.root, &missing, None, &cancel),
+            prepare_zip_cancellable(&fixture.root, &missing, Some("demo"), &cancel),
+        ] {
+            assert_eq!(result.err().as_deref(), Some("已取消导入"));
+        }
+        assert!(!fixture.root.join("wallpapers-native").exists());
+    }
+
+    #[test]
+    #[ignore = "requires ACTION75_TEST_PLAYER and ACTION75_TEST_WALLPAPER (DX12 fixture)"]
+    fn native12_trial_waits_for_cold_start_and_preserves_the_last_import() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let fixture = Fixture::new();
+        let runtime = fixture.root.join("runtime");
+        let player = crate::player(&runtime);
+        let source = PathBuf::from(std::env::var_os("ACTION75_TEST_PLAYER").unwrap());
+        fs::create_dir_all(player.parent().unwrap()).unwrap();
+        fs::copy(&source, &player).unwrap();
+        let worker = "Action75WallpaperWorker.exe";
+        fs::copy(source.with_file_name(worker), player.with_file_name(worker)).unwrap();
+        let author = fixture.root.join("author");
+        let mut document = native_author(&author);
+        document["abi"] = json!(2);
+        document["renderer"] = json!("d3d12");
+        write_json(&author.join("manifest.json"), &document).unwrap();
+        fs::copy(
+            std::env::var_os("ACTION75_TEST_WALLPAPER").unwrap(),
+            author.join(NATIVE_ENTRY),
+        )
+        .unwrap();
+        fs::write(author.join("slow-trial.json"), b"{}").unwrap();
+        let start = Instant::now();
+        let receipt = ready(prepare(&runtime, &author).unwrap()).publish().unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(9));
+        let installed = runtime.join("wallpapers-native").join(receipt.id);
+        let revision = published_revision(&installed);
+        fs::remove_file(author.join("slow-trial.json")).unwrap();
+        fs::write(author.join("hang-init.json"), b"{}").unwrap();
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(900));
+                cancel.store(true, Ordering::Relaxed);
+            });
+            prepare_cancellable(&runtime, &author, &cancel)
+                .err().expect("cancelled trial must not publish")
+        });
+        assert!(start.elapsed() < Duration::from_secs(6) && error.contains("已取消"), "{error}");
+        let start = Instant::now();
+        let error = prepare(&runtime, &author).err().expect("hung trial must fail");
+        assert!(error.contains("deadline_ms=15000") && error.contains("operation=Initialize"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(25));
+        assert_eq!(published_revision(&installed), revision);
+        assert_eq!(fs::read_dir(installed.join(VERSIONS)).unwrap().count(), 1);
     }
 
     #[test]
