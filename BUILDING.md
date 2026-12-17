@@ -36,7 +36,9 @@ python tools/stage-native-wallpapers.py --sdk-output artifacts/author-builds --o
 同步到 Gitee 时，在 GitHub 正式发布后运行 `python tools/prepare-gitee-update.py <安装包路径>`。工具用 GitHub 发行资产的大小和 SHA-256 核对本地安装包，并在同目录生成 `Action75-Wallpaper-Update.json`。把同一个 EXE 和这份清单上传到 Gitee 对应的正式发行标签。控制台在 GitHub 无法提供发布信息时从 Gitee 读取该清单，下载后仍校验长度与 SHA-256。
 
 首次构建需下载 Cargo 锁定依赖、nlohmann JSON 3.12.0 和 Effekseer 1.80.8；原生依赖下载有固定 SHA-256 校验。打包使用 Inno Setup 的命令行编译器 ISCC。可通过上面的 `-Compiler` 指定安装路径。
-内置壁纸均为 Windows x64 原生壁纸包。将 `wallpapers-native/<壁纸 ID>` 整个文件夹交给其他用户，即可通过控制台导入；设置、配色和图像资源随包交付。旧版用户保留同一壁纸 ID 和参数配置。
+公开构建包含 17 款常规壁纸。官方安装包另含 4 款闭源圣诞壁纸，源码仓库不提供这些作品。官方打包时从独立暂存目录加载四款成品及各自的 LICENSE.txt，详情见 [圣诞壁纸许可](CHRISTMAS-LICENSE.txt)。
+
+内置壁纸均为 Windows x64 原生壁纸包。获得再分发授权后，将 `wallpapers-native/<壁纸 ID>` 整个文件夹交给其他用户，即可通过控制台导入；设置、配色和图像资源随包交付。旧版用户保留同一壁纸 ID 和参数配置。
 
 原生壁纸通过 [独立作者工程](examples/native-wallpapers/README.md) 构建并暂存。用 `examples/native-wallpapers/verify-sdk.ps1 -Archive <源码包> -Project <工程名>` 从源码包复建，再核对输出包的 ABI、导出和依赖。播放器构建目录中的 ABI1 参考 DLL 留给兼容测试。第三方 ABI1 和历史格式的作者包继续走原加载路径。
 

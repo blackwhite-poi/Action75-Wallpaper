@@ -443,6 +443,7 @@ struct Manager {
     profile: core::pack_model::Draft,
     profile_save: ProfileSave,
     profile_save_error: Option<String>,
+    profile_preview_error: Option<String>,
     profile_recovery: Option<String>,
     profile_recovery_pending: bool,
     exclusive: exclusive_ui::State,
@@ -720,6 +721,7 @@ impl Manager {
             profile: core::pack_model::Draft::default(),
             profile_save: ProfileSave::Patch,
             profile_save_error: None,
+            profile_preview_error: None,
             profile_recovery: None,
             profile_recovery_pending: false,
             exclusive: exclusive_ui::State::default(),
@@ -835,7 +837,7 @@ impl Manager {
         let selection = self.profile.select(id.clone());
         self.profile_save = ProfileSave::Patch;
         self.pending = None;
-        self.preview_in_flight = false;
+        self.clear_profile_preview();
         // No previous wallpaper is a valid state after a failed first switch.
         // An empty settings lookup would replace the original failure.
         if !activate && id.is_empty() {
@@ -863,17 +865,22 @@ impl Manager {
                 Event::Previewed {
                     id,
                     selection,
+                    edit,
                     error,
                 } => {
-                    if id == self.profile.selected && selection == self.profile.selection {
+                    // A late reply must not unlock a newer request or reintroduce
+                    // an old error after a write, discard or wallpaper change.
+                    if id == self.profile.selected
+                        && selection == self.profile.selection
+                        && self.preview_in_flight
+                        && self.previewed_edit == Some((selection, edit))
+                    {
                         self.preview_in_flight = false;
-                        if let Some(error) = error
-                            && self.previewed_edit == Some((selection, self.profile.edit))
-                            && !(core::profile_revision_conflict(&error)
-                                && (self.pending.is_some() || self.profile.writing()))
-                        {
-                            core::storage::log(&self.root, "ERROR", &error);
-                            self.error = error;
+                        if edit == self.profile.edit {
+                            self.profile_preview_error = error.filter(|message| {
+                                !(core::profile_revision_conflict(message)
+                                    && (self.pending.is_some() || self.profile.writing()))
+                            });
                         }
                     }
                 }
@@ -1090,7 +1097,7 @@ impl Manager {
                             if self.profile.selected == id {
                                 self.profile.select(String::new());
                                 self.pending = None;
-                                self.preview_in_flight = false;
+                                self.clear_profile_preview();
                             }
                         }
                         Err(error) => self.error = error,
@@ -1128,7 +1135,13 @@ impl Manager {
             }
         }
     }
+    fn clear_profile_preview(&mut self) {
+        self.preview_in_flight = false;
+        self.previewed_edit = None;
+        self.profile_preview_error = None;
+    }
     fn changed(&mut self, ctx: &egui::Context, fields: Vec<String>) {
+        self.profile_preview_error = None;
         self.profile.changed(fields);
         self.pending = Some(Instant::now());
         ctx.request_repaint_after(PREVIEW_INTERVAL);
@@ -1140,6 +1153,7 @@ impl Manager {
             .send(Job::PreviewPack {
                 id: self.profile.selected.clone(),
                 selection: self.profile.selection,
+                edit: self.profile.edit,
                 values,
                 revision: self
                     .profile
@@ -1242,6 +1256,7 @@ impl Manager {
             .bundle
             .as_ref()
             .map(|bundle| bundle.revision.clone());
+        self.clear_profile_preview();
         let edit = self.profile.begin_write();
         if self
             .tx
@@ -1268,6 +1283,7 @@ impl Manager {
         self.profile.values = core::pack_model::defaults(&bundle.schema);
         self.pending = None;
         self.profile.changed([]);
+        self.clear_profile_preview();
         let edit = self.profile.begin_write();
         if self
             .tx
@@ -2527,6 +2543,8 @@ impl Manager {
                 let error = [
                     self.error.as_str(),
                     self.connection_error.as_str(),
+                    self.profile_save_error.as_deref().unwrap_or_default(),
+                    self.profile_preview_error.as_deref().unwrap_or_default(),
                     self.status["error"].as_str().unwrap_or_default(),
                     self.status["displayGuardError"]
                         .as_str()
@@ -3278,6 +3296,7 @@ impl eframe::App for Manager {
         if !self.error.is_empty()
             || !self.connection_error.is_empty()
             || playback_notice.is_some()
+            || self.profile_preview_error.is_some()
             || self.legacy_recovery.is_some()
             || self.profile_save_error.is_some()
             || self.profile_recovery.is_some()
@@ -3294,10 +3313,14 @@ impl eframe::App for Manager {
                     } else {
                         &self.error
                     };
-                    if !error.is_empty() {
-                        ui.colored_label(ui.visuals().error_fg_color, error);
-                    } else if let Some(notice) = playback_notice {
-                        ui.colored_label(ui.visuals().error_fg_color, notice);
+                    let notice = (!error.is_empty())
+                        .then_some(error.as_str())
+                        .or(self.profile_preview_error.as_deref())
+                        .or(playback_notice);
+                    if let Some(text) = notice
+                        && self.profile_save_error.as_deref() != Some(text)
+                    {
+                        ui.colored_label(ui.visuals().error_fg_color, text);
                     }
                     if self.legacy_recovery.is_some() {
                         ui.horizontal(|ui| {
@@ -3346,6 +3369,7 @@ impl eframe::App for Manager {
                                 .clicked()
                             {
                                 self.profile_save_error = None;
+                                self.clear_profile_preview();
                                 self.profile.discard();
                                 self.pending = None;
                                 if self.status["running"] == true {
@@ -4298,6 +4322,64 @@ mod manager_tests {
         }
     }
     #[test]
+    fn failed_preview_does_not_duplicate_a_save_error_or_survive_a_successful_retry() {
+        let (mut m, events, _jobs) = fixture();
+        let ctx = egui::Context::default();
+        let selection = m.profile.select("a".into());
+        assert!(m.profile.load("a", selection, bundle("a", 20)));
+        m.profile.values.insert("any".into(), json!(50));
+        m.changed(&ctx, vec!["any".into()]);
+        m.preview_pack(m.profile.patch());
+        let error = "无法在所选屏幕上建立透明桌面窗口。";
+        let failed = || Event::Previewed {
+            id: "a".into(), selection, edit: 1, error: Some(error.into()),
+        };
+        events.send(failed()).unwrap();
+        m.events(&ctx);
+        assert_eq!(m.profile_preview_error.as_deref(), Some(error));
+        assert!(m.error.is_empty());
+        m.write_profile_patch(m.profile.patch());
+        events.send(Event::PackFailed {
+            id: "a".into(), selection, edit: Some(1), error: error.into(),
+        }).unwrap();
+        m.events(&ctx);
+        assert_eq!(m.profile_save_error.as_deref(), Some(error));
+        assert!(m.profile_preview_error.is_none() && m.error.is_empty());
+        m.write_profile_patch(m.profile.patch());
+        events.send(Event::PackSaved {
+            id: "a".into(), selection, edit: 1, bundle: bundle("a", 50),
+        }).unwrap();
+        events.send(failed()).unwrap();
+        m.events(&ctx);
+        assert!(!m.profile.dirty());
+        assert!(m.profile_preview_error.is_none() && m.profile_save_error.is_none());
+        assert!(m.error.is_empty());
+    }
+
+    #[test]
+    fn older_preview_reply_cannot_unlock_a_new_request_or_replace_an_unrelated_error() {
+        let (mut m, events, _jobs) = fixture();
+        let ctx = egui::Context::default();
+        let selection = m.profile.select("a".into());
+        assert!(m.profile.load("a", selection, bundle("a", 20)));
+        m.error = "other operation".into();
+        let reply = |edit, error| Event::Previewed { id: "a".into(), selection, edit, error };
+        for edit in [1, 2] {
+            m.profile.values.insert("any".into(), json!(edit + 20));
+            m.changed(&ctx, vec!["any".into()]);
+            m.preview_pack(m.profile.patch());
+            events.send(reply(1, Some("failed preview".into()))).unwrap();
+            m.events(&ctx);
+            assert_eq!(m.preview_in_flight, edit == 2);
+            assert_eq!(m.profile_preview_error.is_some(), edit == 1);
+        }
+        events.send(reply(2, None)).unwrap();
+        m.events(&ctx);
+        assert!(!m.preview_in_flight && m.profile_preview_error.is_none());
+        assert_eq!(m.error, "other operation");
+    }
+
+    #[test]
     fn preview_coalesces_edits_and_repaints_without_changing_the_save_revision() {
         let (mut m, events, jobs) = fixture();
         let ctx = egui::Context::default();
@@ -4307,9 +4389,10 @@ mod manager_tests {
             m.last_preview = Instant::now() - PREVIEW_INTERVAL;
             m.flush_settings(&ctx);
         };
-        let reply = |error| Event::Previewed {
+        let reply = |edit, error| Event::Previewed {
             id: "a".into(),
             selection,
+            edit,
             error,
         };
         for value in [30, 40, 50] {
@@ -4322,7 +4405,7 @@ mod manager_tests {
             if values["any"] == 30)
         );
         assert!(jobs.try_recv().is_err());
-        events.send(reply(Some("superseded".into()))).unwrap();
+        events.send(reply(1, Some("superseded".into()))).unwrap();
         m.events(&ctx);
         assert!(m.error.is_empty());
         preview_tick(&mut m);
@@ -4330,7 +4413,7 @@ mod manager_tests {
             values, revision: Some(revision), ..
         } if values["any"] == 50 && revision == 20));
 
-        events.send(reply(None)).unwrap();
+        events.send(reply(3, None)).unwrap();
         m.events(&ctx);
         for _ in 0..3 {
             preview_tick(&mut m);
@@ -4365,6 +4448,7 @@ mod manager_tests {
             .send(Event::Previewed {
                 id: "a".into(),
                 selection,
+                edit: 1,
                 error: None,
             })
             .unwrap();
@@ -4379,6 +4463,7 @@ mod manager_tests {
             .send(Event::Previewed {
                 id: "a".into(),
                 selection,
+                edit: 2,
                 error: Some("superseded".into()),
             })
             .unwrap();
@@ -4411,6 +4496,7 @@ mod manager_tests {
             .send(Event::Previewed {
                 id: "a".into(),
                 selection,
+                edit: 1,
                 error: None,
             })
             .unwrap();

@@ -741,7 +741,11 @@ private:
   const Pack *selectedPack() const;
   bool importUpdatePending(const Pack &pack) const;
   bool setDesktopMode(bool transparent,std::string &error);
-  void refreshDesktopLayer();
+  void refreshDesktopLayer(const char *trigger = "shell-event");
+  HWND desktopShell() const;
+  bool shouldShowDesktop() const { return visible_ && outputReady() && !packId_.empty(); }
+  void showDesktopLayer();
+  std::string desktopContext() const;
   void updateVisibility();
   void refreshDisplayGuard();
   void refreshKeyboardTaskbar();
@@ -754,7 +758,7 @@ private:
   const Pack &requirePack(const std::string &id) const;
   void applyProfile(const PackSettingsCandidate &profile, const PackAppearance &appearance);
   void updateProfile(PackSettingsCandidate &profile, const PackAppearance &appearance,
-                     std::optional<bool> persist);
+                     std::optional<bool> persist, const char **stage = nullptr);
   bool sendPluginEvent(uint32_t type, float x = 0, float y = 0, const char *code = "", const char *values = "{}");
   bool pluginPointerEnabled() const;
   void resetPluginPointer(bool cancel = true);
@@ -828,6 +832,7 @@ private:
   std::optional<MissingWallpaper> missingWallpaper_;
   bool pluginRecoveryPending_ = false;
   bool reconnectPending_ = false;
+  std::string deviceRecoveryError_;
   bool pluginPointerDown_ = false, pluginPaused_ = false;
   bool effekseerReady_ = false;
   std::unique_ptr<RawKeyboard> keyboard_;
@@ -842,6 +847,7 @@ private:
   bool sessionLocked_ = false, sessionNotifications_ = false;
   UINT taskbarCreated_ = 0;
   HICON icon_ = nullptr;
+  RECT outputBounds_{};
   bool hasMonitor_ = false, paused_ = false, visible_ = true, dirty_ = true;
   bool persistedPaused_ = false;
   bool exclusiveDisplay_ = false;
@@ -879,6 +885,9 @@ private:
   std::string packId_, monitorDevice_, error_;
   std::optional<std::vector<Monitor>> testMonitors_;
   bool testResizeFailure_ = false;
+  bool testInvalidDesktopSibling_ = false;
+  unsigned testDesktopBindFailures_ = 0;
+  std::string lastDesktopDiagnostic_;
   bool testAttachFailure_ = false;
   std::string storedMonitorDevice_, monitorError_;
   DisplayIdentity monitorIdentity_;
@@ -894,6 +903,9 @@ private:
   std::chrono::steady_clock::time_point lastInput_ = std::chrono::steady_clock::now();
 };
 json Player::status() const {
+  const char *surfaceProblem = desktopActive_ ? desktopLayer_.surfaceProblem(outputBounds_) : nullptr;
+  const bool desktopReady = !desktopActive_ || !shouldShowDesktop() ||
+                            (!surfaceProblem && desktopError_.empty());
   const auto input = keyboard_ ? keyboard_->diagnostics() : RawKeyboard::Diagnostics{};
   const bool gameInputAvailable = InputRelay::helperAvailable();
   const auto guardError = options_.headless ? std::string() : displayGuard_.error();
@@ -947,7 +959,9 @@ json Player::status() const {
       {"mediaBackgroundReady", mediaLayer_ && mediaLayer_->background()!=nullptr},
       {"mediaBackgroundError", mediaError_},
       {"desktopLayerFallback", desktopActive_ && desktopLayer_.fallback()},
-      {"desktopLayerActive", desktopActive_ && IsWindow(desktopLayer_.get())},
+      {"desktopLayerActive", desktopActive_ && desktopLayer_.ownSurface() && desktopReady},
+      {"desktopLayerVisible", desktopActive_ && !surfaceProblem},
+      {"desktopLayerIssue", !desktopReady && surfaceProblem ? surfaceProblem : ""},
       {"presentsCompleted", renderer_.presentsCompleted()},
       {"presentsBusy", renderer_.presentsBusy()},
       {"lastPresentResult", renderer_.lastPresentResult()},
@@ -995,7 +1009,7 @@ json Player::status() const {
       {"calibratedKeys", mapping_.keys.size()},
       {"monitorDevice", monitorDevice_},
       {"monitorConnected", hasMonitor_},
-      {"outputReady", outputReady()},
+      {"outputReady", outputReady() && desktopReady},
       {"monitorError", monitorError_.empty() ? json(nullptr) : json(monitorError_)},
       {"exclusiveDisplay", exclusiveDisplay_},
       {"hideKeyboardTaskbar", hideKeyboardTaskbar_},
@@ -1333,33 +1347,82 @@ static bool usesDesktopAlpha(const std::string &control, const json &values, boo
   return !control.empty() && values.at(control).get<double>() < (d3d12 ? 100. : 1.);
 }
 
+HWND Player::desktopShell() const {
+  const auto progman = FindWindowW(L"Progman", nullptr);
+  // Tests construct the shell on a private desktop and must never ask Explorer to change it.
+  if (!options_.headless) {
+    const auto shell = GetShellWindow();
+    if (!shell || shellWindowPid(progman) != shellWindowPid(shell)) return nullptr;
+  }
+  return progman;
+}
+
+std::string Player::desktopContext() const {
+  return " pid=" + std::to_string(GetCurrentProcessId()) + " pack=" + (packId_.empty() ? "-" : packId_) +
+         " output=" + desktopRect(outputBounds_) + " dpi=" + std::to_string(GetDpiForWindow(window_)) +
+         " renderer=" + (!renderer_.hasRenderTarget() ? "idle" : (renderer_.dx12() ? "dx12" : "dx11")) +
+         " elevated=" + std::to_string(processElevated()) + " locked=" + std::to_string(sessionLocked_) +
+         " connected=" + std::to_string(hasMonitor_) + " paused=" + std::to_string(paused_) +
+         " media=" + std::to_string(mediaLayer_ != nullptr);
+}
+
 bool Player::setDesktopMode(bool transparent,std::string &error) {
   if (options_.importTrial || !usesOutputWindow()) return true;
   auto *output=renderer_.dx12();
   if (transparent) {
     if (!hasMonitor_ || (output ? !output->composes() : !renderer_.device())) {
       error="当前输出不支持桌面透明显示，请连接键盘副屏并启用支持桌面合成的渲染模式。";
+      diagnostics_.write("WARN", "desktop-layer unavailable reason=" +
+          std::string(!hasMonitor_ ? "no-output" : "no-composition") + desktopContext());
       return false;
     }
-    HWND progman=FindWindowW(L"Progman",nullptr);
-    // Test windows exist only on a private desktop. Never request Explorer there.
-    if (!options_.headless && (!GetShellWindow() ||
-        shellWindowPid(progman)!=shellWindowPid(GetShellWindow()))) progman=nullptr;
-    if (!desktopLayer_.place(window_,progman,!options_.headless,error,
-                             [&](HWND target) {
-                               return output ? output->retargetComposition(target, error)
-                                             : renderer_.retargetDesktop11(target, error);
-                             })) {
+    const auto start = GetTickCount64();
+    const auto progman = desktopShell();
+    const bool placed = desktopLayer_.place(
+        window_, outputBounds_, progman, !options_.headless, error,
+        [&](HWND target, std::string &bindError) {
+          if (options_.headless && testDesktopBindFailures_) {
+            --testDesktopBindFailures_;
+            bindError = "injected-composition-failure";
+            return false;
+          }
+          return output ? output->retargetComposition(target, bindError)
+                        : renderer_.retargetDesktop11(target, bindError);
+        }, testInvalidDesktopSibling_);
+    std::string reason = desktopLayer_.diagnostic();
+    if (!placed && reason.empty()) reason = error;
+    const auto elapsed = GetTickCount64() - start;
+    const auto state = !placed ? "failed" : (desktopLayer_.fallback() ? "fallback" : "attached");
+    const auto key = std::string(state) + " " + reason + " " + desktopRect(outputBounds_);
+    if (placed && !desktopLayer_.fallback() && elapsed < 250) {
+      lastDesktopDiagnostic_.clear();
+    } else if (lastDesktopDiagnostic_ != key) {
+      diagnostics_.write(placed ? "WARN" : "ERROR",
+                         std::string("desktop-layer ") + state + " elapsed_ms=" + std::to_string(elapsed) +
+                         (reason.empty() ? "" : " reason=" + reason) +
+                         desktopContext() + desktopLayer_.describe());
+      lastDesktopDiagnostic_ = key;
+    }
+    if (!placed) {
       if (!desktopActive_) desktopLayer_.reset();
+      if (!desktopLayer_.diagnostic().empty())
+        error = "无法在所选屏幕上建立透明窗口，请稍后重试。";
       return false;
     }
   } else if (desktopActive_) {
-    if (output && output->composes() && !output->retargetComposition(window_,error)) return false;
+    if (output && output->composes() && !output->retargetComposition(window_,error)) {
+      diagnostics_.write("ERROR", "desktop-layer restore-opaque failed reason=" + error +
+                         desktopContext() + desktopLayer_.describe());
+      return false;
+    }
     renderer_.clearDesktop11();
     desktopLayer_.reset();
+    lastDesktopDiagnostic_.clear();
   }
-  if (!desktopError_.empty() && error_==desktopError_) error_.clear();
-  desktopError_.clear();
+  if (!transparent || !shouldShowDesktop()) {
+    if (!desktopError_.empty() && error_==desktopError_) error_.clear();
+    desktopError_.clear();
+  }
   desktopActive_=transparent;
   return true;
 }
@@ -1483,9 +1546,36 @@ void Player::syncMedia() {
   }
 }
 
-void Player::refreshDesktopLayer() {
+void Player::showDesktopLayer() {
+  std::string failure;
+  const bool show = shouldShowDesktop();
+  if (desktopLayer_.show(show, &failure)) {
+    if (show) {
+      const auto problem = desktopLayer_.surfaceProblem(outputBounds_);
+      if (problem) failure = problem;
+    }
+    if (failure.empty()) {
+      if (show && !desktopError_.empty()) {
+        diagnostics_.write("INFO", "desktop-visibility recovered" + desktopContext() + desktopLayer_.describe());
+        if (error_ == desktopError_) error_.clear();
+        desktopError_.clear();
+      }
+      return;
+    }
+  }
+  const std::string message = "透明窗口显示异常，请稍后重试。";
+  if (desktopError_ != message)
+    diagnostics_.write("WARN", "desktop-visibility reason=" + failure + desktopContext() + desktopLayer_.describe());
+  if (show) error_ = desktopError_ = message;
+}
+
+void Player::refreshDesktopLayer(const char *trigger) {
   if (!desktopActive_ || !hasMonitor_ || sessionLocked_) return;
   const auto previous = desktopLayer_.get();
+  const auto problem = desktopLayer_.refreshReason(outputBounds_, shouldShowDesktop());
+  const bool logRepair = problem && desktopError_.empty() &&
+      std::string_view(problem) != "retry-child" && std::string_view(problem) != "order-changed";
+  const auto before = logRepair ? desktopLayer_.describe() : std::string();
   std::string failure;
   if (!setDesktopMode(true,failure)) {
     error_=desktopError_=failure;
@@ -1495,11 +1585,15 @@ void Player::refreshDesktopLayer() {
     return;
   }
   if (previous != desktopLayer_.get()) syncMedia();
-  desktopLayer_.show(visible_ && outputReady() && !packId_.empty());
+  showDesktopLayer();
+  if (logRepair)
+    diagnostics_.write(desktopError_.empty() ? "INFO" : "WARN",
+                       std::string("desktop-repair trigger=") + trigger + " reason=" + problem +
+                       desktopContext() + " before" + before + " after" + desktopLayer_.describe());
 }
 
 void Player::updateProfile(PackSettingsCandidate &profile, const PackAppearance &appearance,
-                           std::optional<bool> persist) {
+                           std::optional<bool> persist, const char **stage) {
   const bool active = profile.id == packId_;
   if (active && pluginRecoveryPending_)
     throw std::runtime_error(error_);
@@ -1508,24 +1602,42 @@ void Player::updateProfile(PackSettingsCandidate &profile, const PackAppearance 
   const bool changeDesktop=active && !graphicsSuspended_ && !reconnectPending_ && !activeDesktopControl_.empty() &&
       wasDesktop!=usesDesktopAlpha(activeDesktopControl_, profile.values, renderer_.dx12() != nullptr);
   std::string failure;
+  if (stage) *stage = "desktop";
   if (changeDesktop && !setDesktopMode(!wasDesktop,failure))
     throw std::runtime_error(failure);
   try {
+    // A valid HWND is insufficient. Check the output before accepting a
+    // transparent edit, while we can still restore the previous settings.
+    if (active && desktopActive_ && shouldShowDesktop()) {
+      if (changeDesktop)
+        showDesktopLayer();
+      else if (!desktopError_.empty() || desktopLayer_.surfaceProblem(outputBounds_))
+        refreshDesktopLayer("profile");
+      if (!desktopError_.empty()) throw std::runtime_error(desktopError_);
+    }
+    if (stage) *stage = "plugin";
     if (notify && !sendPluginEvent(A75_SETTINGS, 0, 0, "", profile.values.dump().c_str()))
       throw std::runtime_error(error_);
     if (persist.has_value()) {
+      if (stage) *stage = "commit";
       settings_.commit(profile, *persist);
       profile.stored = *persist;
     }
   } catch (...) {
     if (changeDesktop) {
-      if (!setDesktopMode(wasDesktop,failure)) error_=failure;
+      if (!setDesktopMode(wasDesktop,failure)) {
+        error_=failure;
+        diagnostics_.write("ERROR", "desktop-rollback failed reason=" + failure + desktopContext());
+      } else {
+        diagnostics_.write("INFO", "desktop-rollback restored" + desktopContext());
+      }
       updateVisibility();
     }
     if (notify && scene_.plugin)
       sendPluginEvent(A75_SETTINGS, 0, 0, "", activeProfile_->values.dump().c_str());
     throw;
   }
+  if (stage) *stage = "apply";
   if (changeDesktop && usesOutputWindow()) updateVisibility();
   if (active && (!activeProfile_ || activeProfile_->revision != profile.revision ||
                  activeProfile_->values != profile.values))
@@ -1591,6 +1703,7 @@ void Player::chooseMonitor(bool persistBinding, const std::vector<Monitor> &list
     resetPluginPointer();
   }
   hasMonitor_ = chosen != nullptr;
+  outputBounds_ = chosen ? chosen->bounds : RECT{};
   monitorDevice_.clear();
   monitorError_.clear();
   if (chosen)
@@ -1675,7 +1788,7 @@ void Player::chooseMonitor(bool persistBinding, const std::vector<Monitor> &list
     graphicsSuspended_ = false;
   dirty_ = true;
   updateVisibility();
-  refreshDesktopLayer();
+  refreshDesktopLayer("topology");
 }
 void Player::updateVisibility() {
   const bool suspended = paused_ || !visible_ || (!outputReady() && !offscreenOnly());
@@ -1688,7 +1801,7 @@ void Player::updateVisibility() {
   }
   if (!pluginPointerEnabled())
     resetPluginPointer();
-  if (desktopActive_) desktopLayer_.show(visible_ && outputReady() && !packId_.empty());
+  if (desktopActive_) showDesktopLayer();
   if (window_ && options_.testWindow != TestWindow::None) {
     const bool showing = !desktopActive_ && visible_ && outputReady() && !packId_.empty();
     if (showing != (IsWindowVisible(window_) != FALSE))
@@ -2129,6 +2242,10 @@ void Player::finishSelection() {
           retryPreview = true;
         } else if (activatePrepared(pack, prepared, error, true)) {
           selectionResult_["state"] = "ready";
+          // DX12 finishes restoring asynchronously. Keep any newer, unrelated error.
+          if (!deviceRecoveryError_.empty() && error_ == deviceRecoveryError_)
+            error_.clear();
+          deviceRecoveryError_.clear();
           lastFrame_ = FramePacer::Clock::now();
           pacer_.reset();
           const int keyHandle = request.firstDown ? handleKey(*request.firstDown) : -1;
@@ -2258,6 +2375,7 @@ bool Player::activatePrepared(const Pack &pack, PreparedWallpaper &prepared, std
 void Player::saveSelection() {
   preservedPackId_.clear();
   missingWallpaper_.reset();
+  deviceRecoveryError_.clear();
   error_.clear();
   try {
     saveSettings();
@@ -2866,6 +2984,10 @@ int Player::trigger(float x, float y, const std::string &code) {
   return handle;
 }
 json Player::dispatch(const json &request) {
+  const auto start = GetTickCount64();
+  const char *stage = nullptr;
+  std::string profileLog;
+  std::optional<double> requestedOpacity;
   try {
     std::string action = request.at("action").get<std::string>();
     if (preview_ && action != "status" && action != "selectPack" &&
@@ -2930,12 +3052,16 @@ json Player::dispatch(const json &request) {
       // The optional key is delivered before the main loop can retry recovery.
       const auto name = wide(request.at("device").get<std::string>());
       const auto width = request.value("width", 1920L), height = request.value("height", 720L);
-      if (width < 1 || width > 4096 || height < 1 || height > 2160)
+      const auto x = request.value("x", 0L), y = request.value("y", 0L);
+      if (width < 1 || width > 4096 || height < 1 || height > 4096 ||
+          width * height > 4096 * 2160 || x < -32768 || x > 32767 || y < -32768 || y > 32767)
         throw std::runtime_error("Invalid diagnostic monitor size");
+      testInvalidDesktopSibling_ = request.value("invalidDesktopSibling", false);
+      testDesktopBindFailures_ = request.value("failDesktopBindings", 0u);
       testResizeFailure_ = request.value("failResizeOnce", false);
       testMonitors_.emplace();
       if (!name.empty()) {
-        const RECT bounds{0, 0, width, height};
+        const RECT bounds{x, y, x + width, y + height};
         testMonitors_->push_back({name, bounds, bounds, false, {name, L"test-keyboard"}});
       }
       chooseMonitor(true);
@@ -2993,13 +3119,18 @@ json Player::dispatch(const json &request) {
       result = protectedImportRevisions(request.at("id").get<std::string>());
     } else if (action == "getPackSettings" || action == "setPackSettings" ||
                action == "resetPackSettings" || action == "previewPackSettings") {
+      profileLog = "profile action=" + action;
+      stage = "lookup";
       const auto id = request.at("id").get<std::string>();
       const auto &pack = requirePack(id);
+      profileLog += " target=" + id;
+      stage = "prepare";
       std::optional<std::uint64_t> expected;
       if (request.contains("expectedRevision")) {
         if (!request["expectedRevision"].is_number_integer() || request["expectedRevision"] < 1)
           throw std::runtime_error("Expected settings revision must be a positive integer");
         expected = request["expectedRevision"].get<std::uint64_t>();
+        profileLog += " expected=" + std::to_string(*expected);
       }
       auto candidate = action == "getPackSettings"
                            ? settings_.current(id)
@@ -3007,6 +3138,13 @@ json Player::dispatch(const json &request) {
                                                action == "resetPackSettings" ? json::object()
                                                                              : request.at("values"),
                                                expected, action == "resetPackSettings");
+      profileLog += " revision=" + std::to_string(candidate.revision);
+      stage = "validate";
+      if (!pack.desktopOpacityControl.empty()) {
+        const auto value = candidate.values.find(pack.desktopOpacityControl);
+        if (value != candidate.values.end() && value->is_number())
+          requestedOpacity = value->get<double>() * (pack.usesD3D12 ? 1.0 : 100.0);
+      }
       const auto appearance = settings_.evaluate(candidate);
       validateEffectSettings(importUpdatePending(pack) ? *activeImportedPack_ : pack, appearance);
       if (id == packId_ && !graphicsSuspended_) {
@@ -3020,7 +3158,8 @@ json Player::dispatch(const json &request) {
       // A preview never commits the candidate. Only opt-in clients that already
       // have the schema can skip the full bundle and its size check.
       const bool compact = action == "previewPackSettings" && request.value("compactReply", false);
-      updateProfile(candidate, appearance, write ? std::optional<bool>(true) : std::nullopt);
+      updateProfile(candidate, appearance, write ? std::optional<bool>(true) : std::nullopt, &stage);
+      stage = "reply";
       if (preview_ && id == packId_ && !preview_->ready) {
         preview_->ready = true;
         dirty_ = true;
@@ -3290,7 +3429,18 @@ json Player::dispatch(const json &request) {
       throw std::runtime_error("Unknown player action");
     return {{"ok", true}, {"result", result}};
   } catch (const std::exception &e) {
-    diagnostics_.write("ERROR", e.what());
+    if (stage) {
+      profileLog += " stage=" + std::string(stage) + " result=failed elapsed_ms=" +
+                    std::to_string(GetTickCount64() - start);
+      if (requestedOpacity)
+        profileLog += " requestedOpacityPct=" + std::to_string(*requestedOpacity);
+      profileLog += " transparent=" + std::to_string(desktopActive_) +
+                    " fallback=" + std::to_string(desktopLayer_.fallback()) + desktopContext();
+      if (std::string_view(stage) == "desktop")
+        profileLog += desktopLayer_.describe() + " detail=" + desktopLayer_.diagnostic();
+      profileLog += " reason=";
+    }
+    diagnostics_.write("ERROR", profileLog + e.what());
     return {{"ok", false}, {"error", e.what()}};
   }
 }
@@ -3616,7 +3766,9 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   case WM_TIMER:
     if (w == MediaPollTimer) {
-      if (desktopLayer_.needsRefresh()) refreshDesktopLayer();
+      if (desktopActive_ && hasMonitor_ && !sessionLocked_ &&
+          desktopLayer_.refreshReason(outputBounds_, shouldShowDesktop()))
+        refreshDesktopLayer("timer");
       syncMedia();
       return 0;
     }
@@ -3768,6 +3920,7 @@ void Player::scheduleDeviceRecovery(const std::string &error) {
     return;
   deviceRetryAt_ = FramePacer::Clock::now();
   error_ = error.empty() ? "Graphics device was lost" : error;
+  deviceRecoveryError_ = error_;
   diagnostics_.write("WARN", error_);
 }
 
@@ -3816,12 +3969,14 @@ void Player::recoverGraphics() {
       startReconnect();
       return;
     }
+    deviceRecoveryError_.clear();
     diagnostics_.write(error.empty() ? "INFO" : "WARN",
                        error.empty() ? "Graphics device restored" : error);
   } else {
     if (graphicsSuspended_)
       releaseGraphics();
     deviceRetryAt_ = FramePacer::Clock::now() + std::chrono::seconds(1);
+    deviceRecoveryError_ = error;
     if (error != error_)
       diagnostics_.write("WARN", error);
   }

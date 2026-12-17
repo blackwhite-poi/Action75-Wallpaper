@@ -19,6 +19,66 @@ sibling = win.api(win.USER,"GetWindow",W.HWND,W.HWND,W.UINT)
 get_prop = win.api(win.USER,"GetPropW",W.HANDLE,W.HWND,W.LPCWSTR)
 bounds = win.api(win.USER,"GetWindowRect",W.BOOL,W.HWND,C.POINTER(W.RECT))
 show_window = win.api(win.USER,"ShowWindowAsync",W.BOOL,W.HWND,C.c_int)
+show_sync = win.api(win.USER,"ShowWindow",W.BOOL,W.HWND,C.c_int)
+iconic = win.api(win.USER,"IsIconic",W.BOOL,W.HWND)
+move = win.api(win.USER,"SetWindowPos",W.BOOL,W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT)
+dpi_context = win.api(win.USER,"GetWindowDpiAwarenessContext",W.HANDLE,W.HWND)
+awareness = win.api(win.USER,"GetAwarenessFromDpiAwarenessContext",C.c_int,W.HANDLE)
+
+def rect(h):
+    r=W.RECT()
+    win.checked(bounds(h,C.byref(r)))
+    return r.left,r.top,r.right,r.bottom
+
+def displayed(h,host):
+    return win.visible(h) and not iconic(h) and rect(h)==rect(host)
+
+def check_shell_variant(layout,call,top,child,host,progman,background,pack_id,control):
+    """Use the manager's preview and commit sequence on a private Explorer layout."""
+    shell_dpi={"unaware":0,"system-aware":1}.get(layout,2)
+    assert awareness(dpi_context(progman))==shell_dpi
+    if layout in ("hidden-worker","clipped-worker"):
+        workers=top("WorkerW")
+        stale=next(h for h in workers if win.text_of(win.window_title,h)=="stale")
+        assert workers.index(stale)<workers.index(background)
+        assert bool(win.visible(stale))==(layout=="clipped-worker")
+        if layout=="clipped-worker":
+            assert rect(stale)[2]<rect(host)[2]
+    if layout=="race":
+        assert get_prop(progman,"Action75IconReplacements")==1
+        assert move(background,None,-1440,-900,5280,3000,0x14)
+
+    def adjust(fallback):
+        revision=call("getPackSettings",id=pack_id)["revision"]
+        worker=call("status")["nativeWorkerPid"]
+        for save,value in ((False,98),(False,50),(False,0),(True,0),(True,50),(True,100)):
+            call("setPackSettings" if save else "previewPackSettings",id=pack_id,
+                 values={control:value},expectedRevision=revision,compactReply=True)
+            status=call("status")
+            assert status["outputReady"] and not status["error"],status
+            assert status["nativeWorkerPid"]==worker and awareness(dpi_context(host))==2
+            popup=top("Action75DesktopSurface")
+            attached=child(background,"Action75DesktopSurface")
+            assert len(popup)+len(attached)==int(value<100),(layout,value,status)
+            assert bool(win.visible(host))==(value==100)
+            if value<100:
+                assert bool(popup)==fallback==status["desktopLayerFallback"],status
+                assert displayed((popup+attached)[0],host)
+            if save:
+                saved=call("getPackSettings",id=pack_id)
+                assert saved["values"][control]==value,saved
+                revision=saved["revision"]
+
+    adjust(shell_dpi!=2)
+    if layout=="race":
+        for x,y,width,height in ((-1440,-900,1440,2560),(1440,-720,1920,720)):
+            call("testMonitor",device="A",x=x,y=y,width=width,height=height)
+            assert rect(host)==(x,y,x+width,y+height)
+            adjust(False)
+        assert move(background,None,0,0,3200,1800,0x14)
+        adjust(True)
+        # The control child notified Explorer. No player child should have done so.
+        assert get_prop(progman,"Action75IconReplacements")==1
 
 @contextmanager
 def process(args, root, desktop):
@@ -32,7 +92,7 @@ def process(args, root, desktop):
         win.close(proc.thread)
         win.close(proc.handle)
 
-def exercise(root, layout, presentation, pack_id="tidal-signal", control="desktop", opaque=100):
+def exercise(root, layout, presentation, pack_id="tidal-signal", control="desktop", opaque=100, rollback_target=None):
     name="Action75MemQA-"+uuid.uuid4().hex
     desktop=win.checked(win.create_desktop(name,None,None,0,0x1ff,None))
     try:
@@ -43,7 +103,8 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
             def child(h,cls):
                 return win.matching_windows(win.enum_children,h,lambda w:win.text_of(win.window_class,w)==cls)
             progman=win.wait_for(lambda:top("Progman"),"fixture desktop")[0]
-            parent_window=progman if layout=="modern" else win.wait_for(
+            classic=layout in ("classic","hidden-worker","clipped-worker")
+            parent_window=progman if not classic else win.wait_for(
                 lambda:[h for h in top("WorkerW") if win.text_of(win.window_title,h)=="background"],"fixture worker")[0]
             token=uuid.uuid4().hex
             state=root/token
@@ -74,6 +135,11 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                 assert worker and not active["desktopLayerActive"],active
                 host=top("Action75NativeWindow")[0]
                 assert win.visible(host)
+                if layout not in ("classic","modern"):
+                    check_shell_variant(layout,call,top,child,host,progman,parent_window,pack_id,control)
+                    call("stop")
+                    assert win.wait(player.handle,5000)==0
+                    return
                 def keyboard_bar():
                     return next(h for h in top("Shell_SecondaryTrayWnd")
                                 if win.text_of(win.window_title,h)=="keyboard bar")
@@ -95,6 +161,9 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                 check_taskbars(True)
                 def opacity(value,fail=False):
                     return call("setPackSettings",fail=fail,id=pack_id,values={control:value})
+                def assert_hidden():
+                    surfaces=top("Action75DesktopSurface")+child(parent_window,"Action75DesktopSurface")
+                    assert not win.visible(host) and not any(map(win.visible,surfaces)),surfaces
                 def check_session_lock(surface):
                     win.post(host,0x02B1,7,0)  # WM_WTSSESSION_CHANGE / WTS_SESSION_LOCK
                     win.wait_for(lambda:not call("status")["outputReady"],"locked output")
@@ -103,18 +172,63 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     # Display changes while locked must not re-show either window.
                     locked=call("testMonitor",device="A",width=640,height=360,firstKey=True)
                     assert not locked["outputReady"] and locked["keyHandle"]<0
-                    assert not win.visible(host) and not win.visible(surface)
+                    if surface!=host:
+                        # A visibility repair tick must not expose a locked user's desktop.
+                        time.sleep(.6)
+                    assert_hidden()
                     win.post(host,0x02B1,8,0)  # WTS_SESSION_UNLOCK
                     ready=win.wait_for(lambda:win.visible(surface) and call("status"),"unlocked output")
                     assert ready["outputReady"] and ready["nativeWorkerPid"]==worker,ready
                     check_taskbars(True)
+                def check_recovered_output():
+                    # The DX11 switch and the immediate DX12 rollback both need
+                    # Explorer. Restore it in time for the asynchronous DX12 retry.
+                    opacity(opaque / 2)
+                    call("setPackSettings",id=rollback_target,values={"backgroundOpacity":0.5})
+                    win.checked(show_window(parent_window,0))
+                    win.wait_for(lambda:not win.visible(parent_window),"temporary shell loss")
+                    try:
+                        failure=call("selectPack",id=rollback_target,fail=True)
+                    finally:
+                        win.checked(show_window(parent_window,4))
+                    assert "Could not restore previous output" in failure["error"],failure
+                    def recovered():
+                        status=call("status")
+                        return (status["outputReady"] and not status["restoringWallpaper"] and
+                                status["desktopLayerActive"] and status)
+                    status=win.wait_for(recovered,"DX12 output recovery after failed rollback")
+                    assert status["packId"]==pack_id and status["nativeWorkerPid"]!=worker,status
+                    assert not status["error"],status["error"]
+                    assert call("getPackSettings",id=pack_id)["values"][control]==opaque/2
                 check_session_lock(host)
+                if rollback_target:
+                    check_recovered_output()
+                    call("stop")
+                    assert win.wait(player.handle,5000)==0
+                    check_taskbars(False)
+                    return
                 if presentation=="shared":
                     opacity(opaque/2,True)
                     assert call("getPackSettings",id=pack_id)["values"][control]==opaque
                     assert win.visible(host) and call("status")["nativeWorkerPid"]==worker
                 else:
                     if layout == "modern":
+                        # Fail a child bind, then fail both routes. A failed
+                        # preview/save cannot replace the worker or profile.
+                        original=call("getPackSettings",id=pack_id)
+                        for action in ("previewPackSettings","setPackSettings"):
+                            call("testMonitor",device="A",width=640,height=360,failDesktopBindings=2)
+                            failed=call(action,fail=True,id=pack_id,values={control:opaque/2},
+                                        expectedRevision=original["revision"])
+                            assert "无法在所选屏幕上建立透明窗口" in failed["error"],failed
+                            assert not top("Action75DesktopSurface") and not child(parent_window,"Action75DesktopSurface")
+                            assert win.visible(host) and call("status")["nativeWorkerPid"]==worker
+                            assert call("getPackSettings",id=pack_id)==original
+                        call("testMonitor",device="A",width=640,height=360,failDesktopBindings=1)
+                        opacity(opaque/2)
+                        status=call("status")
+                        assert status["desktopLayerFallback"] and status["outputReady"] and not status["error"],status
+                        opacity(opaque)
                         # An old per-wallpaper binding must never become a global default.
                         config = root / "data/interactive-backgrounds.json"
                         config.write_text(json.dumps({pack_id: "test-underlay"}))
@@ -183,8 +297,15 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                                 assert sibling(layers[0],3)==child(progman,"SHELLDLL_DefView")[0]
                             a,b=W.RECT(),W.RECT()
                             assert bounds(host,C.byref(a)) and bounds(layers[0],C.byref(b)) and bytes(a)==bytes(b)
+                    # External changes to the child do not resize its parent or change settings.
+                    surface=child(parent_window,"Action75DesktopSurface")[0]
+                    show_sync(surface,0)  # SW_HIDE
+                    assert not win.visible(surface)
+                    win.wait_for(lambda:displayed(surface,host),"hidden child recovery")
+                    assert move(surface,None,60,60,320,120,0x14)
+                    assert rect(surface)!=rect(host)
+                    win.wait_for(lambda:displayed(surface,host),"displaced child recovery")
                     # A stale Explorer desktop can be smaller than the selected output.
-                    move=win.api(win.USER,"SetWindowPos",W.BOOL,W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT)
                     assert move(parent_window,None,-100,-50,320,1800,0x14)
                     win.wait_for(lambda:call("status")["desktopLayerFallback"],"clipped shell fallback")
                     for value in (opaque,0,opaque*0.7):
@@ -200,12 +321,35 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                             assert len(surfaces)==1 and win.visible(surfaces[0]) and not win.visible(host)
                             assert sibling(surfaces[0],2)==parent_window  # GW_HWNDNEXT
                             assert bounds(host,C.byref(a)) and bounds(surfaces[0],C.byref(b)) and bytes(a)==bytes(b)
+                    popup=top("Action75DesktopSurface")[0]
+                    show_sync(popup,6)  # SW_MINIMIZE leaves WS_VISIBLE set.
+                    assert iconic(popup)
+                    win.wait_for(lambda:displayed(popup,host),"minimized popup recovery")
+                    assert sibling(popup,2)==parent_window
+                    check_session_lock(popup)
                     assert move(parent_window,None,-100,-50,3200,1800,0x14)
                     # No settings change or user action should be needed to reattach.
                     win.wait_for(lambda:not call("status")["desktopLayerFallback"],"return to Explorer")
                     assert not top("Action75DesktopSurface")
                     assert call("status")["mediaBackgroundReady"]
+                    # Even with full coverage, Explorer may invalidate the insertion
+                    # sibling between enumeration and SetWindowPos.
+                    opacity(opaque)
+                    call("testMonitor",device="A",width=640,height=360,invalidDesktopSibling=True)
+                    opacity(0)
+                    status=call("status")
+                    assert status["desktopLayerFallback"] and status["mediaBackgroundReady"],status
+                    assert status["nativeWorkerPid"]==worker and not win.visible(host)
+                    surfaces=top("Action75DesktopSurface")
+                    assert len(surfaces)==1 and win.visible(surfaces[0])
+                    assert not child(parent_window,"Action75DesktopSurface")
+                    assert call("getPackSettings",id=pack_id)["values"][control]==0
+                    opacity(opaque*0.7)
+                    call("testMonitor",device="A",width=640,height=360)
+                    win.wait_for(lambda:not call("status")["desktopLayerFallback"],"retry after invalid sibling")
+                    assert not top("Action75DesktopSurface") and call("status")["mediaBackgroundReady"]
                     old_layer=child(parent_window,"Action75DesktopSurface")[0]
+                    assert win.visible(old_layer) and not win.visible(host)
                     check_session_lock(old_layer)
                     with process([fixture,"foreign"],root,name):
                         win.wait_for(lambda:any(get_prop(w,"Action75ReorderComplete") for w in child(parent_window,"Static")),
@@ -221,6 +365,7 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     check_taskbars(True)
                     call("testMonitor",device="")
                     win.wait_for(lambda:call("status")["graphicsSuspended"],"detached graphics release")
+                    assert_hidden()
                     restored=call("testMonitor",device="A",width=640,height=360,firstKey=True)
                     assert restored["nativeWorkerPid"]!=worker and restored["keyHandle"]>0 and restored["desktopLayerActive"],restored
                     saved=call("getPackSettings",id=pack_id)["values"][control]
@@ -286,7 +431,27 @@ with tempfile.TemporaryDirectory(prefix="a75-desktop-qa-") as temp:
         else:
             assert not fixture_stages(), "A previous fixture's worker directory was not reclaimed"
         print(layout,presentation,"passed",flush=True)
+    with win.per_monitor_coordinates():
+        for layout in ("race","unaware","system-aware","hidden-worker","clipped-worker"):
+            exercise(root,layout,"native")
+            print(layout,"preview and save passed",flush=True)
     legacy="patatap-custom-7535a978"
     shutil.copytree(repo/"wallpapers-native"/legacy, root/"wallpapers-native"/legacy)
     exercise(root,"modern","native",legacy,"backgroundOpacity",1)
     print("modern D3D11 wallpaper passed",flush=True)
+    exercise(root,"modern","native",rollback_target=legacy)
+    print("DX12 output recovery clears its stale error",flush=True)
+    log=(root/"logs/player.log").read_text(encoding="utf8")
+    for marker in ("desktop-layer fallback","SetWindowPos.child win32=",
+                   "bind.child injected-composition-failure","bind.popup injected-composition-failure"):
+        assert marker in log,marker
+    # Both preview and save failures must be diagnosable automatically.
+    for action in ("previewPackSettings","setPackSettings"):
+        failures=[line for line in log.splitlines() if "profile action="+action+" " in line and
+                  "injected-composition-failure" in line]
+        assert failures,action
+        for line in failures:
+            for detail in ("stage=desktop result=failed","requestedOpacityPct=50.",
+                           "output=0,0,640,360","renderer=dx","shellRect=","elapsed_ms="):
+                assert detail in line,line
+    assert not any("profile action=" in line and "result=ok" in line for line in log.splitlines())

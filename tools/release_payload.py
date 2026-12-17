@@ -32,8 +32,18 @@ def version(root=ROOT):
     return tomllib.loads(cargo)["package"]["version"]
 
 
-def inventory(root=ROOT):
-    return json.loads((root / "tools/release-assets.json").read_text(encoding="utf-8"))
+def inventory(root=ROOT, *, wallpapers=None):
+    assets = json.loads((root / "tools/release-assets.json").read_text(encoding="utf-8"))
+    # Only an explicitly staged distribution may include the closed-source collection.
+    ids = assets.get("christmasPacks", [])
+    if wallpapers is not None and any((wallpapers / name).exists() for name in ids):
+        for name in ids:
+            if not re.fullmatch(r"[a-z0-9-]+", name) or name in assets["wallpapers"]:
+                raise ValueError(f"Invalid Christmas pack ID: {name}")
+            if (wallpapers / name / "LICENSE.txt").read_bytes() != (root / "CHRISTMAS-LICENSE.txt").read_bytes():
+                raise ValueError(f"Missing or incorrect wallpaper license: {name}")
+            assets["wallpapers"][name] = assets["christmasFiles"]
+    return assets
 
 
 def wallpaper_abi(assets, pack_id):
@@ -70,7 +80,7 @@ def release_asset(root, relative, wallpapers=None):
 def release_files(root=ROOT, *, include_external=True, wallpapers=None):
     root = root.resolve()
     wallpapers = wallpapers.resolve(strict=True) if wallpapers is not None else None
-    included = inventory(root)
+    included = inventory(root, wallpapers=wallpapers if include_external else None)
     files = [Path(name) for name in included["files"]]
     for pack_id in included["wallpapers"]:
         directory = Path("wallpapers-native") / pack_id
@@ -141,7 +151,7 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
             check=True,
         )
         pack_entries = workspace / "wallpaper-files.iss"
-        write_pack_entries(root, pack_entries)
+        write_pack_entries(root, pack_entries, wallpapers=wallpapers)
         definitions = [f"/DAppVersion={app_version}", f"/DPayloadDir={payload}",
                        f"/DPackEntries={pack_entries}"]
         if qa_id is not None:
@@ -155,9 +165,9 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
     return output
 
 
-def write_pack_entries(root, path):
+def write_pack_entries(root, path, *, wallpapers=None):
     lines = []
-    for pack_id in sorted(inventory(root)["wallpapers"]):
+    for pack_id in sorted(inventory(root, wallpapers=wallpapers)["wallpapers"]):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", pack_id):
             raise ValueError(f"Invalid wallpaper ID: {pack_id}")
         directory = rf"wallpapers-native\{pack_id}"

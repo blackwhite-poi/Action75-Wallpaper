@@ -277,6 +277,7 @@ pub enum Job {
     PreviewPack {
         id: String,
         selection: u64,
+        edit: u64,
         values: Map<String, Value>,
         revision: Option<Value>,
     },
@@ -335,6 +336,7 @@ pub enum Event {
     Previewed {
         id: String,
         selection: u64,
+        edit: u64,
         error: Option<String>,
     },
     ExclusiveAck {
@@ -642,6 +644,7 @@ pub fn worker(
                 Job::PreviewPack {
                     id,
                     selection,
+                    edit,
                     values,
                     revision,
                 } => {
@@ -649,6 +652,7 @@ pub fn worker(
                     Ok(Event::Previewed {
                         id,
                         selection,
+                        edit,
                         error,
                     })
                 }
@@ -741,6 +745,20 @@ pub fn worker(
                 storage::log(&root, "ERROR", error);
             }
             if let Ok(event) = &event {
+                // Correlate preview and save errors without copying profile values or
+                // arbitrary pack/IPC error strings into the manager log.
+                let failure = match event {
+                    Event::Previewed { selection, edit, error: Some(_), .. } =>
+                        Some(("preview", selection, edit)),
+                    Event::PackFailed { selection, edit: Some(edit), .. } =>
+                        Some(("write", selection, edit)),
+                    _ => None,
+                };
+                if let Some((stage, selection, edit)) = failure {
+                    storage::log(&root, "ERROR", &format!(
+                        "profile stage={stage} selection={selection} edit={edit}"
+                    ));
+                }
                 preview.record_write(event);
             }
             let _ = reply.send(event.unwrap_or_else(Event::Error));
@@ -2126,10 +2144,11 @@ mod tests {
             jobs.send(Job::PreviewPack {
                 id: "a".into(),
                 selection: 7,
+                edit: 9,
                 values: patch(),
                 revision: Some(json!(4)),
             }).unwrap();
-            let Event::Previewed { error, .. } = reply() else {
+            let Event::Previewed { error, edit: 9, .. } = reply() else {
                 panic!("missing preview acknowledgement");
             };
             assert_eq!(error.is_some(), failed);
@@ -2156,6 +2175,10 @@ mod tests {
                 && request["expectedRevision"] == 4
         }));
         assert!(requests[3..].iter().all(|request| request.get("compactReply").is_none()));
+        let log = fs::read_to_string(root.path().join("logs/manager.log")).unwrap();
+        assert!(log.contains("profile stage=preview selection=7 edit=9"));
+        assert!(log.contains("profile stage=write selection=7 edit=2"));
+        assert!(!log.contains("size"));
     }
 
     #[test]

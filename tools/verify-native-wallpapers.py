@@ -192,7 +192,7 @@ def main():
     entries.extend((path, 2, {"baseline": baseline}) for path, baseline in options.compare)
     entries.extend((path, 1, {}) for path in options.legacy_fixture)
     if options.builtins:
-        assets = inventory()
+        assets = inventory(wallpapers=options.library_dir)
         declared = {key: wallpaper_files(assets, key, options.library_dir / key) for key in assets["wallpapers"]}
         if len(declared) != len({pack_id.casefold() for pack_id in declared}):
             raise ValueError("Duplicate built-in pack IDs under Windows filename rules")

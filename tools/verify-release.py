@@ -117,7 +117,7 @@ def verify_inventory(app, wallpapers):
     assert actual == expected, {"missing": sorted(expected - actual), "extra": sorted(actual - expected)}
     assert all(digest(app / relative) == digest(release_asset(ROOT, relative, wallpapers))
                for relative in expected)
-    return sorted(inventory()["wallpapers"])
+    return sorted(inventory(wallpapers=wallpapers)["wallpapers"])
 
 
 class Memory(C.Structure):

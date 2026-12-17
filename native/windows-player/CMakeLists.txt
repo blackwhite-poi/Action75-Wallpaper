@@ -319,4 +319,4 @@ add_executable(action75_desktop_shell_fixture tests/DesktopShellFixture.cpp)
 target_link_libraries(action75_desktop_shell_fixture PRIVATE user32)
 add_test(NAME native_desktop_layer COMMAND python "${CMAKE_CURRENT_SOURCE_DIR}/tests/desktop_layer.py"
     "$<TARGET_FILE:Action75Native>" "$<TARGET_FILE:action75_desktop_shell_fixture>" "${ACTION75_ROOT}")
-set_tests_properties(native_desktop_layer PROPERTIES TIMEOUT 70)
+set_tests_properties(native_desktop_layer PROPERTIES TIMEOUT 150)

@@ -3,6 +3,32 @@
 #include <string_view>
 
 // Minimal Explorer hierarchy for the player integration test. Never run on an interactive desktop.
+namespace {
+INT_PTR iconReplacements = 0;
+
+// A shell can invalidate the insertion sibling synchronously, before
+// CreateWindowExW returns to the player. Reproduce this with real notifications.
+LRESULT CALLBACK rebuildingDesktop(HWND desktop, UINT message, WPARAM w, LPARAM l) {
+  if (message == WM_PARENTNOTIFY && LOWORD(w) == WM_CREATE) {
+    wchar_t name[64]{};
+    GetClassNameW(reinterpret_cast<HWND>(l), name, 64);
+    if (std::wstring_view(name) == L"Action75DesktopSurface") {
+      auto icons = FindWindowExW(desktop, nullptr, L"SHELLDLL_DefView", nullptr);
+      if (icons && DestroyWindow(icons)) {
+        icons = CreateWindowExW(WS_EX_NOACTIVATE, L"SHELLDLL_DefView", L"icons",
+                                WS_CHILD | WS_VISIBLE, 0, 0, 3200, 1800, desktop, nullptr,
+                                GetModuleHandleW(nullptr), nullptr);
+        if (icons && SetWindowPos(icons, HWND_TOP, 0, 0, 0, 0,
+                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE))
+          SetPropW(desktop, L"Action75IconReplacements",
+                   reinterpret_cast<HANDLE>(++iconReplacements));
+      }
+    }
+  }
+  return DefWindowProcW(desktop, message, w, l);
+}
+} // namespace
+
 int wmain(int argc, wchar_t **argv) {
   wchar_t name[128]{};
   if (argc != 2 ||
@@ -10,8 +36,11 @@ int wmain(int argc, wchar_t **argv) {
                                  sizeof(name), nullptr) ||
       std::wstring_view(name).find(L"Action75MemQA-") != 0)
     return 1;
-  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-  if (std::wstring_view(argv[1]) == L"foreign") {
+  const auto mode = std::wstring_view(argv[1]);
+  SetProcessDpiAwarenessContext(mode == L"unaware" ? DPI_AWARENESS_CONTEXT_UNAWARE :
+                                mode == L"system-aware" ? DPI_AWARENESS_CONTEXT_SYSTEM_AWARE :
+                                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+  if (mode == L"foreign") {
     const auto progman = FindWindowW(L"Progman", nullptr);
     if (!progman)
       return 4;
@@ -39,11 +68,13 @@ int wmain(int argc, wchar_t **argv) {
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.lpszClassName = cls;
-    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpfnWndProc = mode == L"race" && std::wstring_view(cls) == L"Progman"
+                         ? rebuildingDesktop : DefWindowProcW;
     if (!RegisterClassW(&wc))
       return 2;
   }
-  const bool modern = std::wstring_view(argv[1]) == L"modern";
+  const bool extraWorker = mode == L"hidden-worker" || mode == L"clipped-worker";
+  const bool modern = mode != L"classic" && !extraWorker;
   auto window = [&](const wchar_t *cls, const wchar_t *title, HWND parent) {
     return CreateWindowExW(WS_EX_NOACTIVATE, cls, title,
                            (parent ? WS_CHILD : WS_POPUP) | WS_VISIBLE, parent ? 0 : -100,
@@ -64,6 +95,25 @@ int wmain(int argc, wchar_t **argv) {
       !SetWindowPos(modern ? icons : folder, HWND_TOP, 0, 0, 0, 0,
                     SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE))
     return 3;
+  if (extraWorker) {
+    // Insert an unusable first match ahead of the real, full-size wallpaper.
+    auto stale = window(L"WorkerW", L"stale", nullptr);
+    if (!stale || !SetWindowPos(stale, folder, -100, -50, mode == L"hidden-worker" ? 3200 : 320,
+                                1800, SWP_NOACTIVATE | (mode == L"hidden-worker" ? SWP_HIDEWINDOW : 0)))
+      return 8;
+  }
+  if (mode == L"race") {
+    // Positive control: an ordinary child must synchronously replace the icons.
+    WNDCLASSW probe{};
+    probe.hInstance = instance;
+    probe.lpszClassName = L"Action75DesktopSurface";
+    probe.lpfnWndProc = DefWindowProcW;
+    if (!RegisterClassW(&probe))
+      return 9;
+    const auto child = window(probe.lpszClassName, L"notification probe", progman);
+    if (!child || !DestroyWindow(child) || iconReplacements != 1)
+      return 10;
+  }
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     DispatchMessageW(&msg);

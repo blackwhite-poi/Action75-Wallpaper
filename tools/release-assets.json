@@ -2,6 +2,7 @@
   "files": [
     "LICENSE",
     "LICENSING.md",
+    "CHRISTMAS-LICENSE.txt",
     "assets/app.ico",
     "assets/app.png",
     "assets/defaults/fm-calibration.json",
@@ -82,6 +83,8 @@
       "textures/baked/canvas-baked.dds"
     ]
   },
+  "christmasPacks": ["fir-bells", "noel-bakery", "noel-carillon", "starwish"],
+  "christmasFiles": ["cover.png", "manifest.json", "ps.cso", "settings.json", "tiles.dds", "vs.cso", "wallpaper.dll", "LICENSE.txt"],
   "wallpapers": {
     "afterimage": ["wallpaper.dll", "scene.json", "background.png", "preview.png", "burst.png", "manifest.json", "settings.json"],
     "black-hole": ["manifest.json", "wallpaper.dll", "nebula-source.txt", "nebula.png", "preview.png", "settings.json"],
