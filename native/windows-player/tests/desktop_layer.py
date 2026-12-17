@@ -183,6 +183,28 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                                 assert sibling(layers[0],3)==child(progman,"SHELLDLL_DefView")[0]
                             a,b=W.RECT(),W.RECT()
                             assert bounds(host,C.byref(a)) and bounds(layers[0],C.byref(b)) and bytes(a)==bytes(b)
+                    # A stale Explorer desktop can be smaller than the selected output.
+                    move=win.api(win.USER,"SetWindowPos",W.BOOL,W.HWND,W.HWND,C.c_int,C.c_int,C.c_int,C.c_int,W.UINT)
+                    assert move(parent_window,None,-100,-50,320,1800,0x14)
+                    win.wait_for(lambda:call("status")["desktopLayerFallback"],"clipped shell fallback")
+                    for value in (opaque,0,opaque*0.7):
+                        opacity(value)
+                        status=call("status")
+                        assert status["nativeWorkerPid"]==worker and status["desktopLayerFallback"]==(value<opaque)
+                        assert status["mediaBackgroundReady"]==(value<opaque)
+                        assert not child(parent_window,"Action75DesktopSurface")
+                        surfaces=top("Action75DesktopSurface")
+                        if value==opaque:
+                            assert not surfaces and win.visible(host)
+                        else:
+                            assert len(surfaces)==1 and win.visible(surfaces[0]) and not win.visible(host)
+                            assert sibling(surfaces[0],2)==parent_window  # GW_HWNDNEXT
+                            assert bounds(host,C.byref(a)) and bounds(surfaces[0],C.byref(b)) and bytes(a)==bytes(b)
+                    assert move(parent_window,None,-100,-50,3200,1800,0x14)
+                    # No settings change or user action should be needed to reattach.
+                    win.wait_for(lambda:not call("status")["desktopLayerFallback"],"return to Explorer")
+                    assert not top("Action75DesktopSurface")
+                    assert call("status")["mediaBackgroundReady"]
                     old_layer=child(parent_window,"Action75DesktopSurface")[0]
                     check_session_lock(old_layer)
                     with process([fixture,"foreign"],root,name):

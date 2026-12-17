@@ -946,6 +946,7 @@ json Player::status() const {
       {"mediaBackgroundId", mediaId_},
       {"mediaBackgroundReady", mediaLayer_ && mediaLayer_->background()!=nullptr},
       {"mediaBackgroundError", mediaError_},
+      {"desktopLayerFallback", desktopActive_ && desktopLayer_.fallback()},
       {"desktopLayerActive", desktopActive_ && IsWindow(desktopLayer_.get())},
       {"presentsCompleted", renderer_.presentsCompleted()},
       {"presentsBusy", renderer_.presentsBusy()},
@@ -1484,6 +1485,7 @@ void Player::syncMedia() {
 
 void Player::refreshDesktopLayer() {
   if (!desktopActive_ || !hasMonitor_ || sessionLocked_) return;
+  const auto previous = desktopLayer_.get();
   std::string failure;
   if (!setDesktopMode(true,failure)) {
     error_=desktopError_=failure;
@@ -1492,6 +1494,7 @@ void Player::refreshDesktopLayer() {
     SetTimer(window_,MonitorTopologyTimer,1000,nullptr);
     return;
   }
+  if (previous != desktopLayer_.get()) syncMedia();
   desktopLayer_.show(visible_ && outputReady() && !packId_.empty());
 }
 
@@ -3612,7 +3615,11 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_TIMER:
-    if (w == MediaPollTimer) { syncMedia(); return 0; }
+    if (w == MediaPollTimer) {
+      if (desktopLayer_.needsRefresh()) refreshDesktopLayer();
+      syncMedia();
+      return 0;
+    }
     if (w == MediaVideoTimer) { drawMedia(); return 0; }
     if (w == PreviewReaderTimer && preview_ && !preview_->connected()) {
       DestroyWindow(h);

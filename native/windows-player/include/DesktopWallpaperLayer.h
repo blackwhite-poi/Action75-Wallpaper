@@ -45,6 +45,12 @@ public:
   static constexpr UINT Lost = WM_APP + 54, Refresh = WM_APP + 55;
   ~DesktopWallpaperLayer() { reset(); }
   HWND get() const { return window_; }
+  bool fallback() const { return window_ && !GetParent(window_); }
+  bool needsRefresh() const {
+    if (!window_) return false;
+    RECT current{};
+    return fallback() || !GetWindowRect(parent_, &current) || !EqualRect(&current, &parentBounds_);
+  }
   template <class Bind>
   bool place(HWND controller, HWND progman, bool requestLayer, std::string &error, Bind bind) {
     auto layer = findShellLayer(progman);
@@ -58,17 +64,24 @@ public:
       return false;
     }
     RECT bounds{};
-    if (!GetWindowRect(controller, &bounds))
+    if (!GetWindowRect(controller, &bounds) || IsRectEmpty(&bounds))
       return failed(error);
+    const RECT wanted = bounds;
     SetLastError(ERROR_SUCCESS);
     if (!MapWindowPoints(HWND_DESKTOP, layer.parent, reinterpret_cast<POINT *>(&bounds), 2) &&
         GetLastError())
       return failed(error);
-    RECT area{}, overlap{};
-    if (!GetClientRect(layer.parent, &area) || !IntersectRect(&overlap, &area, &bounds) ||
-        !EqualRect(&overlap, &bounds))
+    RECT area{}, overlap{}, parentBounds{};
+    if (!GetWindowRect(layer.parent, &parentBounds))
       return failed(error);
-    const bool replace = !window_ || GetParent(window_) != layer.parent;
+    if (!GetClientRect(layer.parent, &area))
+      return failed(error);
+    // Explorer can have stale virtual desktop bounds. A child would be clipped.
+    const bool popup = !IntersectRect(&overlap, &area, &bounds) || !EqualRect(&overlap, &bounds);
+    HWND parent = popup ? nullptr : layer.parent;
+    if (popup)
+      bounds = wanted;
+    const bool replace = !window_ || GetParent(window_) != parent || parent_ != layer.parent;
     HWND target = window_;
     if (replace) {
       WNDCLASSW cls{};
@@ -77,18 +90,33 @@ public:
       cls.lpszClassName = L"Action75DesktopSurface";
       if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
         return failed(error);
-      target = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP,
-                               cls.lpszClassName, L"", WS_CHILD, 0, 0, 0, 0, layer.parent, nullptr,
-                               cls.hInstance, nullptr);
+      const DWORD extra = popup ? WS_EX_TOOLWINDOW | WS_EX_LAYERED : 0;
+      target = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP | extra,
+                               cls.lpszClassName, L"", popup ? WS_POPUP : WS_CHILD, 0, 0, 0, 0,
+                               parent, nullptr, cls.hInstance, nullptr);
       if (!target)
         return failed(error);
+      // Layered + transparent passes input through even across process boundaries.
+      if (popup && !SetLayeredWindowAttributes(target, 0, 255, LWA_ALPHA)) {
+        DestroyWindow(target);
+        return failed(error);
+      }
     }
-    RECT screen{}, wanted{};
-    const bool moved = !GetWindowRect(target, &screen) || !GetWindowRect(controller, &wanted) ||
-                       !EqualRect(&screen, &wanted);
-    if ((moved || GetWindow(target, GW_HWNDPREV) != layer.after) &&
-        !SetWindowPos(target, layer.after, bounds.left, bounds.top, bounds.right - bounds.left,
-                      bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+    RECT screen{};
+    const bool moved = !GetWindowRect(target, &screen) || !EqualRect(&screen, &wanted);
+    HWND after = layer.after;
+    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if (popup) {
+      // Immediately above the background, below ordinary application windows.
+      after = GetWindow(layer.parent, GW_HWNDPREV);
+      if (after == target)
+        flags |= SWP_NOZORDER;
+      else if (!after || (GetWindowLongPtrW(after, GWL_EXSTYLE) & WS_EX_TOPMOST))
+        after = HWND_NOTOPMOST;
+    }
+    if ((moved || (popup ? !(flags & SWP_NOZORDER) : GetWindow(target, GW_HWNDPREV) != after)) &&
+        !SetWindowPos(target, after, bounds.left, bounds.top, bounds.right - bounds.left,
+                      bounds.bottom - bounds.top, flags)) {
       if (replace)
         DestroyWindow(target);
       return failed(error);
@@ -112,12 +140,14 @@ public:
           SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, shellReordered, 0, 0,
                           WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
+    parentBounds_ = parentBounds;
     return true;
   }
   void show(bool visible) {
     if (window_ && shellWindowPid(window_) == GetCurrentProcessId() &&
         bool(GetWindowLongPtrW(window_, GWL_STYLE) & WS_VISIBLE) != visible)
-      ShowWindow(window_, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+      SetWindowPos(window_, nullptr, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE |
+                   SWP_NOSIZE | (visible ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
   }
   void reset() {
     if (reorderHook_)
@@ -137,6 +167,7 @@ public:
   }
 
 private:
+  RECT parentBounds_{};
   HWND window_ = nullptr, owner_ = nullptr, parent_ = nullptr;
   HWINEVENTHOOK reorderHook_ = nullptr, destroyHook_ = nullptr;
   inline static DesktopWallpaperLayer *listener_ = nullptr; // One output window per player.
