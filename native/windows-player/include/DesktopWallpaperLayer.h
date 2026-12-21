@@ -1,4 +1,5 @@
 #pragma once
+#include "DesktopWindowOrder.h"
 #include <cwchar>
 #include <string>
 #include <unordered_set>
@@ -69,10 +70,14 @@ inline ShellLayer findShellLayer(HWND progman, const RECT &wanted) {
 }
 
 class DesktopWallpaperLayer {
+  using Mode = desktop_order::Mode;
+
 public:
   static constexpr UINT Lost = WM_APP + 54, Refresh = WM_APP + 55;
   ~DesktopWallpaperLayer() { reset(); }
   HWND get() const { return window_; }
+  const char *mode() const { return desktop_order::name(ownSurface() ? mode_ : Mode::None); }
+  bool accessBlocked() const { return accessBlocked_; }
   bool fallback() const { return ownSurface() && !GetParent(window_); }
   bool ownSurface() const {
     return window_ && shellWindowPid(window_) == GetCurrentProcessId() &&
@@ -90,7 +95,7 @@ public:
     RECT current{};
     if (!GetWindowRect(window_, &current) || !EqualRect(&current, &wanted))
       return "misaligned";
-    if (fallback() ? GetWindow(parent_, GW_HWNDPREV) != window_
+    if (fallback() ? !desktop_order::safe(window_, parent_, owner_, wanted)
                    : GetWindow(window_, GW_HWNDPREV) != after_)
       return "order-changed";
     return nullptr;
@@ -114,13 +119,23 @@ public:
     const bool measured = own && GetWindowRect(window_, &actual);
     return " shell=" + shellInfo_ + " actual=" + (measured ? desktopRect(actual) : "none") +
            " visible=" + std::to_string(own && IsWindowVisible(window_)) +
-           " iconic=" + std::to_string(own && IsIconic(window_));
+           " iconic=" + std::to_string(own && IsIconic(window_)) + " mode=" + mode() +
+           windowDetails_;
   }
   const std::string &diagnostic() const { return diagnostic_; }
   template <class Bind>
   bool place(HWND controller, const RECT &wanted, HWND progman, bool requestLayer,
-             std::string &error, Bind bind, bool testInvalidSibling = false) {
+             std::string &error, Bind bind, bool testInvalidSibling = false,
+             bool testAccessDenied = false, bool testAllAnchorsDenied = false) {
+    refreshPosted_ = false;
+    accessBlocked_ = false;
+    bindFailed_ = false;
+    windowDetails_.clear();
     diagnostic_.clear();
+    const bool deny = !requestLayer && (testAccessDenied || testAllAnchorsDenied);
+    if (testDenied_ != deny)
+      retryChildAt_ = 0;
+    testDenied_ = deny;
     shellInfo_ = "missing";
     if (IsRectEmpty(&wanted))
       return failed(error, "empty-output", ERROR_INVALID_DATA);
@@ -165,13 +180,18 @@ public:
     if (diagnostic_.empty()) {
       // Explorer may reject a child even when its geometry is valid.
       std::string childError;
-      if (attach(controller, layer, wanted, bounds, parentBounds, false, childError, bind,
-                 testInvalidSibling && !requestLayer)) {
+      if (deny) {
+        failed(childError, "CreateWindowExW.child", ERROR_ACCESS_DENIED);
+      } else if (attach(controller, layer, wanted, bounds, parentBounds, false, childError, bind,
+                        testInvalidSibling && !requestLayer, false, false)) {
         retryChildAt_ = 0;
         retryDelay_ = 5000;
         return true;
       }
       diagnostic_ = childError.empty() ? "bind.child" : childError;
+      describeAccess(controller, layer.parent, wanted);
+      if (layer.after && childError.find("SetWindowPos.child") != std::string::npos)
+        windowDetails_ += " childAnchor=" + desktop_order::describe(layer.after, wanted);
       retryReason_ = diagnostic_;
       retryChildAt_ = GetTickCount64() + retryDelay_;
       retryDelay_ = retryDelay_ < 15000 ? retryDelay_ * 2 : 30000;
@@ -181,7 +201,7 @@ public:
       return failed(error, "shell-unavailable", ERROR_INVALID_WINDOW_HANDLE);
     }
     if (!attach(controller, layer, wanted, wanted, parentBounds, true, error, bind,
-                testInvalidSibling && !requestLayer)) {
+                testInvalidSibling && !requestLayer, deny, deny && testAllAnchorsDenied)) {
       diagnostic_ += " popup=" + error;
       return false;
     }
@@ -195,10 +215,83 @@ public:
   }
 
 private:
+  void describeAccess(HWND controller, HWND shell, const RECT &wanted) {
+    if (windowDetails_.empty())
+      windowDetails_ = " controller=" + desktop_order::describe(controller, wanted) +
+                       " desktop=" + desktop_order::describe(shell, wanted);
+  }
+
+  bool positionPopup(const desktop_order::Popup &popup, bool moved, bool invalidSibling, bool deny,
+                     bool denyAll, Mode &mode, std::string &error) {
+    using namespace desktop_order;
+    const auto &[target, shell, controller, wanted] = popup;
+    // Avoid touching an existing safe window on unrelated shell activity.
+    if (target == window_ && !moved && safe(target, shell, controller, wanted)) {
+      mode = mode_;
+      return true;
+    }
+    HWND first = nullptr, last = nullptr;
+    DWORD code = ERROR_RETRY;
+    for (int attempt = 0; attempt != 2; ++attempt) {
+      last = GetWindow(shell, GW_HWNDPREV);
+      if (!attempt)
+        first = last;
+      if (deny)
+        code = ERROR_ACCESS_DENIED;
+      else if (invalidSibling && !attempt)
+        code = ERROR_INVALID_WINDOW_HANDLE;
+      else {
+        const bool keep = last == target || !last || !ordinary(last);
+        code = popup.position(keep ? nullptr : last, keep);
+        if (code == ERROR_SUCCESS) {
+          if (GetWindow(shell, GW_HWNDPREV) == target && safe(target, shell, controller, wanted)) {
+            mode = Mode::Popup;
+            return true;
+          }
+          code = ERROR_RETRY;
+        }
+      }
+      if (!attempt) {
+        // Keep the deduplication key stable when a valid popup needs no
+        // repositioning during a periodic retry of its original child route.
+        describeAccess(controller, shell, wanted);
+        windowDetails_ += " retry-order=" + issue("SetWindowPos.popup", code);
+      }
+    }
+    windowDetails_ += " anchor=" + desktop_order::describe(first, wanted) +
+                      " sameAnchor=" + std::to_string(first == last);
+    if (first != last)
+      windowDetails_ += " retryAnchor=" + desktop_order::describe(last, wanted);
+    if (!usableShellWindow(shell))
+      return failed(error, "SetWindowPos.popup", code);
+    if (popup.regional(denyAll)) {
+      mode = Mode::Regional;
+      return true;
+    }
+    // Do not guess the position of the desktop with HWND_BOTTOM. Use
+    // the existing position only after proving it safe on this monitor.
+    HWND obstruction = nullptr;
+    if (safe(target, shell, controller, wanted, &obstruction)) {
+      code = popup.position(nullptr, true);
+      if (code == ERROR_SUCCESS && safe(target, shell, controller, wanted, &obstruction)) {
+        mode = Mode::Independent;
+        return true;
+      }
+      if (code == ERROR_SUCCESS)
+        code = ERROR_RETRY;
+    }
+    if (obstruction)
+      windowDetails_ += " obstruction=" + desktop_order::describe(obstruction, wanted);
+    // If the child already failed to bind its composition target, this is
+    // not just an access problem. Keep the original transaction rollback.
+    accessBlocked_ = !bindFailed_ && (code == ERROR_ACCESS_DENIED || obstruction);
+    return failed(error, "SetWindowPos.popup", code);
+  }
+
   template <class Bind>
   bool attach(HWND controller, ShellLayer layer, const RECT &wanted, const RECT &bounds,
               const RECT &parentBounds, bool popup, std::string &error, Bind &bind,
-              bool testInvalidSibling) {
+              bool testInvalidSibling, bool deny, bool denyAll) {
     HWND parent = popup ? nullptr : layer.parent;
     const bool replace = !ownSurface() || GetParent(window_) != parent || parent_ != layer.parent;
     HWND target = window_;
@@ -232,37 +325,32 @@ private:
         diagnostic_ += " retry-style=" + issue(stage, code);
       }
     }
-    if (!replace && IsIconic(target) && (GetWindowLongPtrW(target, GWL_STYLE) & WS_VISIBLE))
+    // Restoring can change z-order even when the original bounds are retained.
+    const bool restoring = !replace && IsIconic(target) && (GetWindowLongPtrW(target, GWL_STYLE) & WS_VISIBLE);
+    if (restoring)
       ShowWindow(target, SW_SHOWNOACTIVATE);
     RECT screen{};
     const bool moved = !GetWindowRect(target, &screen) || !EqualRect(&screen, &wanted);
-    // Explorer can reorder or destroy the previous sibling during this call.
-    // Re-read the anchor once. Never promote a failed insertion to topmost.
-    for (int attempt = 0;; ++attempt) {
-      HWND after = popup ? GetWindow(layer.parent, GW_HWNDPREV) : layer.after;
-      UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-      if (testInvalidSibling && !attempt)
-        after = reinterpret_cast<HWND>(static_cast<INT_PTR>(-42));
-      else if (popup && after == target)
-        flags |= SWP_NOZORDER;
-      else if (popup && (!after || (GetWindowLongPtrW(after, GWL_EXSTYLE) & WS_EX_TOPMOST)))
-        after = HWND_TOP;
-      if (!moved && (popup ? (flags & SWP_NOZORDER) : GetWindow(target, GW_HWNDPREV) == after))
-        break;
-      const bool positioned =
-          SetWindowPos(target, after, bounds.left, bounds.top, bounds.right - bounds.left,
-                       bounds.bottom - bounds.top, flags);
-      if (positioned && (popup ? GetWindow(layer.parent, GW_HWNDPREV) == target
-                               : GetWindow(target, GW_HWNDPREV) == layer.after))
-        break;
-      const DWORD code = positioned ? ERROR_RETRY : GetLastError();
-      if (popup && !attempt && IsWindowVisible(layer.parent)) {
-        diagnostic_ += " retry-order=" + issue("SetWindowPos.popup", code);
-        continue;
+    Mode mode = Mode::Child;
+    if (popup) {
+      if (!positionPopup({target, layer.parent, controller, wanted}, moved || restoring, testInvalidSibling,
+                         deny, denyAll, mode, error)) {
+        if (replace)
+          DestroyWindow(target);
+        return false;
       }
-      if (replace)
-        DestroyWindow(target);
-      return failed(error, popup ? "SetWindowPos.popup" : "SetWindowPos.child", code);
+    } else if (testInvalidSibling || moved || GetWindow(target, GW_HWNDPREV) != layer.after) {
+      const auto after =
+          testInvalidSibling ? reinterpret_cast<HWND>(static_cast<INT_PTR>(-42)) : layer.after;
+      const auto ok =
+          SetWindowPos(target, after, bounds.left, bounds.top, bounds.right - bounds.left,
+                       bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+      if (!ok || GetWindow(target, GW_HWNDPREV) != layer.after) {
+        const DWORD code = ok ? ERROR_RETRY : GetLastError();
+        if (replace)
+          DestroyWindow(target);
+        return failed(error, "SetWindowPos.child", code);
+      }
     }
     // A successful SetWindowPos can still leave the surface at the wrong DPI.
     if (!IsIconic(target) && (!GetWindowRect(target, &screen) || !EqualRect(&screen, &wanted))) {
@@ -273,6 +361,7 @@ private:
       return false;
     }
     if (!bind(target, error)) {
+      bindFailed_ = true;
       error = std::string(popup ? "bind.popup " : "bind.child ") + error;
       if (replace)
         DestroyWindow(target);
@@ -289,9 +378,19 @@ private:
                                      shellReordered, shellWindowPid(parent_), 0,
                                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
       reorderHook_ =
-          SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, shellReordered, 0,
-                          0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+          SetWinEventHook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, nullptr, shellReordered, 0, 0,
+                          WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+      if (popup) {
+        changesHook_ =
+            SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, nullptr, shellReordered, 0, 0,
+                            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        locationHook_ =
+            SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                            shellReordered, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+      }
     }
+    mode_ = mode;
+    wanted_ = wanted;
     parentBounds_ = parentBounds;
     after_ = layer.after;
     return true;
@@ -304,6 +403,20 @@ public:
         *failure = "surface-lost";
       return !visible;
     }
+    // A new application can enter the output between selection, binding
+    // and showing. Recheck both sides of SWP_SHOWWINDOW.
+    const auto blocked = [&]() {
+      if (!visible || !fallback() || desktop_order::safe(window_, parent_, owner_, wanted_))
+        return false;
+      if (IsWindowVisible(window_))
+        ShowWindow(window_, SW_HIDE);
+      if (failure)
+        *failure = "unsafe-popup-order";
+      accessBlocked_ = true;
+      return true;
+    };
+    if (blocked())
+      return false;
     if (visible && IsIconic(window_))
       ShowWindow(window_, SW_SHOWNOACTIVATE);
     if (bool(GetWindowLongPtrW(window_, GWL_STYLE) & WS_VISIBLE) != visible &&
@@ -321,9 +434,16 @@ public:
         *failure = "not-visible";
       return false;
     }
-    return true;
+    return !blocked();
   }
   void reset() {
+    if (changesHook_)
+      UnhookWinEvent(changesHook_);
+    if (locationHook_)
+      UnhookWinEvent(locationHook_);
+    changesHook_ = locationHook_ = nullptr;
+    refreshPosted_ = false;
+    mode_ = Mode::None;
     if (reorderHook_)
       UnhookWinEvent(reorderHook_);
     if (destroyHook_)
@@ -339,17 +459,37 @@ public:
   }
 
 private:
+  Mode mode_ = Mode::None;
+  bool accessBlocked_ = false, bindFailed_ = false, refreshPosted_ = false, testDenied_ = false;
+  RECT wanted_{};
+  std::string windowDetails_;
   RECT parentBounds_{};
   HWND window_ = nullptr, owner_ = nullptr, parent_ = nullptr, after_ = nullptr;
   HWINEVENTHOOK reorderHook_ = nullptr, destroyHook_ = nullptr;
+  HWINEVENTHOOK changesHook_ = nullptr, locationHook_ = nullptr;
   inline static DesktopWallpaperLayer *listener_ = nullptr; // One output window per player.
   static void CALLBACK shellReordered(HWINEVENTHOOK hook, DWORD, HWND window, LONG object, LONG,
                                       DWORD, DWORD) {
     auto *self = listener_;
-    if (self && (self->reorderHook_ == hook || self->destroyHook_ == hook) && window &&
-        (object == OBJID_WINDOW || object == OBJID_CLIENT) &&
-        (window == self->parent_ || GetParent(window) == self->parent_))
-      PostMessageW(self->owner_, Refresh, 0, 0);
+    if (!self || self->refreshPosted_ || !window ||
+        (object != OBJID_WINDOW && object != OBJID_CLIENT))
+      return;
+    const bool shell = (self->reorderHook_ == hook || self->destroyHook_ == hook) &&
+                       (window == self->parent_ || GetParent(window) == self->parent_);
+    if (!shell) {
+      if ((hook != self->changesHook_ && hook != self->locationHook_ &&
+           hook != self->reorderHook_) ||
+          self->mode_ == Mode::Child || self->mode_ == Mode::None ||
+          (hook != self->reorderHook_ &&
+           (object != OBJID_WINDOW || GetAncestor(window, GA_ROOT) != window)))
+        return;
+      // Ignore unrelated desktop activity. The maintenance timer is a
+      // safety net if hooks are unavailable or our surface is hidden.
+      if (!IsWindowVisible(self->window_) ||
+          desktop_order::safe(self->window_, self->parent_, self->owner_, self->wanted_))
+        return;
+    }
+    self->refreshPosted_ = PostMessageW(self->owner_, Refresh, 0, 0) != FALSE;
   }
   ULONGLONG retryChildAt_ = 0, retryDelay_ = 5000;
   std::string diagnostic_, retryReason_, shellInfo_;

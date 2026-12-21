@@ -3,6 +3,8 @@
 #include "NativePluginWire.h"
 #include <userenv.h>
 #include <aclapi.h>
+#include <algorithm>
+#include <atomic>
 #include <deque>
 #include <sddl.h>
 #include <objbase.h>
@@ -111,10 +113,11 @@ struct Attributes {
   std::vector<char> storage;
   Attributes() {
     SIZE_T size = 0;
-    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
+    constexpr DWORD count = 3; // AppContainer, handle allowlist, kill-on-close job.
+    InitializeProcThreadAttributeList(nullptr, count, 0, &size);
     storage.resize(size);
     list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-    check(InitializeProcThreadAttributeList(list, 2, 0, &size), "Allocate worker attributes");
+    check(InitializeProcThreadAttributeList(list, count, 0, &size), "Allocate worker attributes");
   }
   ~Attributes() { DeleteProcThreadAttributeList(list); }
 };
@@ -146,10 +149,56 @@ void checkCancellation(HANDLE cancel) {
     throw std::runtime_error("Wallpaper selection cancelled");
   check(state == WAIT_TIMEOUT, "Check wallpaper cancellation");
 }
-void copyNewFile(const fs::path &source, const fs::path &dest, HANDLE cancel) {
-  Handle in(CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
-  check(in.value != INVALID_HANDLE_VALUE, "Open staged source");
+// Share one backoff budget across the pack and worker executable.
+struct StageRetry {
+  DWORD waited = 0;
+  unsigned retries = 0;
+  bool exhausted = false;
+  std::string lastFile;
+  const char *lastOperation = "";
+  uint64_t lastOffset = 0;
+
+  void backoff(DWORD code, const char *operation, const fs::path &label, uint64_t offset,
+               HANDLE cancel, DWORD &delay) {
+    constexpr DWORD budget = 2000;
+    const bool busy = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
+    lastFile = label.generic_u8string();
+    lastOperation = operation;
+    lastOffset = offset;
+    if (!busy || waited >= budget) {
+      exhausted = busy;
+      throw std::runtime_error(std::string(operation) + " staged source (Win32 " + std::to_string(code) +
+          ") retries=" + std::to_string(retries) + " stage_wait_ms=" +
+          std::to_string(waited) + " source=" + lastFile + " offset=" + std::to_string(offset));
+    }
+    const DWORD pause = (std::min)(delay, budget - waited);
+    if (cancel) {
+      const auto state = WaitForSingleObject(cancel, pause);
+      if (state == WAIT_OBJECT_0)
+        throw std::runtime_error("Wallpaper selection cancelled");
+      check(state == WAIT_TIMEOUT, "Wait for staged source");
+    } else {
+      Sleep(pause);
+    }
+    waited += pause;
+    ++retries;
+    delay = (std::min)(delay * 2, 250UL);
+  }
+};
+void copyNewFile(const fs::path &source, const fs::path &dest, HANDLE cancel,
+                 StageRetry &retry, const fs::path &label) {
+  Handle in;
+  DWORD delay = 25;
+  for (;;) {
+    checkCancellation(cancel);
+    HANDLE file = CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (file != INVALID_HANDLE_VALUE) {
+      in.reset(file);
+      break;
+    }
+    retry.backoff(GetLastError(), "Open", label, 0, cancel, delay);
+  }
   BY_HANDLE_FILE_INFORMATION info{};
   check(GetFileInformationByHandle(in.value, &info), "Inspect staged source");
   if (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY))
@@ -159,15 +208,24 @@ void copyNewFile(const fs::path &source, const fs::path &dest, HANDLE cancel) {
   check(out.value != INVALID_HANDLE_VALUE, "Create staged file");
   char buffer[65536];
   DWORD n = 0, written = 0;
+  LARGE_INTEGER offset{};
   for (;;) {
     checkCancellation(cancel);
-    check(ReadFile(in.value, buffer, sizeof(buffer), &n, nullptr), "Read staged source");
+    if (!ReadFile(in.value, buffer, sizeof(buffer), &n, nullptr)) {
+      // A byte-range lock can allow Open but fail a later block. Resume on the
+      // same handle at the first unwritten byte, never re-copy a completed block.
+      retry.backoff(GetLastError(), "Read", label, offset.QuadPart, cancel, delay);
+      check(SetFilePointerEx(in.value, offset, nullptr, FILE_BEGIN), "Seek staged source");
+      continue;
+    }
     if (!n)
       break;
     check(WriteFile(out.value, buffer, n, &written, nullptr) && written == n, "Write staged file");
+    offset.QuadPart += written;
+    delay = 25;
   }
 }
-void copyPack(const fs::path &root, const fs::path &destination, HANDLE cancel) {
+void copyPack(const fs::path &root, const fs::path &destination, HANDLE cancel, StageRetry &retry) {
   check(ordinaryPath(root), "Invalid wallpaper directory");
   fs::create_directory(destination);
   size_t count = 0;
@@ -183,7 +241,7 @@ void copyPack(const fs::path &root, const fs::path &destination, HANDLE cancel) 
       if (!item.is_regular_file() || (bytes += item.file_size()) > (128ull << 20))
         throw std::runtime_error("Unsupported wallpaper file");
       // A new file inherits the private staging ACL. Never preserve source permissions.
-      copyNewFile(item.path(), target, cancel);
+      copyNewFile(item.path(), target, cancel, retry, fs::path("pack") / item.path().lexically_relative(root));
     }
   }
 }
@@ -198,6 +256,15 @@ constexpr std::wstring_view StagePrefix = L"Action75-worker-";
 constexpr std::wstring_view CleanupSuffix = L".cleanup";
 constexpr char CleanupRecord[] = "Action75WorkerCleanupV1";
 constexpr char PendingExitTag[] = "Action75WorkerCleanupV2";
+constexpr unsigned CleanupBatch = 16;
+// A scan is bounded. If a scan filled its quota, or a worker was still locked
+// at shutdown, the next launch can make progress without restarting the player.
+std::atomic<ULONGLONG> nextCleanupScan{0};
+
+void requestCleanupScan() noexcept {
+  ULONGLONG idle = MAXULONGLONG;
+  nextCleanupScan.compare_exchange_strong(idle, GetTickCount64() + 60000, std::memory_order_relaxed);
+}
 
 struct PendingExitRecord {
   char tag[sizeof(PendingExitTag)];
@@ -274,7 +341,8 @@ bool profileRemoved(HRESULT result) noexcept {
          result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
 }
 
-void recordPendingCleanup(const fs::path &stage, HANDLE awaitingExit = nullptr) {
+void recordPendingCleanup(const fs::path &stage, HANDLE awaitingExit = nullptr,
+                          Handle *lease = nullptr) {
   if (stage.empty())
     return;
   const void *record = CleanupRecord;
@@ -291,15 +359,25 @@ void recordPendingCleanup(const fs::path &stage, HANDLE awaitingExit = nullptr) 
     record = &pending;
     size = sizeof(pending);
   }
-  auto path = extendedPath(stage);
-  path += CleanupSuffix;
-  Handle marker(CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
-                            FILE_ATTRIBUTE_NORMAL, nullptr));
-  if (marker.value == INVALID_HANDLE_VALUE) {
-    const auto error = GetLastError();
-    if (error != ERROR_FILE_EXISTS)
-      cleanupDiagnostic("record pending cleanup", error);
-    return;
+  Handle local;
+  auto &marker = lease ? *lease : local;
+  if (marker.value) {
+    if (!SetFilePointerEx(marker.value, {}, nullptr, FILE_BEGIN)) {
+      cleanupDiagnostic("rewind pending cleanup", GetLastError());
+      return;
+    }
+  } else {
+    auto path = extendedPath(stage);
+    path += CleanupSuffix;
+    const auto file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+      const auto error = GetLastError();
+      if (error != ERROR_FILE_EXISTS)
+        cleanupDiagnostic("record pending cleanup", error);
+      return;
+    }
+    marker.reset(file);
   }
   DWORD bytes = 0;
   if (!WriteFile(marker.value, record, size, &bytes, nullptr) || bytes != size)
@@ -385,7 +463,11 @@ bool reclaimStage(const fs::path &stage, const std::wstring &profile, bool recor
       !ownedStage(tree.front().value, profile))
     return false;
 
-  ++attempts;
+  // An unrecorded partial stage is intentionally ineligible. Old interrupted
+  // copies can sort first forever and must not consume the whole scan quota.
+  if (!recorded && GetFileAttributesW((stage / L"Action75WallpaperWorker.exe").c_str()) ==
+                       INVALID_FILE_ATTRIBUTES)
+    return false;
   std::deque<fs::path> directories{stage};
   Handle *image = nullptr;
   bool pack = false;
@@ -424,6 +506,7 @@ bool reclaimStage(const fs::path &stage, const std::wstring &profile, bool recor
   }
   if (!recorded && (!image || !pack))
     return false;
+  ++attempts;
   // Deleting the image is the final OS check for an active mapping. A failure
   // here must leave the entire pack intact.
   if (image && !dispose(*image))
@@ -475,7 +558,7 @@ void retryWorkerCleanup(const fs::path &temp, decltype(&DeleteAppContainerProfil
     const auto stage = it->path().parent_path() / name;
     Handle marker;
     auto &attempts = recorded ? recordedAttempts : legacyAttempts;
-    if (attempts >= 16)
+    if (attempts >= CleanupBatch)
       continue;
     if (recorded) {
       marker.reset(CreateFileW(it->path().c_str(), GENERIC_READ | DELETE, 0, nullptr,
@@ -497,17 +580,23 @@ void retryWorkerCleanup(const fs::path &temp, decltype(&DeleteAppContainerProfil
         continue;
     }
     const auto profile = L"Action75.Wallpaper." + std::wstring(identity);
-    if (!reclaimStage(stage, profile, recorded, attempts))
+    if (!reclaimStage(stage, profile, recorded, attempts)) {
+      if (recorded)
+        requestCleanupScan();
       continue;
+    }
     const auto result = removeProfile(profile.c_str());
     if (!profileRemoved(result)) {
       if (!recorded)
         recordPendingCleanup(stage);
+      requestCleanupScan();
       cleanupDiagnostic("retry pending profile", static_cast<DWORD>(result));
     } else if (recorded && !dispose(marker)) {
       cleanupDiagnostic("remove pending record", GetLastError());
     }
   }
+  if (recordedAttempts >= CleanupBatch || legacyAttempts >= CleanupBatch)
+    requestCleanupScan();
 }
 } // namespace detail
 
@@ -536,6 +625,7 @@ bool cleanExitedWorker(const fs::path &stage, const wchar_t *profile) noexcept {
       return true;
     }
     cleanupDiagnostic("clear exited Worker", removal ? removal : static_cast<DWORD>(result));
+    requestCleanupScan();
     recordPendingCleanup(stage);
   } catch (...) {
     OutputDebugStringA("Action75 Worker cleanup: could not prepare cleanup paths\n");
@@ -583,6 +673,8 @@ void deferWorkerCleanup(Handle &process, fs::path &stage, std::wstring &profile)
 }
 } // namespace
 struct NativePluginSession::Impl {
+  StageRetry retry;
+  DWORD graceUsed = 0;
   fs::path stage;
   std::wstring profile;
   PSID sid = nullptr;
@@ -591,6 +683,14 @@ struct NativePluginSession::Impl {
   bool composition = false;
   // The mailbox holds one request. Only a reply gives it back to the host.
   bool mailboxIdle = false;
+  bool renderPending = false;
+  bool renderTimedOut = false;
+  bool interactionSinceFrame = false;
+  bool renderGraceUsed = false;
+  static constexpr DWORD RenderGraceMs = 6000;
+  bool renderGraceActive = false;
+  ULONGLONG renderStarted = 0, lastFrame = 0, frameCount = 0;
+  unsigned lastEventType = 0;
   bool initializationTimedOutInPlugin = false;
   bool compositionDeviceUnsupported = false;
   ComPtr<ID3D12Resource> surface12;
@@ -616,8 +716,8 @@ struct NativePluginSession::Impl {
     }
     job.reset();
     const bool exited = !process.value || WaitForSingleObject(process.value, 300) == WAIT_OBJECT_0;
-    if (desktop)
-      CloseDesktop(desktop);
+    if (desktop && !CloseDesktop(desktop))
+      cleanupDiagnostic("close private Worker desktop", GetLastError());
     if (msg)
       UnmapViewOfFile(msg);
     if (exited)
@@ -669,7 +769,25 @@ struct NativePluginSession::Impl {
         << " size=" << msg->width << 'x' << msg->height
         << " adapter_luid=" << std::hex << static_cast<DWORD>(msg->adapter.HighPart)
         << ':' << msg->adapter.LowPart << std::dec
-        << " last_phase=" << phaseName;
+        << " last_phase=" << phaseName
+        << " frame_replies=" << frameCount
+        << " last_event_type=" << lastEventType;
+    if (lastFrame)
+      out << " last_frame_ago_ms=" << GetTickCount64() - lastFrame;
+    if (renderGraceUsed)
+      out << " render_grace_ms=" << RenderGraceMs << " render_grace_active=" << renderGraceActive;
+    if (WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0) {
+      DWORD code;
+      if (GetExitCodeProcess(process.value, &code))
+        out << " worker_exit=0x" << std::hex << code << std::dec
+            << " device_removed=" << InterlockedCompareExchange(&msg->compositionDeviceRemoved, 0, 0);
+    }
+    if (retry.retries)
+      out << " stage_retries=" << retry.retries << " stage_wait_ms=" << retry.waited
+          << " last_busy_source=" << retry.lastFile << " last_busy_op=" << retry.lastOperation
+          << " last_busy_offset=" << retry.lastOffset;
+    if (graceUsed)
+      out << " init_grace_ms=" << graceUsed;
     if (workerStart) {
       const auto now = GetTickCount64();
       FILETIME created{}, exited{}, kernel{}, user{};
@@ -715,7 +833,19 @@ struct NativePluginSession::Impl {
     }
     return out.str();
   }
-  void call(Operation operation, DWORD timeout, HANDLE cancel = nullptr) {
+  // Give late plugin entry or a pipeline build one extra interval, but
+  // never extend a stalled GPU fence wait or a device creation timeout.
+  bool slowPluginStart(ULONGLONG started) const {
+    constexpr auto phase = static_cast<LONG>(WorkerPhase::PluginCreate);
+    if (InterlockedCompareExchange(&msg->lastPhase, 0, 0) != phase + 1 ||
+        InterlockedCompareExchange64(&msg->initTimings[A75_INIT12_GPU_WAIT].started, 0, 0))
+      return false;
+    const auto entered = static_cast<ULONGLONG>(InterlockedCompareExchange64(&msg->phaseTicks[phase], 0, 0));
+    return (entered >= started + 1000 && entered <= GetTickCount64()) ||
+           InterlockedCompareExchange64(&msg->initTimings[A75_INIT12_PIPELINE].started, 0, 0) != 0;
+  }
+  void call(Operation operation, DWORD timeout, HANDLE cancel = nullptr, DWORD initGraceMs = 0,
+            bool interactive = false) {
     checkCancellation(cancel);
     // Shared DX12 copyFrame already waits for workerDone before returning.
     // Composition alone can still have the prior submission in flight here.
@@ -726,20 +856,60 @@ struct NativePluginSession::Impl {
       if (operation == Operation::Render && msg->waitForFrame)
         timeout += FrameCompletionTimeoutMs;
     }
-    const auto started = GetTickCount64();
-    msg->operation = operation;
-    msg->diagnostic[0] = 0;
-    msg->status = E_PENDING;
-    mailboxIdle = false;
-    check(SetEvent(request.value), "Signal wallpaper worker");
+    const auto started = renderPending ? renderStarted : GetTickCount64();
+    if (!renderPending) {
+      msg->operation = operation;
+      msg->diagnostic[0] = 0;
+      msg->status = E_PENDING;
+      mailboxIdle = false;
+      if (interactive)
+        renderStarted = started;
+      check(SetEvent(request.value), "Signal wallpaper worker");
+    }
     HANDLE wait[] = {response.value, process.value, cancel};
-    const DWORD result = WaitForMultipleObjects(cancel ? 3 : 2, wait, FALSE, timeout);
+    // Avoid holding the window/input thread while a shader or asset is loaded.
+    // Subsequent ticks only poll. The deadline always refers to the first send.
+    const DWORD slice = interactive ? (renderPending ? 0 : 8) : timeout;
+    DWORD result = WaitForMultipleObjects(cancel ? 3 : 2, wait, FALSE, slice);
+    if (interactive && result == WAIT_TIMEOUT) {
+      const auto elapsed = GetTickCount64() - started;
+      if (elapsed >= timeout && interactionSinceFrame && !renderGraceUsed &&
+          InterlockedCompareExchange(&msg->lastPhase, 0, 0) == static_cast<LONG>(WorkerPhase::PluginRender) + 1 &&
+          !InterlockedCompareExchange(&msg->compositionDeviceRemoved, 0, 0)) {
+        // Some plugins build pipelines on first input, long after startup.
+        // One allowance per session, never for a GPU wait or an idle hang.
+        renderGraceUsed = true;
+        renderGraceActive = true;
+      }
+      if (renderGraceActive)
+        timeout += RenderGraceMs;
+      if (elapsed < timeout) {
+        renderPending = true;
+        return;
+      }
+    }
+    renderPending = false;
+    if (result == WAIT_TIMEOUT && initGraceMs && operation == Operation::Initialize &&
+        slowPluginStart(started)) {
+      graceUsed = initGraceMs;
+      timeout += graceUsed;
+      result = WaitForMultipleObjects(cancel ? 3 : 2, wait, FALSE, graceUsed);
+    }
     mailboxIdle = result == WAIT_OBJECT_0;
-    if (mailboxIdle && SUCCEEDED(msg->status))
+    if (mailboxIdle && SUCCEEDED(msg->status)) {
+      if (operation == Operation::Render) {
+        lastFrame = GetTickCount64();
+        ++frameCount;
+        interactionSinceFrame = false;
+        renderGraceActive = false;
+      }
       return;
+    }
     const DWORD waitError = result == WAIT_FAILED ? GetLastError() : ERROR_SUCCESS;
     constexpr const char *operations[] = {"Initialize", "Event", "Render", "HitTest", "Exit"};
     std::ostringstream detail;
+    renderTimedOut = operation == Operation::Render &&
+        (result == WAIT_TIMEOUT || (mailboxIdle && msg->status == DXGI_ERROR_WAIT_TIMEOUT));
     if (result == WAIT_TIMEOUT) {
       initializationTimedOutInPlugin = operation == Operation::Initialize &&
           InterlockedCompareExchange(&msg->lastPhase, 0, 0) == static_cast<LONG>(WorkerPhase::PluginCreate) + 1;
@@ -777,7 +947,7 @@ struct NativePluginSession::Impl {
               unsigned width, unsigned height, const std::string &json,
               LUID compositionAdapter = {}, HANDLE compositionSurface = nullptr,
               bool premultipliedAlpha = false, DWORD initializeTimeout = 5000,
-              HANDLE cancel = nullptr) {
+              HANDLE cancel = nullptr, DWORD initGraceMs = 0) {
     checkCancellation(cancel);
     const fs::path root = fs::absolute(packPath).lexically_normal();
     const fs::path relative =
@@ -789,15 +959,19 @@ struct NativePluginSession::Impl {
     if ((!device && !device12 && !compositionSurface) || width == 0 || height == 0 ||
         width > 16384 || height > 16384)
       throw std::runtime_error("Invalid wallpaper render target");
+    if (GetSystemMetrics(SM_SHUTTINGDOWN))
+      throw std::runtime_error("Windows session is shutting down; worker launch cancelled");
     const auto temp = fs::temp_directory_path();
-    static std::once_flag cleanup;
-    std::call_once(cleanup, [&] {
+    auto due = nextCleanupScan.load(std::memory_order_relaxed);
+    if (due <= GetTickCount64() &&
+        nextCleanupScan.compare_exchange_strong(due, MAXULONGLONG, std::memory_order_relaxed)) {
       try {
         detail::retryWorkerCleanup(temp, DeleteAppContainerProfile);
       } catch (...) {
+        requestCleanupScan();
         OutputDebugStringA("Action75 Worker cleanup: could not scan pending records\n");
       }
-    });
+    }
     checkCancellation(cancel);
     auto identity = idString();
     profile = L"Action75.Wallpaper." + identity;
@@ -816,12 +990,16 @@ struct NativePluginSession::Impl {
     SECURITY_ATTRIBUTES stageAccess{sizeof(stageAccess), descriptor.value, FALSE};
     auto newStage = temp / (std::wstring(StagePrefix) + identity);
     check(CreateDirectoryW(newStage.c_str(), &stageAccess), "Create private worker directory");
-    stage = newStage;
+    stage = std::move(newStage);
+    // Keep the marker open without delete sharing while copying. A killed host
+    // leaves a reclaimable partial stage even if the worker was never created.
+    Handle lease;
+    recordPendingCleanup(stage, nullptr, &lease);
     const auto pack = stage / L"pack";
-    copyPack(extendedPath(root), extendedPath(pack), cancel);
+    copyPack(extendedPath(root), extendedPath(pack), cancel, retry);
     checkCancellation(cancel);
     const auto exe = stage / L"Action75WallpaperWorker.exe";
-    copyNewFile(fs::path(hostFile()).parent_path() / exe.filename(), exe, cancel);
+    copyNewFile(fs::path(hostFile()).parent_path() / exe.filename(), exe, cancel, retry, fs::path("host") / exe.filename());
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     request.reset(CreateEventW(&inherit, FALSE, FALSE, nullptr));
     response.reset(CreateEventW(&inherit, FALSE, FALSE, nullptr));
@@ -927,14 +1105,21 @@ struct NativePluginSession::Impl {
           "Create desktop ACL");
     SECURITY_ATTRIBUTES desktopAccess{sizeof(desktopAccess), desktopDescriptor.value, FALSE};
     desktop = CreateDesktopW(desktopName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, &desktopAccess);
+    if (!desktop && GetLastError() == ERROR_DLL_INIT_FAILED_LOGOFF)
+      throw std::runtime_error("Create private worker desktop (Win32 624): window station shutting down");
     check(desktop != nullptr, "Create private worker desktop");
-    Attributes attributes;
     SECURITY_CAPABILITIES capabilities{sid, nullptr, 0, 0};
+    std::vector<HANDLE> handles{mapping.value, request.value, response.value, shared.value};
+    if (sharedFence.value) handles.push_back(sharedFence.value);
+    Attributes attributes;
+    // Join atomically, so a host killed immediately after CreateProcess cannot
+    // strand a suspended process with the image and its private desktop pinned.
+    check(UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                                    &job.value, sizeof(job.value), nullptr, nullptr),
+          "Configure worker job");
     check(UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                                     &capabilities, sizeof(capabilities), nullptr, nullptr),
           "Configure worker AppContainer");
-    std::vector<HANDLE> handles{mapping.value, request.value, response.value, shared.value};
-    if (sharedFence.value) handles.push_back(sharedFence.value);
     check(UpdateProcThreadAttribute(attributes.list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(),
                                     handles.size()*sizeof(HANDLE), nullptr, nullptr),
           "Limit inherited handles");
@@ -975,16 +1160,15 @@ struct NativePluginSession::Impl {
     Handle thread(info.hThread);
     for (auto handle : handles)
       check(SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0), "Seal inherited handle");
-    check(AssignProcessToJobObject(job.value, process.value), "Confine wallpaper to job");
-    // A forced host exit bypasses both the destructor and deferred cleanup.
-    // Record the worker identity before it runs, never reclaim a live stage.
-    recordPendingCleanup(stage, process.value);
+    // Transfer the record to the actual worker before releasing the lease.
+    recordPendingCleanup(stage, process.value, &lease);
+    lease.reset();
     msg->width = width;
     msg->height = height;
     textField(msg->settings, sizeof(msg->settings), json.c_str());
     workerStart = GetTickCount64();
     check(ResumeThread(thread.value) != static_cast<DWORD>(-1), "Start wallpaper worker");
-    call(Operation::Initialize, initializeTimeout, cancel);
+    call(Operation::Initialize, initializeTimeout, cancel, initGraceMs);
     this->width = width;
     this->height = height;
     hasHitTest = msg->hit >= 0;
@@ -1000,8 +1184,10 @@ unsigned NativePluginSession::renderAbi() const noexcept {
 }
 void NativePluginSession::stop() noexcept {
   // Recovery still needs the Worker's device-loss report after the mailbox is unmapped.
-  if (impl_)
+  if (impl_) {
     stoppedWithCompositionDeviceLoss_ = compositionDeviceLost();
+    renderTimedOut_ = impl_->renderTimedOut;
+  }
   impl_.reset();
 }
 std::string NativePluginSession::diagnosticSummary() const {
@@ -1020,6 +1206,7 @@ bool NativePluginSession::start(ID3D11Device *device, const fs::path &root, cons
     auto candidate = std::make_unique<Impl>();
     candidate->launch(device, nullptr, root, module, width, height, json, {}, nullptr, false, 5000, cancel);
     impl_ = std::move(candidate);
+    renderTimedOut_ = false;
     return true;
   } catch (const std::exception &e) {
     error = e.what();
@@ -1028,32 +1215,47 @@ bool NativePluginSession::start(ID3D11Device *device, const fs::path &root, cons
 }
 bool NativePluginSession::start12(ID3D12Device *device,const fs::path &root,const fs::path &module,
                                   unsigned width,unsigned height,const std::string &json,std::string &error,
-                                  DWORD initializeTimeout, HANDLE cancel) {
+                                  DWORD initializeTimeout, HANDLE cancel, DWORD initGraceMs) {
   try {
     auto candidate=std::make_unique<Impl>();
-    candidate->launch(nullptr,device,root,module,width,height,json,{},nullptr,false,initializeTimeout,cancel);
+    candidate->launch(nullptr,device,root,module,width,height,json,{},nullptr,false,initializeTimeout,cancel,initGraceMs);
     impl_=std::move(candidate);
+    renderTimedOut_ = false;
     return true;
   } catch(const std::exception &e) { error=e.what(); return false; }
 }
 bool NativePluginSession::startComposition(LUID adapter, HANDLE surface, const fs::path &root,
                                             const fs::path &module, unsigned width, unsigned height,
                                             const std::string &json, std::string &error, bool premultipliedAlpha,
-                                            DWORD initializeTimeout, HANDLE cancel) {
+                                            DWORD initializeTimeout, HANDLE cancel, DWORD initGraceMs) {
   initializationTimedOutInPlugin_ = false;
+  stagingBusy_ = false;
   compositionDeviceUnsupported_ = false;
   auto candidate = std::make_unique<Impl>();
   try {
     candidate->launch(nullptr, nullptr, root, module, width, height, json, adapter, surface,
-                      premultipliedAlpha, initializeTimeout, cancel);
+                      premultipliedAlpha, initializeTimeout, cancel, initGraceMs);
     impl_ = std::move(candidate);
+    renderTimedOut_ = false;
     return true;
   } catch (const std::exception &failure) {
     initializationTimedOutInPlugin_ = candidate->initializationTimedOutInPlugin;
+    stagingBusy_ = candidate->retry.exhausted;
     compositionDeviceUnsupported_ = candidate->compositionDeviceUnsupported;
     error = failure.what();
     return false;
   }
+}
+void NativePluginSession::requestPreview(bool enabled, bool due) {
+  if (impl_ && impl_->composition && !renderPending())
+    impl_->msg->previewRequested = enabled ? (due ? 2u : 1u) : 0u;
+}
+const PreviewPixels *NativePluginSession::previewFrame() const {
+  return impl_ && impl_->composition && !renderPending() && impl_->msg->previewReady
+      ? &impl_->msg->previewPixels : nullptr;
+}
+bool NativePluginSession::renderPending() const noexcept {
+  return impl_ && impl_->renderPending;
 }
 bool NativePluginSession::renderComposition(double seconds, int32_t &delay, CompositionFrame frame,
                                              HRESULT &present, std::string &error, HANDLE cancel) {
@@ -1062,10 +1264,20 @@ bool NativePluginSession::renderComposition(double seconds, int32_t &delay, Comp
     return false;
   }
   try {
-    impl_->msg->seconds = seconds;
-    impl_->msg->waitForFrame = frame != CompositionFrame::Present;
-    impl_->msg->presentPreparedFrame = frame == CompositionFrame::Prepare;
-    impl_->call(Operation::Render, 500, cancel);
+    const bool interactive = frame == CompositionFrame::Interactive;
+    if (!renderPending()) {
+      impl_->msg->seconds = seconds;
+      impl_->msg->waitForFrame = frame == CompositionFrame::Validate || frame == CompositionFrame::Prepare;
+      impl_->msg->presentPreparedFrame = frame == CompositionFrame::Prepare;
+    } else if (!interactive) {
+      throw std::runtime_error("Cannot validate a pending composition frame");
+    }
+    impl_->call(Operation::Render, 500, cancel, 0, interactive);
+    if (renderPending()) {
+      delay = 0;
+      present = DXGI_ERROR_WAS_STILL_DRAWING;
+      return true;
+    }
     delay = impl_->msg->delay;
     present = impl_->msg->presentResult;
     if (delay < -1 || (FAILED(present) &&
@@ -1109,6 +1321,10 @@ bool NativePluginSession::render12(double seconds,int32_t &nextDelay,const Copy1
   }
 }
 bool NativePluginSession::event(const A75Event &event, std::string &error) {
+  if (renderPending()) {
+    error = "Wallpaper render is pending";
+    return false;
+  }
   if (!impl_) {
     error = "Wallpaper worker is inactive";
     return false;
@@ -1123,7 +1339,10 @@ bool NativePluginSession::event(const A75Event &event, std::string &error) {
     msg->y = event.y;
     textField(msg->code, sizeof(msg->code), event.code);
     textField(msg->settings, sizeof(msg->settings), event.settings_json);
+    impl_->lastEventType = event.type;
     impl_->call(Operation::Event, 250);
+    if (event.type == A75_KEY_DOWN || event.type == A75_POINTER_DOWN)
+      impl_->interactionSinceFrame = true;
     impl_->patch.assign(msg->patch, strnlen_s(msg->patch, sizeof(msg->patch) - 1));
     return true;
   } catch (const std::exception &e) {
@@ -1142,7 +1361,7 @@ bool NativePluginSession::hitTest(float x, float y, bool &hit, std::string &erro
     return false;
   }
   try {
-    if (!impl_->hasHitTest) {
+    if (renderPending() || !impl_->hasHitTest) {
       hit = false;
       return true;
     }

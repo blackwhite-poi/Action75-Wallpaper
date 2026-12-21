@@ -3,7 +3,7 @@ use reqwest::Url;
 #[cfg(not(feature = "update-qa"))]
 use reqwest::{
     blocking::{Client, Response},
-    header::{ACCEPT, LOCATION},
+    header::{ACCEPT, LOCATION, RANGE},
     redirect::Policy,
 };
 use semver::Version;
@@ -21,10 +21,24 @@ const GITEE_REPO: &str = "black_and_white_poi/Action75-Wallpaper";
 #[cfg(not(feature = "update-qa"))]
 const GITEE_MANIFEST: &str = "Action75-Wallpaper-Update.json";
 pub const INSTALLER_VERIFICATION_FAILED: &str = "安装包长度或 SHA-256 校验失败";
+pub const INSTALLER_BUSY: &str = "安装包仍被占用";
 
 const METADATA_LIMIT: u64 = 2 * 1024 * 1024;
 const ASSET_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const TEMP_PREFIX: &str = "Action75-update-";
+
+#[cfg(not(feature = "update-qa"))]
+mod transfer;
+pub mod notes;
+
+#[derive(Clone, Copy, Debug)]
+pub struct DownloadProgress {
+    pub source: &'static str,
+    pub probing: bool,
+    pub downloaded: u64,
+    pub total: u64,
+    pub bytes_per_second: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -151,7 +165,7 @@ fn client(timeout: Duration) -> Result<Client, String> {
     Client::builder()
         .https_only(true)
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(12))
+        .connect_timeout(Duration::from_secs(5))
         .timeout(timeout)
         .user_agent(concat!("Action75-Wallpaper/", env!("CARGO_PKG_VERSION")))
         .build()
@@ -188,38 +202,75 @@ fn fixture() -> Result<PathBuf, String> {
 }
 
 pub fn check() -> Result<Option<Release>, String> {
+    check_impl(None)
+}
+
+/// Keep the verified GitHub response for an offline restart, even if the
+/// network disappears between checking for updates and starting setup.
+pub fn check_with_cache(root: &Path) -> Result<Option<Release>, String> {
+    check_impl(Some(root))
+}
+
+fn check_impl(root: Option<&Path>) -> Result<Option<Release>, String> {
     cleanup_downloads();
     let repo = repository()?;
     let installed = env!("CARGO_PKG_VERSION");
+    let github_release = |bytes: &[u8]| {
+        let release = select(bytes, repo, installed)?;
+        if let (Some(root), Some(found)) = (root, &release) {
+            notes::cache_response(root, &found.version, bytes);
+        }
+        Ok(release)
+    };
     #[cfg(feature = "update-qa")]
     {
         let bytes = read_metadata(
             fs::File::open(fixture()?.join("release.json")).map_err(|_| "读取测试发行信息失败")?,
         )?;
-        select(&bytes, repo, installed)
+        github_release(&bytes)
     }
     #[cfg(not(feature = "update-qa"))]
     {
-        let client = client(Duration::from_secs(25))?;
-        let github = client
-            .get(format!(
-                "https://api.github.com/repos/{repo}/releases/latest"
-            ))
-            .header(ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .send()
-            .map_err(|_| "无法连接 GitHub 更新服务".to_owned())
-            .and_then(read_release_response)
-            .and_then(|bytes| select(&bytes, repo, installed));
-        match github {
-            Ok(release) => Ok(release),
-            Err(error) if repo == DEFAULT_REPO => match check_gitee(&client, installed) {
-                Ok(Some(release)) => Ok(Some(release)),
-                Ok(None) => Err(format!("{error}；Gitee 镜像暂未发现比当前版本更新的安装包")),
-                Err(mirror) => Err(format!("{error}；Gitee 镜像：{mirror}")),
-            },
-            Err(error) => Err(error),
+        let client = client(Duration::from_secs(8))?;
+        let github = |timeout: Duration| {
+            client
+                .get(format!(
+                    "https://api.github.com/repos/{repo}/releases/latest"
+                ))
+                .timeout(timeout)
+                .header(ACCEPT, "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .send()
+                .map_err(|_| "无法连接 GitHub 更新服务".to_owned())
+                .and_then(read_release_response)
+                .and_then(|bytes| github_release(&bytes))
+        };
+        let full = Duration::from_secs(8);
+        if repo != DEFAULT_REPO {
+            return github(full);
         }
+        let mirror = check_gitee(&client, installed);
+        // A secondary check for a staggered rollout must not delay a
+        // successful "up to date" response by the full failover timeout.
+        let budget = if matches!(mirror, Ok(None)) {
+            Duration::from_secs(2)
+        } else {
+            full
+        };
+        prefer_gitee(mirror, || github(budget))
+    }
+}
+
+#[cfg(not(feature = "update-qa"))]
+fn prefer_gitee(
+    gitee: Result<Option<Release>, String>,
+    github: impl FnOnce() -> Result<Option<Release>, String>,
+) -> Result<Option<Release>, String> {
+    // The two release feeds can be published a few minutes apart.
+    match gitee {
+        Ok(Some(release)) => Ok(Some(release)),
+        Ok(None) => github().or(Ok(None)),
+        Err(error) => github().map_err(|other| format!("Gitee：{error}；GitHub：{other}")),
     }
 }
 
@@ -255,7 +306,9 @@ fn select_gitee(metadata: &[u8], tag: &str, version: &str) -> Result<Release, St
     Ok(Release {
         version: version.to_owned(),
         url: gitee_release_url(tag, &name),
-        mirror_url: None,
+        mirror_url: Some(format!(
+            "https://github.com/{DEFAULT_REPO}/releases/download/{tag}/{name}"
+        )),
         name,
         size: manifest.size,
         digest: parse_digest(Some(&manifest.digest))?,
@@ -267,6 +320,8 @@ fn check_gitee(client: &Client, installed: &str) -> Result<Option<Release>, Stri
     #[derive(Deserialize)]
     struct MirrorRelease {
         tag_name: String,
+        #[serde(default)]
+        draft: bool,
         prerelease: bool,
         assets: Vec<Asset>,
     }
@@ -279,7 +334,7 @@ fn check_gitee(client: &Client, installed: &str) -> Result<Option<Release>, Stri
             .map_err(|_| "无法连接更新服务")?,
     )?;
     let latest: MirrorRelease = serde_json::from_slice(&bytes).map_err(|_| "发布信息格式无效")?;
-    if latest.prerelease {
+    if latest.draft || latest.prerelease {
         return Ok(None);
     }
     let Some(version) = newer_version(&latest.tag_name, installed)? else {
@@ -301,7 +356,10 @@ fn check_gitee(client: &Client, installed: &str) -> Result<Option<Release>, Stri
     if !has_asset(&installer, &gitee_release_url(&latest.tag_name, &installer)) {
         return Err("镜像缺少该版本的正式安装包".into());
     }
-    let response = request_asset(client, &manifest_url, None)?;
+    let response = request_asset(client, &manifest_url, 0)?;
+    if response.status().as_u16() != 200 {
+        return Err(status_error(response.status().as_u16()));
+    }
     select_gitee(&read_metadata(response)?, &latest.tag_name, version).map(Some)
 }
 
@@ -350,7 +408,7 @@ fn gitee_redirect(previous: &Url, location: &str) -> Result<Url, String> {
 }
 
 #[cfg(not(feature = "update-qa"))]
-fn request_asset(client: &Client, source: &str, size: Option<u64>) -> Result<Response, String> {
+fn request_asset(client: &Client, source: &str, offset: u64) -> Result<Response, String> {
     let mut url = Url::parse(source).map_err(|_| "官方下载地址无效")?;
     let redirect = if url.host_str() == Some("gitee.com") {
         gitee_redirect
@@ -358,21 +416,13 @@ fn request_asset(client: &Client, source: &str, size: Option<u64>) -> Result<Res
         redirect_target
     };
     for _ in 0..=4 {
-        let response = client
-            .get(url.clone())
-            .send()
-            .map_err(|_| "连接官方安装包下载服务失败")?;
+        let mut request = client.get(url.clone());
+        if offset > 0 {
+            request = request.header(RANGE, format!("bytes={offset}-"));
+        }
+        let response = request.send().map_err(|_| "连接官方安装包下载服务失败")?;
         match response.status().as_u16() {
-            200 => {
-                if response
-                    .content_length()
-                    .zip(size)
-                    .is_some_and(|(len, expected)| len != expected)
-                {
-                    return Err("安装包下载长度与官方信息不符".into());
-                }
-                return Ok(response);
-            }
+            200 | 206 | 416 => return Ok(response),
             301 | 302 | 303 | 307 | 308 => {
                 let location = response
                     .headers()
@@ -387,8 +437,21 @@ fn request_asset(client: &Client, source: &str, size: Option<u64>) -> Result<Res
     Err("安装包下载重定向次数过多".into())
 }
 
+#[cfg(any(test, feature = "update-qa"))]
 fn verify_stream(
     mut reader: impl Read,
+    output: impl Write,
+    release: &Release,
+) -> Result<(), String> {
+    verify_chunks(
+        |buf, _| reader.read(buf).map_err(|_| "读取安装包失败，请重试".to_owned()),
+        output,
+        release,
+    )
+}
+
+fn verify_chunks(
+    mut read: impl FnMut(&mut [u8], u64) -> Result<usize, String>,
     mut output: impl Write,
     release: &Release,
 ) -> Result<(), String> {
@@ -396,9 +459,7 @@ fn verify_stream(
     let mut written = 0u64;
     let mut chunk = [0u8; 64 * 1024];
     loop {
-        let count = reader
-            .read(&mut chunk)
-            .map_err(|_| "读取安装包失败，请重试")?;
+        let count = read(&mut chunk, written)?;
         if count == 0 {
             break;
         }
@@ -417,21 +478,46 @@ fn verify_stream(
     Ok(())
 }
 
+// One finite budget across opening and reading the entire file. A byte-range
+// lock can allow the open but reject any individual chunk with Win32 33.
+fn retry_file_busy<T>(
+    backoff: &mut impl Iterator<Item = u64>,
+    action: &str,
+    offset: u64,
+    mut attempt: impl FnMut() -> std::io::Result<T>,
+) -> Result<T, String> {
+    loop {
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if matches!(error.raw_os_error(), Some(32 | 33)) => {
+                let Some(delay) = backoff.next() else {
+                    return Err(format!("{INSTALLER_BUSY}，{action}时偏移 {offset} 字节，{error}"));
+                };
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            Err(error) => return Err(format!("{action}安装包失败，偏移 {offset} 字节，{error}")),
+        }
+    }
+}
+
 /// Verify the exact file held open and deny write/delete sharing until the
 /// caller drops the handle after handing off to the installer.
 pub fn lock_verified(path: &Path, release: &Release) -> Result<fs::File, String> {
     use std::io::Seek;
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     };
 
-    let mut file = fs::OpenOptions::new()
-        .read(true)
+    // A new executable may be scanned between closing the download and
+    // the verified handoff. Retry sharing conflicts only, without relaxing
+    // the sharing policy. Validate the file actually acquired after waiting.
+    let mut open = fs::OpenOptions::new();
+    open.read(true)
         .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)
-        .map_err(|_| "安装包已移动、被占用或无法打开".to_string())?;
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    let mut backoff = [25, 50, 100, 200, 250, 250, 250, 250, 250, 250, 125].into_iter();
+    let mut file = retry_file_busy(&mut backoff, "打开", 0, || open.open(path))?;
     let meta = file.metadata().map_err(|_| "无法读取安装包属性")?;
     if !meta.is_file()
         || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
@@ -439,11 +525,18 @@ pub fn lock_verified(path: &Path, release: &Release) -> Result<fs::File, String>
     {
         return Err("安装包类型或长度已改变".into());
     }
-    verify_stream(&mut file, std::io::sink(), release)?;
+    verify_chunks(
+        |chunk, offset| {
+            retry_file_busy(&mut backoff, "读取", offset, || file.seek_read(chunk, offset))
+        },
+        std::io::sink(),
+        release,
+    )?;
     file.rewind().map_err(|_| "无法重新定位已验证的安装包")?;
     Ok(file)
 }
 
+#[cfg(any(test, feature = "update-qa"))]
 fn save_verified(
     reader: impl Read,
     release: &Release,
@@ -462,28 +555,40 @@ fn save_verified(
 }
 
 pub fn download(release: &Release) -> Result<PathBuf, String> {
+    download_with_progress(release, |_| {})
+}
+
+pub fn download_with_progress(
+    release: &Release,
+    progress: impl FnMut(DownloadProgress),
+) -> Result<PathBuf, String> {
     // version is public for the UI; reject a caller-mutated display version.
     if release.name != format!("Action75-Wallpaper-Setup-{}-x64.exe", release.version) {
         return Err("安装包与所选版本不一致".into());
     }
     #[cfg(feature = "update-qa")]
     {
+        let mut progress = progress;
+        let status = DownloadProgress {
+            source: "离线",
+            probing: false,
+            downloaded: 0,
+            total: release.size,
+            bytes_per_second: 0,
+        };
+        progress(status);
         let source =
             fs::File::open(fixture()?.join(&release.name)).map_err(|_| "读取测试安装包失败")?;
-        save_verified(source, release, &std::env::temp_dir())
+        let verified = save_verified(source, release, &std::env::temp_dir())?;
+        progress(DownloadProgress {
+            downloaded: release.size,
+            ..status
+        });
+        Ok(verified)
     }
     #[cfg(not(feature = "update-qa"))]
     {
-        let client = client(Duration::from_secs(300))?;
-        let download_from = |url| {
-            let source = request_asset(&client, url, Some(release.size))?;
-            save_verified(source, release, &std::env::temp_dir())
-        };
-        match (download_from(&release.url), release.mirror_url.as_deref()) {
-            (Err(error), Some(mirror)) => download_from(mirror)
-                .map_err(|mirror_error| format!("{error}；Gitee 镜像：{mirror_error}")),
-            (result, _) => result,
-        }
+        transfer::download(release, progress)
     }
 }
 
@@ -618,6 +723,29 @@ mod tests {
     }
     #[cfg(not(feature = "update-qa"))]
     #[test]
+    fn prefer_gitee_but_check_github_for_a_lagging_or_unavailable_feed() {
+        let release = || inspect(&metadata("v1.0.0"));
+        assert!(
+            prefer_gitee(release(), || panic!("unnecessary second request"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(prefer_gitee(Ok(None), release).unwrap().is_some());
+        assert!(
+            prefer_gitee(Err("failed".into()), release)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            prefer_gitee(Ok(None), || Err("offline".into()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(prefer_gitee(Err("bad".into()), || Err("offline".into())).is_err());
+    }
+
+    #[cfg(not(feature = "update-qa"))]
+    #[test]
     fn mirror_uses_only_the_official_release_and_verified_bytes() {
         let github = inspect(&metadata("v0.4.0")).unwrap().unwrap();
         let data = json!({
@@ -627,6 +755,7 @@ mod tests {
         let bytes = serde_json::to_vec(&data).unwrap();
         let mirror = select_gitee(&bytes, "v0.4.0", "0.4.0").unwrap();
         assert_eq!(Some(&mirror.url), github.mirror_url.as_ref());
+        assert_eq!(Some(&github.url), mirror.mirror_url.as_ref());
         assert!(select_gitee(&bytes, "v0.4.1", "0.4.1").is_err());
         assert!(verify_stream(&b"abd"[..], Vec::new(), &mirror).is_err());
         assert!(verify_stream(&b"abc"[..], Vec::new(), &mirror).is_ok());
@@ -692,6 +821,77 @@ mod tests {
         fs::write(&path, b"shorter?").unwrap();
         assert!(lock_verified(&path, &r).is_err());
         fs::rename(&path, &moved).unwrap();
+    }
+
+    #[test]
+    fn handoff_retries_transient_conflicts_then_revalidates_the_acquired_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = inspect(&metadata("v0.4.0")).unwrap().unwrap();
+        for changed in [false, true] {
+            let path = save_verified(&b"abc"[..], &r, dir.path()).unwrap();
+            let mut writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                if changed {
+                    writer.write_all(b"abd").unwrap();
+                }
+            });
+            let result = lock_verified(&path, &r);
+            release.join().unwrap();
+            if changed {
+                assert_eq!(result.unwrap_err(), INSTALLER_VERIFICATION_FAILED);
+            } else {
+                assert!(result.is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn handoff_retries_locked_first_or_later_bytes_without_hashing_a_chunk_twice() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{LockFile, UnlockFile}};
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..140_000).map(|i| (i % 251) as u8).collect();
+        let mut r = inspect(&metadata("v0.4.0")).unwrap().unwrap();
+        r.size = payload.len() as u64;
+        r.digest = Sha256::digest(&payload).into();
+        let path = save_verified(&payload[..], &r, dir.path()).unwrap();
+        for offset in [0, 65_536] {
+            let locker = fs::File::open(&path).unwrap();
+            unsafe { LockFile(HANDLE(locker.as_raw_handle()), offset, 0, 1, 0).unwrap() };
+            let unlock = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(80));
+                unsafe { UnlockFile(HANDLE(locker.as_raw_handle()), offset, 0, 1, 0).unwrap() };
+            });
+            let mut verified = lock_verified(&path, &r).unwrap();
+            unlock.join().unwrap();
+            let mut bytes = Vec::new();
+            verified.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, payload);
+        }
+    }
+
+    #[test]
+    fn file_busy_budget_is_shared_and_unrelated_errors_do_not_retry() {
+        let mut backoff = [0,0].into_iter();
+        let mut calls = 0;
+        let first = retry_file_busy(&mut backoff, "打开", 0, || {
+            calls += 1;
+            if calls == 1 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(()) }
+        });
+        assert!(first.is_ok());
+        let err = retry_file_busy::<()>(&mut backoff, "读取", 65536, || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(33))
+        }).unwrap_err();
+        assert_eq!(calls, 4);
+        assert!(err.starts_with(INSTALLER_BUSY) && err.contains("65536"));
+        let err = retry_file_busy::<()>(&mut [0].into_iter(), "读取", 0, || {
+            calls += 1;
+            Err(std::io::Error::from_raw_os_error(5))
+        }).unwrap_err();
+        assert_eq!(calls, 5);
+        assert!(!err.starts_with(INSTALLER_BUSY));
     }
 
     #[test]

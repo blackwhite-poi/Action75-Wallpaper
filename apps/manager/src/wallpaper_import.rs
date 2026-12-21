@@ -2,6 +2,7 @@
 //! a revision directory, so the player can keep its loaded version during an update.
 mod archive;
 mod media;
+mod revisions;
 pub use archive::{prepare_catalog_zip, prepare_zip, prepare_zip_cancellable};
 mod trial;
 pub use media::{media_filter_pattern, prepare_media};
@@ -54,10 +55,19 @@ struct Installed {
     before: Vec<u8>,
     id: String,
     name: String,
+    name_en: Option<String>,
     revision: Option<String>,
 }
 
 impl Installed {
+    fn display_name(&self) -> &str {
+        if crate::i18n::english() {
+            self.name_en.as_deref().unwrap_or(&self.name)
+        } else {
+            &self.name
+        }
+    }
+
     fn original(&self) -> PathBuf {
         match &self.revision {
             Some(revision) => self.directory.join(VERSIONS).join(revision),
@@ -214,11 +224,7 @@ fn remove_owned_directory(parent: &Path, path: &Path) {
 }
 
 impl Stage {
-    fn create(library: &Path) -> Result<Self, String> {
-        let parent = private_directory(&library.join(STAGING))?;
-        if parent.parent() != Some(library) {
-            return Err("导入暂存目录超出壁纸库".into());
-        }
+    fn lock(parent: &Path) -> Result<File, String> {
         let lock_path = parent.join("lock");
         let lock = OpenOptions::new()
             .read(true)
@@ -229,7 +235,16 @@ impl Stage {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(&lock_path)
             .map_err(|e| path_error("其他导入正在进行，或无法锁定壁纸库", &lock_path, e))?;
-        assert_open_file(&parent, &lock, &lock_path)?;
+        assert_open_file(parent, &lock, &lock_path)?;
+        Ok(lock)
+    }
+
+    fn create(library: &Path) -> Result<Self, String> {
+        let parent = private_directory(&library.join(STAGING))?;
+        if parent.parent() != Some(library) {
+            return Err("导入暂存目录超出壁纸库".into());
+        }
+        let lock = Self::lock(&parent)?;
         for entry in fs::read_dir(&parent).map_err(|e| e.to_string())?.flatten() {
             if entry.file_name().to_str().is_some_and(valid_revision) {
                 remove_owned_directory(&parent, &entry.path());
@@ -385,7 +400,7 @@ fn validate_manifest(manifest: &Value, package: &Path) -> Result<(), String> {
     for key in fields.keys().map(String::as_str) {
         let allowed = match key {
             "id" | "name" | "version" | "kind" | "description" | "settings" | "preview"
-            | "author" | "license" | "packVersion" => true,
+            | "author" | "license" | "packVersion" | "nameEn" | "descriptionEn" => true,
             "enabled" => manifest[key] == true,
             "background" => matches!(kind, "spriteBurst" | "effekseer" | "image" | "video"),
             "effect" => matches!(kind, "spriteBurst" | "effekseer"),
@@ -395,6 +410,7 @@ fn validate_manifest(manifest: &Value, package: &Path) -> Result<(), String> {
                 matches!(kind, "spriteBurst" | "effekseer") && manifest[key] == false
             }
             "abi" | "entry" | "renderer" => kind == "native",
+            "wakeOnKey" => kind == "native" && manifest[key].is_boolean(),
             "desktopOpacityControl" => {
                 kind == "native" && supported_native_backend(manifest) && manifest[key].is_string()
             }
@@ -584,12 +600,37 @@ fn allowed_package_file(path: &Path, native_entry: Option<&Path>) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Cancellation<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+
+impl Cancellation<'_> {
+    fn check(self) -> Result<(), String> {
+        if self.0.is_some_and(|c| c.load(std::sync::atomic::Ordering::Acquire)) {
+            return Err("已取消导入".into());
+        }
+        Ok(())
+    }
+}
+
+// Copying and comparing a folder, including a video of unrestricted length,
+// must remain interruptible even after a ZIP has finished extracting.
+struct CheckedReader<'a, R>(Cancellation<'a>, R);
+impl<R: Read> Read for CheckedReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.check().map_err(io::Error::other)?;
+        let limit = buf.len().min(128 * 1024);
+        self.1.read(&mut buf[..limit])
+    }
+}
+
 fn collect_files(
+    cancel: Cancellation<'_>,
     base: &Path,
     native_entry: Option<&Path>,
     media_file: Option<&Path>,
 ) -> Result<BTreeMap<PathBuf, u64>, String> {
     fn visit(
+        cancel: Cancellation<'_>,
         base: &Path,
         dir: &Path,
         depth: usize,
@@ -599,6 +640,7 @@ fn collect_files(
         native_entry: Option<&Path>,
         media_file: Option<&Path>,
     ) -> Result<(), String> {
+        cancel.check()?;
         if depth > MAX_DEPTH {
             return Err("包的子目录层级超过 12 层".into());
         }
@@ -606,6 +648,7 @@ fn collect_files(
             return Err(format!("子目录超出包目录（{}）", dir.display()));
         }
         for entry in fs::read_dir(dir).map_err(|e| path_error("无法读取", dir, e))? {
+            cancel.check()?;
             let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
             let relative = path.strip_prefix(base).map_err(|e| e.to_string())?;
@@ -623,6 +666,7 @@ fn collect_files(
             }
             if metadata.is_dir() {
                 visit(
+                    cancel,
                     base,
                     &path,
                     depth + 1,
@@ -656,6 +700,7 @@ fn collect_files(
     }
     let mut files = BTreeMap::new();
     visit(
+        cancel,
         base,
         base,
         0,
@@ -669,12 +714,13 @@ fn collect_files(
 }
 
 fn copy_package(
+    cancel: Cancellation<'_>,
     source: &Path,
     package: &Path,
     native_entry: Option<&Path>,
     media_file: Option<&Path>,
 ) -> Result<(), String> {
-    let files = collect_files(source, native_entry, media_file)?;
+    let files = collect_files(cancel, source, native_entry, media_file)?;
     if media_file.is_some() {
         media::ensure_space(
             package
@@ -685,6 +731,7 @@ fn copy_package(
         )?;
     }
     for (relative, bytes) in files {
+        cancel.check()?;
         let file = open_input(source, &source.join(&relative))?;
         let output = package.join(&relative);
         fs::create_dir_all(output.parent().unwrap())
@@ -694,7 +741,7 @@ fn copy_package(
             .create_new(true)
             .open(&output)
             .map_err(|e| path_error("无法暂存文件", &relative, e))?;
-        let copied = io::copy(&mut file.take(bytes + 1), &mut destination)
+        let copied = io::copy(&mut CheckedReader(cancel, file.take(bytes + 1)), &mut destination)
             .and_then(|copied| destination.sync_all().map(|_| copied))
             .map_err(|e| path_error("无法复制", &relative, e))?;
         if copied != bytes {
@@ -708,6 +755,7 @@ fn copy_package(
 }
 
 fn identical(
+    cancel: Cancellation<'_>,
     candidate: &Path,
     original: &Path,
     native_entry: Option<&Path>,
@@ -720,16 +768,17 @@ fn identical(
         return false;
     };
     let (Ok(a), Ok(b)) = (
-        collect_files(&candidate, native_entry, media_file),
-        collect_files(&original, native_entry, media_file),
+        collect_files(cancel, &candidate, native_entry, media_file),
+        collect_files(cancel, &original, native_entry, media_file),
     ) else {
         return false;
     };
     a == b
         && a.keys().all(|relative| {
             let result = (|| {
-                let mut left = open_input(&candidate, &candidate.join(relative))?;
-                let mut right = open_input(&original, &original.join(relative))?;
+                cancel.check()?;
+                let mut left = CheckedReader(cancel, open_input(&candidate, &candidate.join(relative))?);
+                let mut right = CheckedReader(cancel, open_input(&original, &original.join(relative))?);
                 crate::storage::same_contents(&mut left, &mut right).map_err(|e| e.to_string())
             })();
             result == Ok(true)
@@ -737,6 +786,10 @@ fn identical(
 }
 
 fn find_installed(root: &Path, library: &Path, id: &str) -> Result<Option<Installed>, String> {
+    find_installed_checked(root, library, id, Cancellation::default())
+}
+
+fn find_installed_checked(root: &Path, library: &Path, id: &str, cancel: Cancellation<'_>) -> Result<Option<Installed>, String> {
     let mut scanned = Vec::new();
     let mut matches = Vec::new();
     let bundled_root = fs::canonicalize(root.join("wallpapers-native")).ok();
@@ -759,6 +812,7 @@ fn find_installed(root: &Path, library: &Path, id: &str) -> Result<Option<Instal
         let from_bundled_root = bundled_root.as_deref() == Some(folder.as_path());
         scanned.push(folder);
         for entry in entries.flatten() {
+            cancel.check()?;
             let dir = entry.path();
             if bundled_only
                 && !dir
@@ -809,6 +863,7 @@ fn find_installed(root: &Path, library: &Path, id: &str) -> Result<Option<Instal
                     before,
                     id: existing_id.to_owned(),
                     name: value["name"].as_str().unwrap_or(existing_id).to_owned(),
+                    name_en: crate::i18n::authored(&value, "nameEn").map(str::to_owned),
                     revision,
                 },
                 bundled,
@@ -821,7 +876,12 @@ fn find_installed(root: &Path, library: &Path, id: &str) -> Result<Option<Instal
                 .iter()
                 .enumerate()
                 .filter_map(|(index, (entry, _))| entry.revision.is_some().then_some(index));
-            let winner = managed.next().unwrap_or(bundled);
+            let legacy = matches.iter().position(|(entry, stock)| {
+                !stock && parse_manifest(&entry.before).is_ok_and(|m| {
+                    wallpaper_library::legacy_import(root, &entry.directory, &entry.id, m["abi"] == 2)
+                })
+            });
+            let winner = managed.next().or(legacy).unwrap_or(bundled);
             if managed.next().is_none() {
                 return Ok(Some(matches.swap_remove(winner).0));
             }
@@ -846,20 +906,15 @@ pub fn prepare_cancellable(
     source: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<Preparation, String> {
-    let check = || {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            Err("已取消导入".to_owned())
-        } else {
-            Ok(())
-        }
-    };
-    check()?;
-    let result = prepare_with_trial(root, source, |pack| {
-        check()?;
+    let flag = Cancellation(Some(cancel));
+    flag.check()?;
+    let result = prepare_checked(root, source, flag, |pack| {
+        flag.check()?;
         pack.verify_trial_cancellable(Some(cancel))
-    })?;
-    check()?;
-    Ok(result)
+    });
+    // An IO error racing a requested stop must not mask the cancellation.
+    flag.check()?;
+    result
 }
 
 fn author_source(
@@ -902,6 +957,15 @@ fn prepare_with_trial(
     source: &Path,
     verify: impl FnOnce(&PreparedImport) -> Result<(), String>,
 ) -> Result<Preparation, String> {
+    prepare_checked(root, source, Cancellation::default(), verify)
+}
+
+fn prepare_checked(
+    root: &Path,
+    source: &Path,
+    cancel: Cancellation<'_>,
+    verify: impl FnOnce(&PreparedImport) -> Result<(), String>,
+) -> Result<Preparation, String> {
     let source = plain_directory(source)?;
     let manifest_path = source.join("manifest.json");
     if !manifest_path.is_file() {
@@ -925,14 +989,14 @@ fn prepare_with_trial(
         return Err("请单独选择作者的壁纸文件夹".into());
     }
     let stage = Stage::create(&library)?;
-    let existing = find_installed(root, &library, &id)?;
+    let existing = find_installed_checked(root, &library, &id, cancel)?;
     if let Some(installed) = &existing
         && source == installed.directory
         && before == installed.before
     {
         return Ok(Preparation::Installed(Receipt {
             id: installed.id.clone(),
-            name: installed.name.clone(),
+            name: installed.display_name().to_owned(),
             updated: false,
         }));
     }
@@ -953,6 +1017,7 @@ fn prepare_with_trial(
         .map(|formats| resource_path(&manifest["background"], "background", formats))
         .transpose()?;
     copy_package(
+        cancel,
         &source,
         &package,
         native_entry.as_deref(),
@@ -964,6 +1029,7 @@ fn prepare_with_trial(
     validate_manifest(&manifest, &package)?;
     if let Some(installed) = &existing {
         if identical(
+            cancel,
             &package,
             &installed.original(),
             native_entry.as_deref(),
@@ -971,7 +1037,7 @@ fn prepare_with_trial(
         ) {
             return Ok(Preparation::Installed(Receipt {
                 id: installed.id.clone(),
-                name: installed.name.clone(),
+                name: installed.display_name().to_owned(),
                 updated: false,
             }));
         }
@@ -1103,7 +1169,11 @@ impl PreparedImport {
     pub fn update_names(&self) -> Option<(&str, &str)> {
         self.existing
             .as_ref()
-            .map(|existing| (existing.name.as_str(), self.name.as_str()))
+            .map(|existing| (existing.display_name(), self.display_name()))
+    }
+
+    fn display_name(&self) -> &str {
+        crate::i18n::display(&self.manifest, "name", "nameEn").unwrap_or(&self.name)
     }
 
     pub fn publish(mut self) -> Result<Receipt, String> {
@@ -1147,13 +1217,7 @@ impl PreparedImport {
                 remove_owned_directory(&versions, &new);
                 return Err(format!("无法替换清单，旧版本仍可使用。{error}"));
             }
-            prune_versions(
-                &self.root,
-                &self.id,
-                &versions,
-                revision,
-                existing.revision.as_deref(),
-            );
+            revisions::after_publish(&self.root, &self.stage, existing, &versions);
         } else {
             let envelope = self.stage.directory.join("publish");
             let versions = envelope.join(VERSIONS);
@@ -1164,42 +1228,14 @@ impl PreparedImport {
             move_directory(&envelope, &self.library.join(&self.id))?;
         }
         Ok(Receipt {
+            name: self.display_name().to_owned(),
             id: self.id,
-            name: self.name,
             updated,
         })
     }
 }
 
-fn prune_versions(root: &Path, id: &str, folder: &Path, current: &str, previous: Option<&str>) {
-    let Ok(response) = crate::command(
-        root,
-        json!({"action": "getProtectedImportRevisions", "id": id}),
-    ) else {
-        return;
-    };
-    let Some(protected) = response.as_array().filter(|versions| {
-        versions
-            .iter()
-            .all(|revision| revision.as_str().is_some_and(valid_revision))
-    }) else {
-        return;
-    };
-    if let Ok(entries) = fs::read_dir(folder) {
-        for item in entries.flatten() {
-            let name = item.file_name();
-            if let Some(name) = name.to_str().filter(|name| valid_revision(name))
-                && name != current
-                && Some(name) != previous
-                && !protected
-                    .iter()
-                    .any(|revision| revision.as_str() == Some(name))
-            {
-                remove_owned_directory(folder, &item.path());
-            }
-        }
-    }
-}
+pub(crate) use revisions::retry_deferred_cleanup;
 
 #[cfg(test)]
 mod wallpaper_library_regression {
@@ -1411,6 +1447,7 @@ mod wallpaper_library_regression {
 
         let copied = fixture.root.join("copied");
         copy_package(
+            Cancellation::default(),
             &plain_directory(&installed.join(&prefix)).unwrap(),
             &copied.join(&prefix),
             Some(Path::new(NATIVE_ENTRY)),
@@ -1436,6 +1473,69 @@ mod wallpaper_library_regression {
             .unwrap(),
         );
         assert!(!recovered.publish().unwrap().updated);
+    }
+
+    #[test]
+    fn wake_on_key_is_optional_and_native_only() {
+        let fixture = Fixture::new();
+        let src = fixture.root.join("native");
+        let mut document = native_author(&src);
+        document["wakeOnKey"] = json!(true);
+        validate_manifest(&document, &src).unwrap();
+        document["wakeOnKey"] = json!(1);
+        assert!(validate_manifest(&document, &src).is_err());
+        let sprite = fixture.root.join("sprite");
+        author(&sprite, "sprite", "Test");
+        let mut doc = parse_manifest(&fs::read(sprite.join("manifest.json")).unwrap()).unwrap();
+        doc["wakeOnKey"] = json!(false);
+        assert!(validate_manifest(&doc, &sprite).is_err());
+    }
+
+    #[test]
+    fn offline_revisions_wait_for_player_and_preserve_protected_versions() {
+        let fixture = Fixture::new();
+        let src = fixture.root.join("author");
+        let installed = fixture.root.join("wallpapers-native/cleanup-test");
+        let mut history = Vec::new();
+        for i in 0..6 {
+            author(&src, "cleanup-test", &format!("edition-{i}"));
+            ready(prepare_with_trial(&fixture.root, &src, |_| Ok(())).unwrap())
+                .publish().unwrap();
+            history.push(published_revision(&installed));
+        }
+        let count = || fs::read_dir(installed.join(VERSIONS)).unwrap().count();
+        let remains = |index: usize| installed.join(VERSIONS).join(&history[index]).exists();
+        assert_eq!(count(), 6);
+        revisions::retry_with(&fixture.root, |_| Ok(json!(["bad"])));
+        assert_eq!(count(), 6);
+        revisions::retry_with(&fixture.root, |_| Ok(json!([history[1]])));
+        assert_eq!(count(), 3);
+        assert!(remains(1) && remains(4) && remains(5));
+        revisions::retry_with(&fixture.root, |_| Ok(json!([])));
+        assert_eq!(count(), 2);
+        assert!(remains(4) && remains(5));
+        revisions::retry_with(&fixture.root, |_| panic!("no work left"));
+    }
+
+    #[test]
+    fn folder_copy_and_compare_stop_before_the_next_read() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = AtomicBool::new(false);
+        let mut reader = CheckedReader(Cancellation(Some(&flag)), io::repeat(42).take(256 * 1024));
+        let mut buffer = vec![0; 256 * 1024];
+        assert_eq!(reader.read(&mut buffer).unwrap(), 128 * 1024);
+        flag.store(true, Ordering::Release);
+        assert!(io::copy(&mut reader, &mut io::sink()).is_err());
+        assert!(crate::storage::same_contents(&mut reader, &mut io::empty()).is_err());
+        let fixture = Fixture::new();
+        let src = fixture.root.join("src");
+        author(&src, "cancel-test", "Cancel");
+        let dst = fixture.root.join("dest");
+        assert_eq!(
+            copy_package(Cancellation(Some(&flag)), &src, &dst, None, None),
+            Err("已取消导入".to_owned())
+        );
+        assert!(!dst.exists());
     }
 
     #[test]
@@ -1480,7 +1580,7 @@ mod wallpaper_library_regression {
         fs::write(author.join("slow-trial.json"), b"{}").unwrap();
         let start = Instant::now();
         let receipt = ready(prepare(&runtime, &author).unwrap()).publish().unwrap();
-        assert!(start.elapsed() >= Duration::from_secs(9));
+        assert!(start.elapsed() >= Duration::from_secs(16));
         let installed = runtime.join("wallpapers-native").join(receipt.id);
         let revision = published_revision(&installed);
         fs::remove_file(author.join("slow-trial.json")).unwrap();
@@ -1693,6 +1793,29 @@ mod wallpaper_library_regression {
         assert!(validate_manifest(&manifest, &source).is_err());
         set_controls(json!([]));
         assert!(validate_manifest(&manifest, &source).is_err());
+    }
+
+    #[test]
+    fn bilingual_import_keeps_author_fields_and_original_settings() {
+        let fixture = Fixture::new();
+        let source = fixture.root.join("author");
+        let runtime = fixture.root.join("runtime");
+        let mut manifest = native_author(&source);
+        manifest["nameEn"] = json!("Orbit Loom");
+        manifest["descriptionEn"] = json!("A woven orbit.");
+        write_json(&source.join("manifest.json"), &manifest).unwrap();
+        let path = source.join("resources/options.json");
+        let mut schema: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        schema["groups"][0]["labelEn"] = json!("Orbits");
+        schema["groups"][0]["controls"][0]["labelEn"] = json!("Weave");
+        write_json(&path, &schema).unwrap();
+        ready(prepare_with_trial(&runtime, &source, |_| Ok(())).unwrap()).publish().unwrap();
+        let installed = runtime.join("wallpapers-native/native-author");
+        let stored: Value = serde_json::from_slice(&fs::read(installed.join("manifest.json")).unwrap()).unwrap();
+        for key in ["name", "nameEn", "descriptionEn", "id"] {
+            assert_eq!(stored[key], manifest[key]);
+        }
+        assert_eq!(fs::read(installed.join(stored["settings"].as_str().unwrap())).unwrap(), fs::read(path).unwrap());
     }
 
     #[test]
@@ -1969,7 +2092,7 @@ mod wallpaper_library_regression {
 
         let installed = first.join("wallpapers-native/author-transport");
         let revision = published_revision(&installed);
-        copy_package(&plain_directory(&installed).unwrap(), &shared, None, None).unwrap();
+        copy_package(Cancellation::default(), &plain_directory(&installed).unwrap(), &shared, None, None).unwrap();
         let retired = shared.join(VERSIONS).join(format!("v-{}", "9".repeat(40)));
         fs::create_dir(&retired).unwrap();
         fs::write(
@@ -2116,6 +2239,16 @@ mod wallpaper_library_regression {
                 .unwrap()
                 .is_none()
         );
+
+        author(&library.join("cw-snow"), "cw-snow", "Personal snow");
+        author(&shipped.join("cw-snow"), "cw-snow", "New stock");
+        fs::write(fixture.root.join("BUNDLE-LICENSE.txt"), "bundled").unwrap();
+        fs::write(library.join("cw-snow/LICENSE.txt"), "private").unwrap();
+        let flat = find_installed(&fixture.root, &library, "cw-snow").unwrap().unwrap();
+        assert_eq!(flat.directory, library.join("cw-snow"));
+        fs::write(library.join("cw-snow/LICENSE.txt"), "bundled").unwrap();
+        let stock = find_installed(&fixture.root, &library, "cw-snow").unwrap().unwrap();
+        assert_eq!(stock.directory, fs::canonicalize(shipped.join("cw-snow")).unwrap());
 
         let custom = library.join("afterimage/manifest.json");
         let mut managed = parse_manifest(&fs::read(&custom).unwrap()).unwrap();

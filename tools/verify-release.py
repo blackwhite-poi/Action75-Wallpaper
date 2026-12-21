@@ -149,15 +149,21 @@ def verify_performance(call, process, renderers, report):
         start = time.perf_counter()
         delivered = 0
         while time.perf_counter() - start < 4:
-            receipt = call("testTrigger", code="Space", count=4)
-            assert receipt["acceptedTriggers"] == 4, receipt
-            delivered += receipt["acceptedTriggers"]
+            # Consecutive key-downs without a release exercise auto-repeat,
+            # which held-key-aware packs correctly ignore after the first hit.
+            for key in ("KeyA", "KeyF", "Space", "KeyJ"):
+                receipt = call("testTrigger", code=key)
+                assert receipt["acceptedTriggers"] == 1, receipt
+                call("testPluginEvent", type=2, code=key, x=receipt["x"] / selected["outputWidth"],
+                     y=receipt["y"] / selected["outputHeight"])
+                delivered += 1
             time.sleep(0.1)
         elapsed = time.perf_counter() - start
         status = call("status")
         worker_pid = status["nativeWorkerPid"]
         assert status["renderer"] == renderer and worker_pid == selected["nativeWorkerPid"], status
         perf = call("perfRead")["performance"]
+        assert perf["cpuSubmitMs"]["count"] and perf["frameIntervalMs"]["count"], perf
         assert status["fps"] == 60 and status.get("error") in (None, ""), status
         measured = (status["framesRendered"] - before) / elapsed
         host_mib = working_set_mib(W.HANDLE(int(process._handle)))
@@ -259,6 +265,17 @@ def verify_runtime(run, app, preferences, report, options):
             report["checks"].append("Resize rebuilt the plugin and restored the prior wallpaper after a failed rebuild")
             target = run / "migrated-packs"
             installed_packs = app / "wallpapers-native"
+            # With an empty custom library, every installed edition must
+            # remain discoverable. This exercises the compiled ID allowlist.
+            empty_custom = run / "empty-custom"
+            empty_custom.mkdir()
+            preferences["wallpaperDir"] = str(empty_custom)
+            (app / "data/app-settings.json").write_text(json.dumps(preferences), encoding="utf-8")
+            call("reloadDirectories")
+            custom_packs = call("listPacks")
+            assert len(custom_packs) == len(ids) and {p["id"] for p in custom_packs} == set(ids)
+            assert all(Path(p["path"]).is_relative_to(installed_packs) for p in custom_packs)
+            report["checks"].append(f"All {len(ids)} bundled packs remain visible with an empty custom library")
             installed_packs.rename(target)
             preferences["wallpaperDir"] = str(target)
             (app / "data/app-settings.json").write_text(json.dumps(preferences), encoding="utf-8")
@@ -365,7 +382,7 @@ def verify_install(run, installer, qa_id, report, options):
         report["installedRoot"] = str(app)
         report["packs"] = verify_inventory(app, options.wallpapers)
         report["checks"].append(f"Test registration and shortcuts are isolated; exactly {len(report['packs'])} bundles")
-        data.mkdir()
+        data.mkdir(exist_ok=True)  # Setup may already have recorded the version transition.
         shutil.copy2(app / "assets/defaults/fm-calibration.json", calibration)
         calibration_hash = digest(calibration)
         # The import fixture clicks the gallery toolbar at a fixed height.
@@ -513,8 +530,20 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
     manifest["_action75Revision"] = revision
     (pack / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
+    kept = [pack]
+    full = (wallpapers / "cw-snow").is_dir()
+    if full:
+        flat = pack.parent / "cw-snow"
+        shutil.copytree(wallpapers / "cw-snow", flat, ignore=shutil.ignore_patterns("LICENSE.txt"))
+        local = json.loads((flat / "manifest.json").read_bytes())
+        local["name"] = "QA legacy flat author pack"
+        (flat / "manifest.json").write_text(json.dumps(local), encoding="utf-8")
+        kept.append(flat)
+        shutil.copytree(ROOT / "wallpapers-native/stillwater", pack.parent / "stillwater")
+
     def contents():
-        return {file.relative_to(pack).as_posix(): digest(file) for file in pack.rglob("*") if file.is_file()}
+        return {file.relative_to(app).as_posix(): digest(file)
+                for directory in kept for file in directory.rglob("*") if file.is_file()}
 
     expected = contents()
     before = production_snapshot()
@@ -525,7 +554,28 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
         subprocess.run([installer, *SILENT, f"/DIR={app}", f"/LOG={run / 'collision-install.log'}"],
                        check=True, timeout=90, creationflags=FLAGS)
         assert contents() == expected
-        assert (app / "data/preserved-wallpapers.txt").read_text(encoding="ascii") == pack_id
+        notice = (app / "data/preserved-wallpapers.txt").read_text(encoding="ascii")
+        assert set(notice.split(", ")) == {folder.name for folder in kept}, notice
+        if full:
+            for name in inventory(wallpapers=wallpapers)["wallpapers"]["stillwater"]:
+                assert digest(pack.parent / "stillwater" / name) == digest(wallpapers / "stillwater" / name)
+            report["checks"].append("Legacy flat import kept and public stillwater upgraded")
+
+            # Both paths below are already in Inno's uninstall log. Publish
+            # new same-ID imports after setup, then dismiss the old notice.
+            water = pack.parent / "stillwater"
+            active = water / ".action75-versions" / revision
+            shutil.copytree(wallpapers / "stillwater", active)
+            wrapper = json.loads((active / "manifest.json").read_bytes())
+            for key in ("entry", "settings", "preview"):
+                wrapper[key] = (active.relative_to(water) / wrapper[key]).as_posix()
+            wrapper["_action75Revision"] = revision
+            (water / "manifest.json").write_text(json.dumps(wrapper), encoding="utf-8")
+            late_flat = pack.parent / "kg-eclipse"
+            (late_flat / "LICENSE.txt").unlink()
+            (app / "data/preserved-wallpapers.txt").unlink()
+            kept.extend([water, late_flat])
+            expected = contents()
         assert (app / "wallpapers-native/night-fireworks/manifest.json").is_file()
         with headless_playback(run, app, pack_id) as (_, status):
             assert status.get("packId") == pack_id
@@ -537,7 +587,11 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
         portable_entry = get_qa_startup(qa_id)
         subprocess.run([uninstaller, *SILENT, f"/LOG={run / 'collision-uninstall.log'}"],
                        check=True, timeout=60, creationflags=FLAGS)
-        wait_for(lambda: registration(test_id) is None, "uninstall collision fixture")
+        # Registration disappears before the second-stage uninstaller
+        # finishes processing old log entries and restoring protected paths.
+        wait_for(lambda: registration(test_id) is None and not any(pack.parent.glob("*.action75-keep")),
+                 "uninstall collision fixture and restore imported folders")
+        assert not (pack.parent / "night-fireworks/manifest.json").exists()
         assert get_qa_startup(qa_id) == portable_entry
         assert contents() == expected
         report["preservedCollision"] = {"id": pack_id, "files": expected}

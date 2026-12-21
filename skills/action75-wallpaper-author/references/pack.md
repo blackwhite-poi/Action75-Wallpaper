@@ -3,7 +3,7 @@
 清单的公共字段包括 version（整数 1）、id（建议小写 ASCII 字母、数字、连字符或下划线，最多 64 字节）、name、kind、settings 和 preview。通常用文件夹名作为 id。例：
 
 ```json
-{"version":1,"id":"mint-pulse","name":"薄荷脉冲","kind":"spriteBurst","settings":"settings.json","preview":"cover.png","background":"sky.png","effect":"pulse.png","columns":4,"rows":2,"duration":0.8,"diameter":200}
+{"version":1,"id":"mint-pulse","name":"薄荷脉冲","nameEn":"Mint Pulse","kind":"spriteBurst","settings":"settings.json","preview":"cover.png","background":"sky.png","effect":"pulse.png","columns":4,"rows":2,"duration":0.8,"diameter":200}
 ```
 
 * 图集。透明 PNG 中按行放置等大的方格帧；每格至少 16 像素，图集最大 2048×2048；行列各 1–12，共 2–96 帧。播放时长 0.12–3 秒，直径 48–440 基准像素。发光适合 add，着色印迹可用 multiply。背景 PNG 单独提供。目标画幅 1920×720，小背景可铺展。
@@ -11,10 +11,16 @@
 * 烟火。声明 kind 为 fireworks，使用 settings 和可选 preview。当前版形状 1–10 依次为垂柳、菊、牡丹、棕榈、万华镜、花束、土星、心形、金丝风车和星瓣大丽花。要自己绘制一款复杂烟花，使用上述通用粒子或自绘图集。
 * 能力范围。原生 SDK 版还可以导入 [Windows 原生插件](native.md)；此前版本开放图集、兼容 CPU 粒子和烟火。播放器还带有黑洞、水面、玻璃、键帽、连续场和程序化爆发后端，供已有内容使用，复制这类工程需核对对应版本的目录加载能力；不能承诺正式导入成功。纯 image/video 是背景播放，没有按键粒子。每包最高 128 MiB、512 个文件与目录；控制台会在独立试播后发布。
 
+## 双语字段
+
+新包在清单中提供 `nameEn`，有简介时同时提供 `descriptionEn`。每个组、控件、选项、动作组和动作项的 `label` 旁写 `labelEn`，对象名和细节标题用 `entityEn`、`advancedLabelEn`，单位用 `unitEn`，自定义配色预设用 `nameEn`。中文保留原字段。英文缺失或为空时逐项使用内置词典和原文。不要翻译 ID、枚举值、默认值或绑定。切换语言后复核存档数值和效果。
+
+在源码仓库根目录运行 `python -B tools/wallpaper_parameters.py --require-english 包目录` 检查新包。单独使用此技能时对照随附的 `assets/ring/settings.json` 检查。
+
 ## 参数
 
 ```json
-{"version":1,"presentation":"layered","groups":[{"id":"look","label":"外观","controls":[{"id":"glow","label":"亮度","appearance":"brightness","type":"slider","default":1,"min":0.5,"max":2,"step":0.05,"unit":"×","binding":{"target":"effectBrightness"}}]}]}
+{"version":1,"presentation":"layered","groups":[{"id":"look","label":"外观","labelEn":"Appearance","controls":[{"id":"glow","label":"亮度","labelEn":"Brightness","appearance":"brightness","type":"slider","default":1,"min":0.5,"max":2,"step":0.05,"unit":"×","unitEn":"×","binding":{"target":"effectBrightness"}}]}]}
 ```
 
 五种基础控件是 slider、toggle、select、color、palette。区分作者自己的稳定 id 和运行时的 binding.target。通用效果可从 effectScale、effectBrightness 等当前后端支持的绑定起步；material.uniform 等需要效果资源本身实现对应输入。改变名字或创建一个 JSON 滑块并不会新增渲染能力。条件显示用 visibleWhen。升级沿用相同 ID 以保留用户设置。同 ID 的不同内容经用户确认更新，独立作品用独立 ID。预览只临时生效，正式提交才写用户配置。

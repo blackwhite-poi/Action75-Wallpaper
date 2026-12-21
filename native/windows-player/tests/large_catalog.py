@@ -23,6 +23,8 @@ with tempfile.TemporaryDirectory(prefix="action75-catalog-") as folder:
         manifest = dest / "manifest.json"
         entry = json.loads(manifest.read_text(encoding="utf-8-sig"))
         entry.update(id=name, name=name, description="雪" * 100)
+        if i == 1:
+            entry.update(nameEn="Snow & Ice", descriptionEn="Soft snow")
         if i == 0:
             # The parent may be shorter than MAX_PATH even when both assets exceed it.
             nested = dest / ("nested-" + "x" * 180)
@@ -65,6 +67,40 @@ with tempfile.TemporaryDirectory(prefix="action75-catalog-") as folder:
                 assert len(pages) == page["nextOffset"] and page["packs"]
                 more = dict(offset=len(pages), catalogRevision=page["catalogRevision"])
             assert pages == legacy["result"] and more["offset"] > 0
+            english = next(pack for pack in pages if pack["id"] == "catalog-001")
+            assert (english["name"], english["nameEn"]) == ("catalog-001", "Snow & Ice")
+            assert (english["description"], english["descriptionEn"]) == ("雪" * 100, "Soft snow")
+
+            # Abandon one completed manager-style scan before the caller polls.
+            # The next refresh should include a subsequent disk edit immediately.
+            def refresh():
+                return command("listPacks", offset=0, asyncRefresh=True)["result"]["pendingCatalogRevision"]
+
+            def await_scan():
+                deadline = time.monotonic() + 10
+                while not command("status")["result"]["catalogScanReady"]:
+                    assert time.monotonic() < deadline, "catalog scan did not finish"
+                    time.sleep(.05)
+
+            abandoned = refresh()
+            await_scan()
+            first = root / "wallpapers-native" / pages[0]["id"] / "manifest.json"
+            update = json.loads(first.read_text(encoding="utf-8"))
+            update["name"] = "000 Changed title"
+            first.write_text(json.dumps(update), encoding="utf-8")
+            current = refresh()
+            assert current > abandoned, (abandoned, current)
+            await_scan()
+            result = command("listPacks", offset=0, asyncRefresh=True, catalogRefreshRevision=current)["result"]
+            assert result["catalogRevision"] == current, result
+            assert next(pack["name"] for pack in result["packs"] if pack["id"] == update["id"]) == update["name"]
+            update.update(nameEn="Large entry", descriptionEn="a" * 64000)
+            first.write_text(json.dumps(update), encoding="utf-8")
+            current = refresh()
+            await_scan()
+            large = command("listPacks", offset=0, asyncRefresh=True, catalogRefreshRevision=current)["result"]
+            compact = next(pack for pack in large["packs"] if pack["id"] == update["id"])
+            assert compact["nameEn"] == "Large entry" and compact["descriptionEn"] == ""
         finally:
             if process.poll() is None:
                 try:

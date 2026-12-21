@@ -1,18 +1,30 @@
 {
   "$include": "library.json#/panels/atlas",
+  "groups": [
+    {"$include": "library.json#/groups/atlas-appearance", "labelEn": "Appearance"},
+    {"$include": "library.json#/groups/atlas-motion", "labelEn": "Motion"},
+    {"$include": "library.json#/groups/foreground-color", "labelEn": "Color"},
+    {"$include": "library.json#/groups/image-background", "labelEn": "Background"}
+  ],
   "$overrides": {
     "brightness": {
       "label": "余波亮度",
+      "labelEn": "Afterglow brightness",
+      "unitEn": "%",
       "default": 62,
       "unit": "%"
     },
     "size": {
       "label": "余波大小",
+      "labelEn": "Afterglow size",
+      "unitEn": "×",
       "default": 1.25,
       "min": 0.5,
       "max": 2.4
     },
     "duration": {
+      "labelEn": "Flash duration",
+      "unitEn": "s",
       "default": 0.75,
       "min": 0.2,
       "max": 2,
@@ -28,7 +40,20 @@
         }
       }
     },
+    "palette": {
+      "labelEn": "Palette",
+      "palettes": [
+        {"$include": "library.json#/controls/effect-palette/palettes/0", "nameEn": "Prism Violet"},
+        {"$include": "library.json#/controls/effect-palette/palettes/1", "nameEn": "Polarized Cyan"},
+        {"$include": "library.json#/controls/effect-palette/palettes/2", "nameEn": "Electric Magenta"}
+      ]
+    },
+    "saturation": {"labelEn": "Saturation"},
+    "backgroundBrightness": {"labelEn": "Brightness"},
+    "backgroundSaturation": {"labelEn": "Saturation"},
+    "backgroundHue": {"labelEn": "Hue", "unitEn": "°"},
     "backgroundColor": {
+      "labelEn": "Color",
       "default": [255, 238, 212]
     }
   }

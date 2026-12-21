@@ -3,6 +3,7 @@ use crate::{pack_model::Bundle, pipe_client, runtime_identity::installation_endp
 use serde_json::{Value, json};
 use std::{
     path::Path,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -24,6 +25,74 @@ impl From<String> for SelectionFailure {
         Self {
             error,
             observed: None,
+        }
+    }
+}
+
+type SelectionResult = Result<(Value, Bundle), SelectionFailure>;
+
+// A single sender of begin commands is essential: even a cancelled pipe write
+// can reach the player. Never let an older begin overtake the newest choice.
+pub(crate) struct SelectionQueue(mpsc::Sender<(String, SelectionRequest)>);
+
+pub(crate) struct SelectionTask {
+    _keep_alive: mpsc::Sender<()>,
+    accepted: mpsc::Receiver<()>,
+    pub result: mpsc::Receiver<SelectionResult>,
+}
+
+struct SelectionRequest {
+    cancelled: mpsc::Receiver<()>,
+    accepted: mpsc::Sender<()>,
+    complete: mpsc::Sender<SelectionResult>,
+}
+
+impl SelectionQueue {
+    pub fn new(root: std::path::PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<(String, SelectionRequest)>();
+        std::thread::spawn(move || {
+            for (id, request) in rx {
+                // A dropped task also coalesces queued clicks during a slow IPC.
+                if request.current().is_ok() {
+                    let result = select_pack(&root, &id, &request);
+                    let _ = request.complete.send(result);
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    pub fn submit(&self, id: String) -> SelectionTask {
+        let (task, request) = SelectionRequest::pair();
+        // A dead executor disconnects the result receiver, handled by worker().
+        let _ = self.0.send((id, request));
+        task
+    }
+}
+
+impl SelectionTask {
+    pub fn finish_dispatch(&self) {
+        // Closing the panel should leave an accepted switch running in the
+        // independent player. Never wait for shader compilation on exit.
+        let _ = self.accepted.recv_timeout(Duration::from_millis(400));
+    }
+}
+
+impl SelectionRequest {
+    fn pair() -> (SelectionTask, Self) {
+        let (keep_alive, cancelled) = mpsc::channel();
+        let (ack, accepted) = mpsc::channel();
+        let (complete, result) = mpsc::channel();
+        (
+            SelectionTask { _keep_alive: keep_alive, accepted, result },
+            Self { cancelled, accepted: ack, complete },
+        )
+    }
+
+    fn current(&self) -> Result<(), String> {
+        match self.cancelled.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => Ok(()),
+            _ => Err("壁纸加载已取消".into()),
         }
     }
 }
@@ -70,7 +139,15 @@ impl SelectionPlayer {
         // Keep a handle to the original process object across the switch. A
         // replacement with the same runtime path or recycled PID cannot confirm it.
         let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
-            .map_err(|error| format!("无法确认播放器实例，{error}"))?;
+            .map_err(|error| {
+                if status["inputElevated"] == true
+                    && error.code() == windows::Win32::Foundation::E_ACCESSDENIED
+                {
+                    pipe_client::PLAYER_ACCESS_DENIED.to_owned()
+                } else {
+                    format!("无法确认播放器实例，{error}")
+                }
+            })?;
         let process = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process.0) };
         let player = Self {
             pipe,
@@ -129,11 +206,34 @@ impl SelectionPlayer {
 }
 
 #[cfg(windows)]
-pub(crate) fn select_pack(root: &Path, id: &str) -> Result<(Value, Bundle), SelectionFailure> {
+fn select_pack(root: &Path, id: &str, request: &SelectionRequest) -> SelectionResult {
     let (player, before) = SelectionPlayer::resolve(root)?;
-    let status = select_async(root, &player, &before, id, false)?
-        .map(Ok)
-        .unwrap_or_else(|| select_legacy(root, &player, &before, id))?;
+    let selected = match select_async(root, &player, &before, id, Some(request)) {
+        Ok(Some(status)) => Ok(status),
+        Ok(None) => {
+            request.current()?;
+            select_legacy(root, &player, &before, id)
+        }
+        Err(error) => Err(error),
+    };
+    request.current()?;
+    let status = selected.map_err(|mut failure| {
+        // Another switch may have committed just before this one replaced it.
+        // Restore the actual playing profile, never a stale pre-click snapshot.
+        if failure.observed.is_none() && !selection_transport_interrupted(&failure.error) {
+            failure.observed = player
+                .request(json!({"action":"status"}), SELECT_CONFIRM_TIMEOUT, None)
+                .and_then(reply_result)
+                .ok()
+                .filter(|status| player.check_status(status).is_ok());
+        }
+        // Native may reject before issuing a ticket (for example during logoff).
+        if let Some(message) = describe_worker_failure(&failure.error) {
+            crate::storage::log(root, "WARN", &format!("壁纸 {id} 加载失败，{}", failure.error));
+            failure.error = message.into();
+        }
+        failure
+    })?;
     let bundle = player
         .request(
             json!({"action":"getPackSettings","id":id}),
@@ -166,7 +266,7 @@ fn select_async(
     player: &SelectionPlayer,
     before: &Value,
     id: &str,
-    only_if_empty: bool,
+    manual: Option<&SelectionRequest>,
 ) -> Result<Option<Value>, SelectionFailure> {
     if before["asyncWallpaperSelection"] != true {
         return Ok(None);
@@ -176,14 +276,29 @@ fn select_async(
     let ticket = (before["wallpaperSelectionReplay"] == true)
         .then(crate::game_compat::win::random_token)
         .transpose()?;
+    let only_if_empty = manual.is_none();
     let mut begin = json!({"action":"beginWallpaperSelection","id":id,"onlyIfEmpty":only_if_empty});
+    if manual.is_some() {
+        begin["replacePending"] = json!(true);
+    }
     if let Some(ticket) = &ticket {
         begin["clientRequestId"] = json!(ticket);
     }
     let mut polling = false;
     let mut number = None::<u64>;
     let mut transport_failure = None;
+    let wait = || {
+        let delay = SELECT_POLL_INTERVAL.min(remaining());
+        if let Some(request) = manual {
+            let _ = request.cancelled.recv_timeout(delay);
+        } else {
+            std::thread::sleep(delay);
+        }
+    };
     loop {
+        if let Some(request) = manual {
+            request.current()?;
+        }
         let time_left = remaining();
         if time_left.is_zero() {
             return Err(match transport_failure {
@@ -214,11 +329,14 @@ fn select_async(
                 // A write may have reached the player even when its acknowledgement
                 // was lost. Recover that ticket through the read-only query.
                 polling |= attempted;
-                std::thread::sleep(SELECT_POLL_INTERVAL.min(remaining()));
+                wait();
                 continue;
             }
             Err(error) => return Err(error.into()),
         };
+        if let Some(request) = manual {
+            request.current()?;
+        }
         if let Some(ticket) = &ticket
             && result["state"] != "busy"
             && result["clientRequestId"].as_str() != Some(ticket)
@@ -231,6 +349,9 @@ fn select_async(
                 return Err("播放器返回了其他壁纸切换的结果".to_owned().into());
             }
             if number.replace(received).is_none() {
+                if let Some(request) = manual {
+                    let _ = request.accepted.send(());
+                }
                 crate::storage::log(root, "INFO", &format!(
                     "壁纸加载请求 {received} 已接收，壁纸 {id}，播放器 {}，用时 {} ms",
                     player.pid, started.elapsed().as_millis()
@@ -275,20 +396,39 @@ fn select_async(
             }
             _ => return Err("播放器返回了未知的壁纸加载状态".to_owned().into()),
         }
-        std::thread::sleep(SELECT_POLL_INTERVAL.min(remaining()));
+        wait();
     }
 }
 
-#[cfg(windows)]
-fn describe_worker_failure(detail: &str) -> Option<&'static str> {
+pub fn describe_worker_failure(detail: &str) -> Option<&'static str> {
     // The composition attempt and the shared-texture retry may both be present.
     // Classify the final operation only. A deadline in the log is not a timeout.
     let result = detail.rsplit_once(" error=").map_or(detail, |(_, last)| last);
-    if result.contains("Wallpaper worker timed out") {
+    if result.contains("Open staged source (Win32 32)")
+        || result.contains("Open staged source (Win32 33)")
+        || result.contains("0x80070020")
+    {
+        return Some("壁纸文件正被占用，请稍后重新选择。若持续失败，请在设置中复制诊断信息。");
+    }
+    if result.contains("Create private worker desktop (Win32 624)")
+        || result.contains("Windows session is ending")
+    {
+        return Some("Windows 会话正在结束，请重新登录后再试。");
+    }
+    if result.contains("Graphics output is unavailable") || result.contains("Graphics device was lost") {
+        return Some("图形输出暂不可用，请在「设备与输出」确认键盘副屏连接后重试。");
+    }
+    if result.contains("Wallpaper pack is unavailable or not supported") {
+        return Some("找不到可用的壁纸包，请刷新壁纸库或重新导入。");
+    }
+    if result.contains("Wallpaper worker exited") {
+        return Some("壁纸进程已退出，请重新选择壁纸。若再次退出，请在设置中复制诊断信息。");
+    }
+    if result.contains("Wallpaper worker timed out") || result.contains("Wallpaper selection timed out") {
         return Some(if result.contains("operation=Render") {
-            "壁纸绘制超时，详细信息已记录到日志"
+            "壁纸绘制超时，请重新选择壁纸。若反复超时，可在设置中切换显卡后重试。"
         } else {
-            "壁纸加载超时，详细信息已记录到日志"
+            "壁纸加载超时，请稍后重新选择。若反复超时，请在设置中复制诊断信息。"
         });
     }
     if result.contains("0x887A0004") && result.contains("operation=Initialize") {
@@ -316,7 +456,7 @@ pub(crate) fn select_default(root: &Path, id: &str, pid: u64) -> Result<Value, S
     if u64::from(player.pid) != pid {
         return Err("播放器实例已变化".into());
     }
-    if let Some(status) = select_async(root, &player, &before, id, true).map_err(|failure| failure.error)? {
+    if let Some(status) = select_async(root, &player, &before, id, None).map_err(|failure| failure.error)? {
         return Ok(status);
     }
     let reply = player.request(
@@ -383,7 +523,7 @@ fn select_legacy(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn select_pack(_root: &Path, _id: &str) -> Result<(Value, Bundle), SelectionFailure> {
+fn select_pack(_root: &Path, _id: &str, _request: &SelectionRequest) -> SelectionResult {
     Err("播放器通信仅支持 Windows".to_owned().into())
 }
 
@@ -566,6 +706,87 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn one_serial_sender_coalesces_clicks_during_slow_begin_and_retries_legacy_busy() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let before = json!({
+            "playerPid":pid, "runtimeRoot":root.path(), "packId":"original",
+            "asyncWallpaperSelection":true, "wallpaperSelectionReplay":true
+        });
+        let mut playback = before.clone();
+        playback["packId"] = json!("final");
+        let endpoint = installation_endpoint(root.path()).unwrap();
+        let (started, blocking) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let mut index = 0;
+        let mut ticket = Value::Null;
+        let server = pipe_client::test_server::spawn_responses(endpoint, 6, move |request| {
+            index += 1;
+            let response = match index {
+                1 | 3 => {
+                    assert_eq!(request["action"], "status");
+                    before.clone()
+                }
+                2 => {
+                    assert_eq!(request["id"], "slow");
+                    started.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(3)).unwrap();
+                    json!({"requestId":1, "clientRequestId":request["clientRequestId"], "state":"loading"})
+                }
+                4 | 5 => {
+                    assert_eq!(request["action"], "beginWallpaperSelection");
+                    assert_eq!(request["replacePending"], true);
+                    assert_eq!(request["onlyIfEmpty"], false);
+                    assert_eq!(request["id"], "final");
+                    if index == 4 {
+                        ticket = request["clientRequestId"].clone();
+                        json!({"state":"busy"})
+                    } else {
+                        assert_eq!(ticket, request["clientRequestId"]);
+                        json!({"requestId":2, "clientRequestId":ticket, "state":"ready", "playback":playback})
+                    }
+                }
+                _ => {
+                    assert_eq!(request["action"], "getPackSettings");
+                    assert_eq!(request["id"], "final");
+                    json!({"packId":"final","schema":{},"values":{}})
+                }
+            };
+            Some(json!({"ok":true,"result":response}))
+        });
+        let queue = SelectionQueue::new(root.path().into());
+        let slow = queue.submit("slow".into());
+        blocking.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(slow);
+        for n in 0..50 {
+            drop(queue.submit(format!("superseded-{n}")));
+        }
+        let latest = queue.submit("final".into());
+        resume.send(()).unwrap();
+        let (status, bundle) = latest.result.recv_timeout(Duration::from_secs(4))
+            .unwrap().map_err(|f| f.error).unwrap();
+        assert_eq!(status["packId"], "final");
+        assert_eq!(bundle.pack_id, "final");
+        assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn displayed_failure_tracks_the_final_operation() {
+        for code in [32, 33] {
+            let raw = format!(
+                "Wallpaper worker timed out error=Open staged source (Win32 {code}) retries=11 stage_wait_ms=2000"
+            );
+            assert!(describe_worker_failure(&raw).unwrap().contains("占用"));
+        }
+        assert!(describe_worker_failure("Wallpaper worker exited (1073807364); operation=Render")
+            .unwrap().contains("退出"));
+        assert!(describe_worker_failure("Create private worker desktop (Win32 624)")
+            .unwrap().contains("会话"));
+        assert_eq!(describe_worker_failure("Open staged source (Win32 5)"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn selection_recovers_lost_ack_and_poll_without_resending_begin() {
         let root = tempfile::tempdir().unwrap();
         let pid = std::process::id();
@@ -606,8 +827,9 @@ mod tests {
             Some(json!({"ok":true,"result":result}))
         });
         let (player, status) = SelectionPlayer::resolve(root.path()).unwrap();
+        let (_task, request) = SelectionRequest::pair();
         assert_eq!(
-            select_async(root.path(), &player, &status, "new", false).map_err(|e| e.error).unwrap(),
+            select_async(root.path(), &player, &status, "new", Some(&request)).map_err(|e| e.error).unwrap(),
             Some(playback)
         );
         let requests = server.join().unwrap();

@@ -65,6 +65,17 @@ pub(super) fn label(control: &Value, number: f64, min: f64, max: f64, step: f64)
         return percent(display, spacing);
     }
     let digits = if digits == 0 { digits } else { digits.max(2) };
+    if action75_manager::i18n::english() && unit != "%"
+        && let Some(en) = action75_manager::i18n::authored(control, "unitEn")
+    {
+        return format!("{display:.digits$} {en}");
+    }
+    if action75_manager::i18n::english() && !unit.is_ascii() {
+        let translated = action75_manager::i18n::tr(unit);
+        if translated != unit {
+            return format!("{display:.digits$} {}", translated.trim());
+        }
+    }
     format!("{display:.digits$}{unit}")
 }
 

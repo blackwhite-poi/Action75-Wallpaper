@@ -104,6 +104,11 @@ void edges() {
     check(pacer.plan(now, true, false, true, 33ms).remaining == 33ms,
           "a long plugin interval did not slow the cadence");
     check(!pacer.plan(now+33ms,false,false,true,33ms).due,"interval woke an unavailable output");
+    check(pacer.plan(now, true, true, true, 70ms).remaining == normal.remaining,
+          "a low-frequency input wake bypassed the player cap");
+    check(pacer.plan(now+17ms, true, true, true, 70ms).due &&
+          !pacer.plan(now+17ms, true, false, true, 70ms).due,
+          "a low-frequency key wake must advance only an invalidated frame");
     check(pacer.plan(now+1ms,true,true,true).due,"active dirty not immediate");
     pacer.rendered(now+1ms,60,false);
     check(!pacer.plan(now+2ms,true,false,false).timed,"finished animation retains timer");

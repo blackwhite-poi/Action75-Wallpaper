@@ -278,6 +278,7 @@ pub fn search(ui: &mut Ui, query: &mut String) -> Response {
     let mut response = child.add_sized(
         field.size(),
         egui::TextEdit::singleline(query)
+            .layouter(&mut action75_manager::i18n::editable)
             .id(id)
             .frame(false)
             .hint_text("搜索壁纸"),
@@ -312,7 +313,8 @@ pub fn search(ui: &mut Ui, query: &mut String) -> Response {
 }
 
 pub fn preview_button(ui: &mut Ui, shown: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(82., 30.), Sense::click());
+    let width = if action75_manager::i18n::english() { 116. } else { 82. };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
     let label = if shown {
         "收起预览"
     } else {

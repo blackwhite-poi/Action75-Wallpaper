@@ -67,6 +67,10 @@ struct State12 {
   bool exitOnKey;
   bool lateRender;
   ID3D12Device *removeDuringRender;
+  bool hangOnKey;
+  bool lazyOnKey;
+  bool delayed;
+  bool slowFrame = false, needsRelease = false;
 };
 void *__cdecl create12(const A75Create12 *args) {
   const std::filesystem::path root(args->pack_dir);
@@ -77,7 +81,7 @@ void *__cdecl create12(const A75Create12 *args) {
   }
   if (std::filesystem::exists(root / L"slow-trial.json")) {
     action75::InitTrace12::Phase pipeline(A75_INIT12_PIPELINE);
-    Sleep(9000);
+    Sleep(16000);
   }
   if (std::filesystem::exists(root / L"hang-init") || std::filesystem::exists(root / L"hang-init.json")) {
     action75::InitTrace12::Phase wait(A75_INIT12_GPU_WAIT);
@@ -87,7 +91,10 @@ void *__cdecl create12(const A75Create12 *args) {
                      std::filesystem::exists(root / L"hang-render"),
                      std::filesystem::exists(root / L"exit-on-key"),
                      std::string(args->settings_json) == R"({"lateRender":true})",
-                     std::string(args->settings_json) == R"({"removeDevice":true})" ? args->device : nullptr};
+                     std::string(args->settings_json) == R"({"removeDevice":true})" ? args->device : nullptr,
+                     std::filesystem::exists(root / L"hang-on-key"),
+                     std::filesystem::exists(root / L"lazy-on-key"),
+                     std::filesystem::exists(root / L"delayed")};
 }
 int32_t __cdecl render12(void *state, const A75Frame12 *frame) {
   auto &fixture = *static_cast<State12 *>(state);
@@ -95,6 +102,13 @@ int32_t __cdecl render12(void *state, const A75Frame12 *frame) {
     return -2;
   if (fixture.hangRender)
     Sleep(30000);
+  if (fixture.slowFrame) {
+    fixture.slowFrame = false;
+    Sleep(2300);
+  } else if (fixture.needsRelease) {
+    // The test sends release/reset while this worker is still asleep.
+    return -2;
+  }
   if (fixture.lateRender)
     Sleep(2300); // A valid reply, but later than the 2000 ms composition Present deadline.
   if (fixture.removeDuringRender) {
@@ -107,7 +121,7 @@ int32_t __cdecl render12(void *state, const A75Frame12 *frame) {
   }
   const float color[]{0.25f, 0.5f, 0.75f, 1.0f};
   frame->commands->ClearRenderTargetView(frame->rtv, color, 0, nullptr);
-  return 70;
+  return fixture.delayed ? 1000 : 70;
 }
 } // namespace
 
@@ -116,6 +130,13 @@ extern "C" const A75Wallpaper12 *__cdecl Action75GetWallpaper12(uint32_t abi) {
   static const auto api = action75::withInitTrace12({
       sizeof(A75Wallpaper12), ACTION75_WALLPAPER_ABI12, create12,
       [](void *state, const A75Event *event) {
+        auto &fixture = *static_cast<State12 *>(state);
+        if (fixture.lazyOnKey && event->type == A75_KEY_DOWN)
+          fixture.slowFrame = fixture.needsRelease = true;
+        if (event->type == A75_KEY_UP || event->type == A75_INPUT_RESET)
+          fixture.needsRelease = false;
+        if (event->type == A75_KEY_DOWN && static_cast<State12 *>(state)->hangOnKey)
+          static_cast<State12 *>(state)->hangRender = true;
         if (event->type == A75_KEY_DOWN && static_cast<State12 *>(state)->exitOnKey)
           ExitProcess(83);
       }, render12,

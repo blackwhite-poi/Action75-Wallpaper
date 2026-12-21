@@ -36,6 +36,12 @@ class PerfStats {
   }
  }
 public:
+ // The DX12 GPU queue belongs to the isolated worker. Measure host time
+ // and cadence here without attributing host CPU time to that GPU queue.
+ void initializeHost(std::string name){
+  adapterName_=std::move(name);
+  initialized_=true;
+ }
  bool initialize(ID3D11Device* device){
   for(auto& slot:slots_){D3D11_QUERY_DESC q{};q.Query=D3D11_QUERY_TIMESTAMP_DISJOINT;if(FAILED(device->CreateQuery(&q,&slot.disjoint)))return false;q.Query=D3D11_QUERY_TIMESTAMP;if(FAILED(device->CreateQuery(&q,&slot.start))||FAILED(device->CreateQuery(&q,&slot.end)))return false;}
   Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
@@ -44,8 +50,11 @@ public:
  }
  void reset(){++generation_;gpu_.clear();cpu_.clear();interval_.clear();skipped_=disjoint_=0;previous_={};}
  void begin(ID3D11DeviceContext* c){
-  if(!initialized_)return;collect(c);auto now=Clock::now();
+  if(!initialized_)return;
+  if(c)collect(c);
+  auto now=Clock::now();
   if(previous_!=Clock::time_point{}&&interval_.size()<50000)interval_.push_back(std::chrono::duration<double,std::milli>(now-previous_).count());previous_=now;
+  if(!c)return;
   auto& slot=slots_[next_++%slots_.size()];active_=999;
   if(slot.pending){++skipped_;return;}active_=static_cast<unsigned>(&slot-slots_.data());slot.generation=generation_;c->Begin(slot.disjoint.Get());c->End(slot.start.Get());
  }
@@ -56,9 +65,10 @@ public:
   c->Flush();
  }
  nlohmann::json snapshot(ID3D11DeviceContext* c){
-  collect(c);nlohmann::json local=nullptr,shared=nullptr;
+  if(c)collect(c);
+  nlohmann::json local=nullptr,shared=nullptr;
   if(adapter_){DXGI_QUERY_VIDEO_MEMORY_INFO info{};if(SUCCEEDED(adapter_->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))local=info.CurrentUsage/1048576.;if(SUCCEEDED(adapter_->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,&info)))shared=info.CurrentUsage/1048576.;}
-  return {{"adapter",adapterName_},{"gpuMs",summary(gpu_)},{"cpuSubmitMs",summary(cpu_)},{"frameIntervalMs",summary(interval_)},{"gpuSkipped",skipped_},{"gpuDisjoint",disjoint_},{"gpuLocalMB",local},{"gpuNonLocalMB",shared},{"logicalProcessors",GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)}};
+  return {{"adapter",adapterName_},{"gpuQueries",c!=nullptr},{"gpuMs",summary(gpu_)},{"cpuSubmitMs",summary(cpu_)},{"frameIntervalMs",summary(interval_)},{"gpuSkipped",skipped_},{"gpuDisjoint",disjoint_},{"gpuLocalMB",local},{"gpuNonLocalMB",shared},{"logicalProcessors",GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)}};
  }
 };
 }

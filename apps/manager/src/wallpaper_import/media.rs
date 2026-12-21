@@ -194,7 +194,7 @@ fn prepare(
     drop(output);
     drop(input);
     check_cancel(cancelled)?;
-    let existing = find_installed(root, &library, &id)?;
+    let existing = find_installed_checked(root, &library, &id, Cancellation(Some(cancelled)))?;
     if let Some(installed) = existing {
         let original = plain_directory(&installed.original())?;
         let manifest = parse_manifest(&read_small(&original, &original.join("manifest.json"))?)?;
@@ -370,12 +370,12 @@ mod tests {
             .set_len(PACKAGE_BYTES + 1)
             .unwrap();
         assert_eq!(
-            collect_files(&base, None, Some(asset)).unwrap()[asset],
+            collect_files(Cancellation::default(), &base, None, Some(asset)).unwrap()[asset],
             PACKAGE_BYTES + 1
         );
-        assert!(collect_files(&base, None, None).is_err());
+        assert!(collect_files(Cancellation::default(), &base, None, None).is_err());
         fs::write(base.join("unreferenced.webm"), b"another").unwrap();
-        assert!(collect_files(&base, None, Some(asset)).is_err());
+        assert!(collect_files(Cancellation::default(), &base, None, Some(asset)).is_err());
         assert!(ensure_space(&base, u64::MAX).is_err());
     }
 

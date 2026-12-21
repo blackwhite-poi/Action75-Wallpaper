@@ -1,6 +1,6 @@
 [package]
 name = "action75-manager"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 license = "Apache-2.0"
 rust-version = "1.88"
@@ -31,6 +31,7 @@ windows = { version = "0.58", features = ["Win32_Foundation", "Win32_Graphics_Dw
 
 [patch.crates-io]
 egui-wgpu = { path = "vendor/egui-wgpu" }
+epaint = { path = "vendor/epaint" }
 
 [profile.release]
 opt-level = "s"

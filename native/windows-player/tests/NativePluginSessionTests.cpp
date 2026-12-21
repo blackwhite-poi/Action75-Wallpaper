@@ -4,6 +4,7 @@
 #include <iostream>
 #include <algorithm>
 #include <fstream>
+#include <thread>
 #include <string_view>
 #include <sddl.h>
 #include <userenv.h>
@@ -79,8 +80,7 @@ void createTestJunction(const fs::path &link, const fs::path &target) {
 void testCleanup(const fs::path &root) {
   constexpr auto image = L"Action75WallpaperWorker.exe";
   constexpr auto asset = L"pack/nested/wallpaper.dll";
-  auto fixture = [&](bool matching = true, bool old = true) {
-    const auto id = uniqueId();
+  auto fixture = [&](bool matching = true, bool old = true, std::wstring id = uniqueId()) {
     auto dir = root / (L"Action75-worker-" + id);
     const auto profile = L"Action75.Wallpaper." + (matching ? id : uniqueId());
     PSID sid = nullptr;
@@ -107,6 +107,15 @@ void testCleanup(const fs::path &root) {
   auto scan = [&] {
     action75::detail::retryWorkerCleanup(root, [](PCWSTR) -> HRESULT { return S_OK; });
   };
+  // Sort incomplete legacy copies before all other entries on NTFS. They must
+  // remain untouched without exhausting the 16-entry reclaim quota.
+  fs::path incomplete[17];
+  for (unsigned i = 0; i < std::size(incomplete); ++i) {
+    auto &dir = incomplete[i];
+    dir = fixture(true, true, L"00000000-0000-0000-0000-0000000000" + std::to_wstring(10 + i));
+    require(fs::remove(dir / image), "make partial stage");
+    makeOld(dir);
+  }
   const auto orphan = fixture(), recent = fixture(true, false), mismatch = fixture(false);
   const auto partial = fixture(), extra = fixture(), locked = fixture(), linked = fixture();
   const auto malformed = fixture(), live = fixture(), pending = fixture(true, false);
@@ -133,6 +142,11 @@ void testCleanup(const fs::path &root) {
   const auto recycled = fixture(true, false);
   record.created.dwLowDateTime ^= 1;
   std::ofstream(marker(recycled), std::ios::binary).write(reinterpret_cast<char *>(&record), sizeof(record));
+  // A forced host exit before the executable was copied leaves a recorded
+  // partial stage. Only this copy may be recovered.
+  const auto interrupted = fixture(true, false);
+  require(fs::remove(interrupted / image), "make interrupted stage");
+  std::ofstream(marker(interrupted), std::ios::binary).write(reinterpret_cast<char *>(&record), sizeof(record));
   const auto sentinel = root / L"outside";
   fs::create_directory(sentinel);
   std::ofstream(sentinel / L"keep") << "protected";
@@ -169,6 +183,9 @@ void testCleanup(const fs::path &root) {
   require(!fs::exists(orphan) && !fs::exists(pending) && !fs::exists(marker(pending)),
           "old or recorded stage survived");
   require(!fs::exists(recycled) && !fs::exists(marker(recycled)), "recycled PID blocked cleanup");
+  require(!fs::exists(interrupted) && !fs::exists(marker(interrupted)), "interrupted copy survived");
+  for (const auto &dir : incomplete)
+    require(fs::exists(dir / asset), "unrecorded partial stage deleted");
   for (const auto &dir : {recent, mismatch, extra, locked, linked, malformed, live, foreign, mapped})
     require(fs::exists(dir / image) && fs::exists(dir / asset), "unsafe partial deletion");
   require(fs::exists(partial / asset) && fs::exists(marker(malformed)) && fs::exists(marker(live)) &&
@@ -291,7 +308,8 @@ int wmain(int argc, wchar_t **argv) {
                      error))
     return fail(13);
   if (session.render(out.Get(), 3, delay, error) || session.active() ||
-      error.find("exited (83)") == std::string::npos)
+      error.find("exited (83)") == std::string::npos ||
+      error.find("worker_exit=0x53") == std::string::npos || session.renderTimedOut())
     return fail(14);
 
   if (session.start(device.Get(), dll.parent_path(), dll.filename(), 32, 16,
@@ -317,6 +335,73 @@ int wmain(int argc, wchar_t **argv) {
       !session.render(out.Get(), 4, delay, error) || delay != 70)
     return fail(17);
   session.stop();
+  // Reproduce a scanner temporarily denying reads, using a private pack.
+  const auto asset = fixture.path / L"tiles.dds";
+  std::ofstream(asset).put('x');
+  auto lockAsset = [&] {
+    HANDLE file = CreateFileW(asset.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    require(file != INVALID_HANDLE_VALUE, "lock staged source");
+    return file;
+  };
+  std::thread release([file = lockAsset()] { Sleep(450); CloseHandle(file); });
+  const bool recovered = session.start(device.Get(), root, nested, 32, 16, "{}", error);
+  release.join();
+  if (!recovered || session.diagnosticSummary().find("last_busy_source=pack/tiles.dds") == std::string::npos)
+    return fail(40);
+  session.stop();
+  HANDLE held = lockAsset();
+  HANDLE interrupt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  require(interrupt != nullptr, "create cancellation event");
+  std::thread cancelCopy([interrupt] { Sleep(200); SetEvent(interrupt); });
+  const auto copyStart = GetTickCount64();
+  const bool copied = session.start(device.Get(), root, nested, 32, 16, "{}", error, interrupt);
+  cancelCopy.join();
+  CloseHandle(interrupt);
+  if (copied || error != "Wallpaper selection cancelled" || GetTickCount64() - copyStart > 1600)
+    return fail(41);
+  const bool busy = !session.start(device.Get(), root, nested, 32, 16, "{}", error);
+  CloseHandle(held);
+  if (!busy || error.find("Open staged source (Win32 32)") == std::string::npos ||
+      error.find("stage_wait_ms=2000 source=pack/tiles.dds") == std::string::npos)
+    return fail(42);
+  // LockFile allows GENERIC_READ + FILE_SHARE_READ to open the asset. The
+  // first failure then comes from ReadFile, possibly after earlier blocks.
+  std::ofstream(asset, std::ios::binary).write(std::string(192 * 1024, 'x').data(), 192 * 1024);
+  auto lockByte = [&](DWORD offset) {
+    HANDLE file = CreateFileW(asset.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    require(file != INVALID_HANDLE_VALUE && LockFile(file, offset, 0, 1, 0), "lock staged range");
+    return file;
+  };
+  for (DWORD offset : {0UL, 65536UL}) {
+    std::thread unlock([file = lockByte(offset), offset] {
+      Sleep(450);
+      UnlockFile(file, offset, 0, 1, 0);
+      CloseHandle(file);
+    });
+    const bool ok = session.start(device.Get(), root, nested, 32, 16, "{}", error);
+    unlock.join();
+    const auto detail = session.diagnosticSummary();
+    if (!ok || detail.find("last_busy_op=Read last_busy_offset=" + std::to_string(offset)) == std::string::npos ||
+        !session.render(out.Get(), 4, delay, error))
+      return fail(43);
+    session.stop();
+  }
+  HANDLE byte = lockByte(65536);
+  interrupt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  require(interrupt != nullptr, "create read cancellation event");
+  std::thread cancelRead([interrupt] { Sleep(200); SetEvent(interrupt); });
+  const auto readStart = GetTickCount64();
+  const bool cancelledRead = session.start(device.Get(), root, nested, 32, 16, "{}", error, interrupt);
+  cancelRead.join();
+  CloseHandle(interrupt);
+  if (cancelledRead || error != "Wallpaper selection cancelled" || GetTickCount64() - readStart > 1600)
+    return fail(44);
+  const bool lockedRead = !session.start(device.Get(), root, nested, 32, 16, "{}", error);
+  UnlockFile(byte, 65536, 0, 1, 0);
+  CloseHandle(byte);
+  if (!lockedRead || error.find("Read staged source (Win32 33)") == std::string::npos ||
+      error.find("stage_wait_ms=2000 source=pack/tiles.dds offset=65536") == std::string::npos)
+    return fail(45);
   // An unbound composition surface needs neither a window nor a desktop switch.
   // A timed-out render must never leave its response available for the next event.
   ComPtr<IDXGIDevice> dxgi;
@@ -334,6 +419,26 @@ int wmain(int argc, wchar_t **argv) {
     CloseHandle(surface);
     return started;
   };
+  auto startDelayed = [&](const char *marker, DWORD budget, DWORD grace, HANDLE cancel = nullptr) {
+    const auto tag = fixture.path / marker;
+    std::ofstream(tag).put('x');
+    require(SUCCEEDED(DCompositionCreateSurfaceHandle(0x0003, nullptr, &surface)), "test surface");
+    const bool ok = session.startComposition(info.AdapterLuid, surface, root, nested,
+        32, 16, "{}", error, false, budget, cancel, grace);
+    CloseHandle(surface);
+    fs::remove(tag);
+    return ok;
+  };
+  if (!startDelayed("slow-init", 3000, 8000) ||
+      session.diagnosticSummary().find("init_grace_ms=8000") == std::string::npos)
+    return fail(43);
+  session.stop();
+  if (startDelayed("hang-init", 3000, 8000) || !session.initializationTimedOutInPlugin() ||
+      error.find("deadline_ms=3000") == std::string::npos || error.find("init_grace_ms") != std::string::npos)
+    return fail(44);
+  if (startDelayed("slow-init", 3000, 500) || !session.initializationTimedOutInPlugin() ||
+      error.find("deadline_ms=3500") == std::string::npos)
+    return fail(45);
   if (!startComposition(R"({"lateRender":true})"))
     return fail(22);
   HRESULT present = S_OK;
@@ -347,6 +452,39 @@ int wmain(int argc, wchar_t **argv) {
     return fail(23);
   if (session.event(key, error) || error != "Wallpaper worker is inactive")
     return fail(24);
+  // First key triggers a 2.3 s lazy pipeline. The playback thread must be
+  // available between polls, and no other request may overwrite that render.
+  if (!session.renderTimedOut() || !startComposition(R"({"lateRender":true})") ||
+      session.renderTimedOut() || !session.event(key, error))
+    return fail(46);
+  auto tick = [&] {
+    return session.renderComposition(5, delay, NativePluginSession::CompositionFrame::Interactive,
+                                     present, error);
+  };
+  const auto first = GetTickCount64();
+  if (!tick() || !session.renderPending() || GetTickCount64() - first > 500 ||
+      present != DXGI_ERROR_WAS_STILL_DRAWING || session.event(key, error) ||
+      !session.hitTest(0.2f, 0, hit, error) || hit || !session.renderPending())
+    return fail(47);
+  while (session.renderPending()) {
+    Sleep(15);
+    if (!tick() || GetTickCount64() - first > 9000)
+      return fail(48);
+  }
+  if (delay != 70 || session.diagnosticSummary().find("frame_replies=1") == std::string::npos ||
+      session.diagnosticSummary().find("render_grace_ms=6000") == std::string::npos ||
+      !session.event(key, error))
+    return fail(49);
+  // The allowance cannot be acquired again by repeating input.
+  const auto second = GetTickCount64();
+  while (tick()) {
+    if (!session.renderPending() || GetTickCount64() - second > 3600)
+      return fail(50);
+    Sleep(15);
+  }
+  if (session.renderPending() || !session.renderTimedOut() || session.active() ||
+      error.find("deadline_ms=2000") == std::string::npos)
+    return fail(51);
   // Inject removal only on a private software device in the Worker.
   if (driver == D3D_DRIVER_TYPE_WARP) {
     if (!startComposition(R"({"removeDevice":true})"))

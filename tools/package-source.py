@@ -9,7 +9,7 @@ from release_payload import ROOT, digest, release_asset, release_files, version
 SOURCE_ENTRIES = [
     "README.md", "PRODUCT.md", "DESIGN.md", "GLOSSARY.md", ".gitignore",
     ".clang-format", ".impeccable/design.json", "docs",
-    "apps/manager", "apps/manager/vendor/egui-wgpu", "native/windows-player", "tools", "skills/action75-wallpaper-author",
+    "apps/manager", "apps/manager/vendor/egui-wgpu", "apps/manager/vendor/epaint", "native/windows-player", "tools", "skills/action75-wallpaper-author",
     "examples/author-wallpapers", "examples/native-wallpapers",
     "examples/author-wallpapers/sources/dx12/night-orbit-trio/vendor",
     "examples/author-wallpapers/sources/dx12/soundings-echo/vendor",
@@ -48,7 +48,7 @@ def write_archive(root, output_dir, *, wallpapers=None):
         temporary = Path(scratch) / output.name
         with ZipFile(temporary, "w", ZIP_DEFLATED, compresslevel=9) as archive:
             for relative in sorted(files):
-                source = release_asset(root, relative, wallpapers)
+                source = release_asset(root, relative, wallpapers, public_only=True)
                 if source.resolve(strict=True) != source:
                     raise ValueError(f"Source archive input redirects to another path: {relative}")
                 archive.write(source, f"ACTION75-{app_version}/{relative.as_posix()}")

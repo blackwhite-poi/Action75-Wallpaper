@@ -1,20 +1,8 @@
 use crate::{GalleryCategory, Manager};
 use eframe::egui;
-use serde_json::{Value, json};
-use std::{collections::BTreeMap, fs, io::Write, path::Path};
-
-const CONFIG: &str = "data/interactive-backgrounds.json";
-
-fn read(root: &Path) -> Result<String, String> {
-    match fs::read(root.join(CONFIG)) {
-        Ok(bytes) => serde_json::from_slice::<BTreeMap<String, String>>(&bytes)
-            // Per-wallpaper bindings have no implicit global default.
-            .map(|mut map| map.remove("*").unwrap_or_default())
-            .map_err(|e| format!("无法读取背景配置，已保留原文件。{e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("无法读取背景配置。{e}")),
-    }
-}
+use action75_manager::background_binding::{self, read};
+use serde_json::Value;
+use std::path::Path;
 
 pub fn eligible(packs: &[Value], id: &str) -> bool {
     !id.is_empty()
@@ -59,26 +47,17 @@ impl Backgrounds {
     }
 
     fn set(&mut self, root: &Path, id: &str) -> Result<(), String> {
-        read(root)?; // Preserve unreadable configuration on a failed edit.
-        let config = if id.is_empty() { json!({}) } else { json!({"*": id}) };
-        let dir = root.join("data");
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut file = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
-        file.write_all(config.to_string().as_bytes()).map_err(|e| e.to_string())?;
-        file.as_file().sync_all().map_err(|e| e.to_string())?;
-        let temp = file.into_temp_path();
-        action75_manager::atomic_replace(&temp, &root.join(CONFIG))?;
+        background_binding::set(root, id)?;
         id.clone_into(&mut self.selected);
         self.load_failed = false;
         Ok(())
     }
 
-    pub fn remove(&mut self, root: &Path, id: &str) -> Result<bool, String> {
-        if id.is_empty() || self.selected != id {
-            return Ok(false);
-        }
-        self.set(root, "")?;
-        Ok(true)
+    pub fn reload(&mut self, root: &Path) -> bool {
+        let current = Self::load(root);
+        let changed = current.selected != self.selected;
+        *self = current;
+        changed
     }
 }
 
@@ -106,6 +85,9 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use background_binding::CONFIG;
+    use serde_json::json;
+    use std::fs;
 
     #[test]
     fn one_global_selection_replaces_legacy_entries_and_survives_reopen() {
@@ -122,9 +104,11 @@ mod tests {
         bg.set(root, "movie").unwrap();
         assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"*":"movie"}"#);
         let mut bg = Backgrounds::load(root);
-        assert!(!bg.remove(root, "photo").unwrap());
+        assert!(!background_binding::clear_if_selected(root, "photo").unwrap());
+        assert!(!bg.reload(root));
         assert_eq!(read(root).unwrap(), "movie");
-        assert!(bg.remove(root, "movie").unwrap());
+        assert!(background_binding::clear_if_selected(root, "movie").unwrap());
+        assert!(bg.reload(root));
         assert_eq!(fs::read_to_string(&file).unwrap(), "{}");
         bg.set(root, "photo").unwrap();
         bg.set(root, "").unwrap();

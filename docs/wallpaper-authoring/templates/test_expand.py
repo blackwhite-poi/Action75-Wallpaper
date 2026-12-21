@@ -47,6 +47,10 @@ class SettingsTemplateTests(unittest.TestCase):
         self.assertEqual(controls["size"]["default"], 1.25)
         self.assertEqual(controls["backgroundColor"]["default"], [255, 238, 212])
         duration = controls["duration"]
+        self.assertEqual((duration["unit"], duration["unitEn"]), ("秒", "s"))
+        self.assertTrue(all(group["labelEn"] for group in expanded["groups"]))
+        self.assertTrue(all(control["labelEn"] for control in controls.values()))
+        self.assertTrue(all(item["nameEn"] for item in controls["palette"]["palettes"]))
         self.assertEqual((duration["min"], duration["max"]), (0.2, 2))
         self.assertEqual(duration["binding"]["target"], "sprite.duration")
         self.assertEqual(duration["binding"]["mapping"]["outputMax"], 1.6)

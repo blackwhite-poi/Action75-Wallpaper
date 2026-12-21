@@ -260,5 +260,5 @@ def import_wallpaper(manager, app, source, published, ready_image, *, click=None
         time.sleep(0.35)
         if pickers():
             checked(post(dialog, 0x0111, 1, 0))
-        # A cold DX12 trial alone may take 25 seconds, before publication.
+        # A cold DX12 trial alone may take 33 seconds, before publication.
         wait_for(published.is_file, "the imported wallpaper manifest", seconds=45)

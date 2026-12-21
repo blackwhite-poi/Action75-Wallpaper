@@ -27,6 +27,7 @@ pub enum GpuPreference {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct InterfacePreferences {
+    pub language: crate::i18n::Language,
     pub wallpaper_order: Vec<String>,
     pub favorite_wallpapers: std::collections::BTreeSet<String>,
     pub panel_open: Option<bool>,
@@ -46,6 +47,40 @@ pub struct Preferences {
     #[serde(flatten)]
     pub interface: InterfacePreferences,
 }
+/// Apply one UI action to the latest file, never a full snapshot taken at startup.
+pub enum InterfaceEdit {
+    Language(crate::i18n::Language),
+    Theme(InterfaceTheme),
+    HideNavigation(bool),
+    HidePreview(bool),
+    Panel { open: bool, width: f32 },
+    Favorite { id: String, liked: bool },
+    Order(Vec<String>),
+}
+
+impl InterfaceEdit {
+    pub fn apply(&self, ui: &mut InterfacePreferences) {
+        match self {
+            Self::Language(language) => ui.language = *language,
+            Self::Theme(theme) => ui.theme = *theme,
+            Self::HideNavigation(hidden) => ui.navigation_hidden = *hidden,
+            Self::HidePreview(hidden) => ui.preview_hidden = *hidden,
+            Self::Panel { open, width } => {
+                ui.panel_open = Some(*open);
+                ui.panel_width = Some(*width);
+            }
+            Self::Favorite { id, liked } => {
+                if *liked {
+                    ui.favorite_wallpapers.insert(id.clone());
+                } else {
+                    ui.favorite_wallpapers.remove(id);
+                }
+            }
+            Self::Order(ids) => ui.wallpaper_order.clone_from(ids),
+        }
+    }
+}
+
 impl Preferences {
     pub fn load(root: &Path) -> Self {
         Self::load_checked(root).unwrap_or_default()
@@ -212,16 +247,45 @@ mod preferences_tests {
     }
 }
 
+#[test]
+fn missing_factory_calibration_recovers_only_in_an_install_and_never_overwrites_user_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    assert!(bootstrap(root).is_err());
+    let keys = root.join("existing-resources/finalmouse/action75-ue-keymap.json");
+    fs::create_dir_all(keys.parent().unwrap()).unwrap();
+    fs::write(&keys, b"{}").unwrap();
+    bootstrap(root).unwrap();
+    let user = root.join("data/fm-calibration.json");
+    assert_eq!(fs::read(&user).unwrap(), include_bytes!("../../../assets/defaults/fm-calibration.json").as_slice());
+    fs::write(&user, b"user").unwrap();
+    bootstrap(root).unwrap();
+    assert_eq!(fs::read(&user).unwrap(), b"user");
+}
+
 pub fn bootstrap(root: &Path) -> Result<(), String> {
     let data = root.join("data");
     fs::create_dir_all(&data).map_err(|e| e.to_string())?;
     let calibration = data.join("fm-calibration.json");
-    if !calibration.exists() {
-        fs::copy(
-            root.join("assets/defaults/fm-calibration.json"),
-            &calibration,
-        )
-        .map_err(|e| e.to_string())?;
+    if !calibration.try_exists().map_err(|e| e.to_string())? {
+        let packaged = root.join("assets/defaults/fm-calibration.json");
+        let default = match fs::read(&packaged) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound
+                && root.join("existing-resources/finalmouse/action75-ue-keymap.json").is_file() =>
+            {
+                include_bytes!("../../../assets/defaults/fm-calibration.json").to_vec()
+            }
+            Err(e) => return Err(format!("无法读取默认校准 {}，{e}", packaged.display())),
+        };
+        // Parallel launches must never truncate a calibration installed by another process.
+        let mut file = tempfile::NamedTempFile::new_in(&data).map_err(|e| e.to_string())?;
+        file.write_all(&default).map_err(|e| e.to_string())?;
+        if let Err(e) = file.persist_noclobber(&calibration)
+            && e.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(format!("无法创建校准文件，{e}"));
+        }
     }
     let state = data.join("native-player.json");
     if !state.exists() {

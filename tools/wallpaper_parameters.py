@@ -237,13 +237,50 @@ def playback(group):
 
 
 class Audit:
-    def __init__(self, path):
+    def __init__(self, path, require_english=False):
         self.report = dict(manifest=str(path), groups=0, controls=0, errors=[], warnings=[])
+        self.require_english = require_english
         self.controls = {}
         self.background = set()
 
     def issue(self, where, message, warning=False):
         self.report["warnings" if warning else "errors"].append(f"{where}: {message}")
+
+    def english(self, obj, where, *fields):
+        for field in fields:
+            key = field + "En"
+            value = obj.get(key)
+            if value is None or (isinstance(value, str) and not value.strip()):
+                source = obj.get(field)
+                if self.require_english and isinstance(source, str) and source.strip():
+                    self.issue(where, f"missing {key}")
+                continue
+            limit = {"name": 256, "description": 4096}.get(field, 512)
+            if not isinstance(value, str) or len(value.encode()) > limit or "\0" in value:
+                self.issue(where, f"invalid {key}, expected text within {limit} UTF-8 bytes",
+                           warning=not self.require_english)
+
+    def control_english(self, control, where):
+        # Option values and defaults may themselves contain arbitrary user JSON.
+        # Only inspect the fields that actually supply visible captions.
+        self.english(control, where, "label", "unit")
+
+        def captions(parent, path, key, field="label"):
+            items = parent.get(key)
+            if isinstance(items, list):
+                for i, item in enumerate(items):
+                    if isinstance(item, dict):
+                        self.english(item, f"{path}.{key}[{i}]", field)
+
+        captions(control, where, "options")
+        captions(control, where, "palettes", "name")
+        spec = control.get("checklist")
+        if isinstance(spec, dict) and isinstance(spec.get("groups"), list):
+            for i, group in enumerate(spec["groups"]):
+                if isinstance(group, dict):
+                    path = f"{where}.checklist.groups[{i}]"
+                    self.english(group, path, "label")
+                    captions(group, path, "items")
 
     def check(self, manifest, schema):
         require(type(schema.get("version")) is int and schema["version"] == 1, "invalid settings version")
@@ -266,6 +303,7 @@ class Audit:
                 seen.add(gid)
             if not name(group.get("label")):
                 self.issue(where, "invalid group label")
+            self.english(group, where, "label", "entity", "advancedLabel")
             for key in ("entity", "advancedLabel"):
                 if key in group and not name(group[key]):
                     self.issue(where, f"invalid {key}", True)
@@ -284,6 +322,7 @@ class Audit:
                     continue
                 key = c["id"]
                 self.controls[key] = c
+                self.control_english(c, key)
                 if not name(c.get("label")):
                     self.issue(key, "invalid control label")
                 if "unit" in c and not isinstance(c["unit"], str):
@@ -372,14 +411,15 @@ class Audit:
             self.issue(key, "desktop opacity should use the background opacity role", True)
 
 
-def inspect_pack(path, *, project=False):
-    audit = Audit(path)
+def inspect_pack(path, *, project=False, require_english=False):
+    audit = Audit(path, require_english)
     field = "manifest"
     try:
         require(not is_link(path), "linked manifest")
         manifest = read_object(path, 1024 * 1024)
         require(type(manifest.get("version")) is int and manifest["version"] == 1, "invalid manifest version")
         require(identifier(manifest.get("id")) and name(manifest.get("name"), 256), "invalid pack ID or name")
+        audit.english(manifest, field, "name", "description")
         native = manifest.get("kind") == "native"
         abi = manifest.get("abi")
         audit.report.update(id=manifest["id"], abi=abi)
@@ -420,7 +460,7 @@ def discover(folder):
             yield from discover(child)
 
 
-def run(folders, project=False):
+def run(folders, project=False, *, require_english=False):
     packs, errors, visited = [], [], set()
 
     def add(path, expected=None):
@@ -428,7 +468,7 @@ def run(folders, project=False):
         if key in visited:
             return
         visited.add(key)
-        row = inspect_pack(path, project=project)
+        row = inspect_pack(path, project=project, require_english=require_english)
         if expected and row.get("id") != expected:
             row["errors"].append(f"manifest: expected release inventory ID {expected}")
         packs.append(row)
@@ -458,12 +498,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folders", nargs="*", type=Path, help="pack, library or manifest.json")
     parser.add_argument("--project", action="store_true", help="check release inventory and repository examples")
+    parser.add_argument("--require-english", action="store_true",
+                        help="require English captions alongside display text in new packs")
     parser.add_argument("--report", type=Path, help="output JSON file")
     args = parser.parse_args()
     if not args.project and not args.folders:
         parser.error("provide --project or at least one directory")
     try:
-        result = run(args.folders, args.project)
+        result = run(args.folders, args.project, require_english=args.require_english)
         if args.report:
             args.report.parent.mkdir(parents=True, exist_ok=True)
             args.report.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

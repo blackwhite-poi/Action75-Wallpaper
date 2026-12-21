@@ -5,17 +5,21 @@
     {
       "id": "beacons",
       "label": "信标",
+      "labelEn": "Beacons",
       "entity": "信标",
+      "entityEn": "Beacons",
       "controls": [
         {
           "id": "foregroundOpacity",
           "label": "信标不透明度",
+          "labelEn": "Beacon opacity",
           "type": "slider",
           "default": 100,
           "min": 0,
           "max": 100,
           "step": 1,
           "unit": "%",
+          "unitEn": "%",
           "surface": "foreground",
           "appearance": "opacity",
           "advanced": false
@@ -23,6 +27,7 @@
         {
           "id": "signal_rgb",
           "label": "发光颜色",
+          "labelEn": "Glow color",
           "type": "color",
           "appearance": "color",
           "default": [
@@ -34,6 +39,7 @@
         {
           "id": "radiance",
           "label": "亮度",
+          "labelEn": "Brightness",
           "type": "slider",
           "appearance": "brightness",
           "min": 0.15,
@@ -46,16 +52,19 @@
     {
       "id": "background",
       "label": "背景",
+      "labelEn": "Background",
       "controls": [
         {
           "id": "backgroundOpacity",
           "label": "背景不透明度",
+          "labelEn": "Background opacity",
           "type": "slider",
           "default": 100,
           "min": 0,
           "max": 100,
           "step": 1,
           "unit": "%",
+          "unitEn": "%",
           "surface": "background",
           "appearance": "opacity",
           "advanced": false
@@ -63,12 +72,14 @@
         {
           "id": "backgroundBrightness",
           "label": "背景亮度",
+          "labelEn": "Background brightness",
           "type": "slider",
           "default": 100,
           "min": 0,
           "max": 200,
           "step": 1,
           "unit": "%",
+          "unitEn": "%",
           "surface": "background",
           "appearance": "brightness",
           "advanced": false

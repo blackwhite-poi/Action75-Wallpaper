@@ -39,6 +39,49 @@ class ParameterTests(unittest.TestCase):
         path.write_text(json.dumps(self.manifest), encoding="utf8")
         return audit.inspect_pack(path)
 
+    def test_english_captions_are_optional_for_existing_packs(self):
+        self.manifest.update(nameEn=" ", description="按键", descriptionEn=None)
+        self.assertFalse(self.pack(slider("x", labelEn="", unit="秒"))["errors"])
+        errors = audit.run([self.folder], require_english=True)["packs"][0]["errors"]
+        for field in ("nameEn", "descriptionEn", "labelEn", "unitEn"):
+            self.assertIn(field, str(errors))
+        self.manifest.update(nameEn="A" * 257, descriptionEn=12)
+        self.assertEqual(len(self.read()["warnings"]), 2)
+        self.assertTrue(audit.run([self.folder], require_english=True)["summary"]["errors"])
+
+    def test_english_check_only_visits_visible_metadata(self):
+        self.manifest.update(nameEn="Sample", description="按键", descriptionEn="Press a key")
+        value = {"label": "opaque payload", "name": 1}
+        option = dict(value=value, label="轻触", labelEn="Tap")
+        mode = dict(id="tap", label="动作", labelEn="Action", type="select",
+                    options=[option], default=value)
+        group = dict(id="first", label="面板", labelEn="Panel", entity="灯", entityEn="Lamp",
+                     advancedLabel="闪烁", advancedLabelEn="Flicker",
+                     controls=[mode, slider("x", labelEn="Duration", unit="秒", unitEn="s")])
+        self.pack(groups=[group])
+        self.assertFalse(audit.run([self.folder], require_english=True)["summary"]["errors"])
+        del option["labelEn"]
+        self.pack(groups=[group])
+        errors = audit.run([self.folder], require_english=True)["packs"][0]["errors"]
+        self.assertEqual(errors, ["tap.options[0]: missing labelEn"])
+
+    def test_english_checklist_and_palette(self):
+        checker = audit.Audit("manifest.json", require_english=True)
+        checker.control_english(dict(palettes=[dict(name="春")]), "colors")
+        checker.control_english(dict(checklist=dict(groups=[
+            dict(label="动作", labelEn="Moves", items=[dict(label="跳")])
+        ])), "action")
+        self.assertEqual(checker.report["errors"], [
+            "colors.palettes[0]: missing nameEn",
+            "action.checklist.groups[0].items[0]: missing labelEn",
+        ])
+
+    def test_bilingual_sdk_examples(self):
+        folders = [audit.ROOT / "examples/native-wallpapers" / sample / "pack"
+                   for sample in ("key-game", "tidal-signal")]
+        result = audit.run(folders, require_english=True)
+        self.assertEqual(result["summary"]["errors"], 0, result)
+
     def test_bad_groups_and_controls(self):
         for change in (dict(id="bad.id"), dict(label=" "), dict(type="future"),
                        dict(min=1), dict(step=0), dict(step=2), dict(default=True),

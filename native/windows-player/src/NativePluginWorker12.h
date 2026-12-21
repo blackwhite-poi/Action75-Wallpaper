@@ -21,6 +21,11 @@ private:
   ComPtr<IDXGISwapChain3> chain_;
   ComPtr<ID3D12Resource> buffers_[2];
   ComPtr<ID3D12Resource> target_;
+  ComPtr<ID3D12Resource> preview_;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint_{};
+  bool previewPending_ = false;
+  void publishPreview(Mailbox &msg);
+  bool copyPreview(ID3D12Resource *target);
   ComPtr<ID3D12Fence> fence_;
   ComPtr<ID3D12DescriptorHeap> rtvHeap_;
   ComPtr<ID3D12CommandAllocator> allocator_;

@@ -1119,8 +1119,9 @@ fn viewport_id(generation: u64) -> egui::ViewportId {
 }
 fn board_title(generation: u64) -> String {
     format!(
-        "{} · 键位校准 {} {generation}",
+        "{} · {} {} {generation}",
         core::APP_NAME,
+        core::i18n::tr("键位校准"),
         std::process::id()
     )
 }

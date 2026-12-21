@@ -15,7 +15,9 @@
 
 使用安装版打开控制台时会在后台检查正式发行版，持续打开时每 24 小时复查，也可在设置中手动检查。发现新版后点击“立即更新”，下载和校验期间可继续播放。安装交接时短暂停播，完成后重新打开控制台并恢复原壁纸。便携目录与其他安装实例独立。
 
-更新源为 `blackwhite-poi/Action75-Wallpaper` 的 GitHub Releases。发布时让标签 `vX.Y.Z`、控制台 Cargo 版本、安装器版本和附件名 `Action75-Wallpaper-Setup-X.Y.Z-x64.exe` 一致。先在草稿中传完整安装包，再发布为 latest 正式 Release。客户端通过 HTTPS 获取 GitHub 提供的 SHA-256 和长度，校验通过才执行安装。草稿和预发行版不参与检查。
+客户端优先检查 Gitee，未发现更新或检查失败时再查询 GitHub。下载优先使用 Gitee，持续低速时试读另一条线路，按预计剩余耗时选择。下载中断时会在同一次任务内尝试续传。服务器不支持分段下载时重新下载完整安装包。安装前核对文件长度和 SHA-256。
+
+发布时让标签 `vX.Y.Z`、控制台 Cargo 版本、安装器版本和附件名 `Action75-Wallpaper-Setup-X.Y.Z-x64.exe` 一致。先在 GitHub 草稿中传完整安装包，再发布为 latest 正式 Release。Gitee 发行版应上传同一份安装包和由 `tools/prepare-gitee-update.py` 生成的 `Action75-Wallpaper-Update.json`。两个来源都忽略草稿和预发行版。
 
 ## 构建
 
@@ -31,20 +33,30 @@ python tools/stage-native-wallpapers.py --sdk-output artifacts/author-builds --o
 ./tools/package.ps1 -BuildReceipt artifacts/distribution-build/build.json -Wallpapers artifacts/distribution-wallpapers -Compiler 'C:/path/to/InnoSetup/ISCC.exe'
 ```
 
+每份源码工作树和每个 QA 身份请单独指定构建目录。构建工具会检查目录归属，并在构建前后及打包时比对版本、依赖锁、源码、编译选项和资源清单。修改源码后即使版本号相同，也需要重新生成 build.json。遇到目录归属不一致时，换一个输出目录即可保留之前的构建。
+
 本地打包会把正式安装器写入 `release/`。在 GitHub Actions 手动运行 Windows checks 后，也可从该次运行的 `action75-wallpaper-installer` 下载正式安装器。
 
-同步到 Gitee 时，在 GitHub 正式发布后运行 `python tools/prepare-gitee-update.py <安装包路径>`。工具用 GitHub 发行资产的大小和 SHA-256 核对本地安装包，并在同目录生成 `Action75-Wallpaper-Update.json`。把同一个 EXE 和这份清单上传到 Gitee 对应的正式发行标签。控制台在 GitHub 无法提供发布信息时从 Gitee 读取该清单，下载后仍校验长度与 SHA-256。
+同步到 Gitee 时，在 GitHub 正式发布后运行 `python tools/prepare-gitee-update.py <安装包路径>`。工具用 GitHub 发行资产的大小和 SHA-256 核对本地安装包，并在同目录生成 `Action75-Wallpaper-Update.json`。把同一个 EXE 和这份清单上传到 Gitee 对应的正式发行标签。控制台优先从 Gitee 读取发行清单，按需查询 GitHub，下载后仍校验长度与 SHA-256。
 
 首次构建需下载 Cargo 锁定依赖、nlohmann JSON 3.12.0 和 Effekseer 1.80.8；原生依赖下载有固定 SHA-256 校验。打包使用 Inno Setup 的命令行编译器 ISCC。可通过上面的 `-Compiler` 指定安装路径。
-公开构建包含 17 款常规壁纸。官方安装包另含 4 款闭源圣诞壁纸，源码仓库不提供这些作品。官方打包时从独立暂存目录加载四款成品及各自的 LICENSE.txt，详情见 [圣诞壁纸许可](CHRISTMAS-LICENSE.txt)。
+公开构建保留 17 款常规壁纸，包括原有的 `stillwater`。源码包保留两份许可说明，不收录下表中的闭源成品。构建完整版时，用 `--wallpapers` 指定独立暂存目录。该目录共含 52 个不同的壁纸 ID。
 
-内置壁纸均为 Windows x64 原生壁纸包。获得再分发授权后，将 `wallpapers-native/<壁纸 ID>` 整个文件夹交给其他用户，即可通过控制台导入；设置、配色和图像资源随包交付。旧版用户保留同一壁纸 ID 和参数配置。
+| 暂存内容 | 逐包许可 |
+| --- | --- |
+| 16 款常规壁纸，沿用原许可及资源声明 | 保留原文件 |
+| 4 款圣诞壁纸 | 每包的 `LICENSE.txt` 与根目录 [CHRISTMAS-LICENSE.txt](CHRISTMAS-LICENSE.txt) 逐字节一致 |
+| 31 款新增壁纸和新版《水波》 | 每包的 `LICENSE.txt` 与根目录 [BUNDLE-LICENSE.txt](BUNDLE-LICENSE.txt) 逐字节一致 |
 
-原生壁纸通过 [独立作者工程](examples/native-wallpapers/README.md) 构建并暂存。用 `examples/native-wallpapers/verify-sdk.ps1 -Archive <源码包> -Project <工程名>` 从源码包复建，再核对输出包的 ABI、导出和依赖。播放器构建目录中的 ABI1 参考 DLL 留给兼容测试。第三方 ABI1 和历史格式的作者包继续走原加载路径。
+完整版在暂存目录中用新版《水波》替换同 ID 的旧包。不要合并两个版本的文件，也不要将新版成品写回公开工程的 `wallpapers-native/stillwater`。打包时保留两份根许可及所有原有第三方声明。
+
+内置壁纸均为 Windows x64 原生壁纸包。在取得相应再分发授权并符合授权范围时，交付完整的 `wallpapers-native/<壁纸 ID>` 文件夹，保留许可、设置、配色和图像资源。
+
+提供源码的原生壁纸通过 [独立作者工程](examples/native-wallpapers/README.md) 构建并暂存。用 `examples/native-wallpapers/verify-sdk.ps1 -Archive <源码包> -Project <工程名>` 从源码包复建，再核对输出包的 ABI、导出和依赖。播放器构建目录中的 ABI1 参考 DLL 留给兼容测试。第三方 ABI1 和历史格式的作者包继续走原加载路径。
 
 水彩材质的可编辑 HLSL 位于 `native/windows-player/materials/paintball`。修改后用 `python tools/compile-paintball-materials.py` 更新材质源，再构建 `atlas-packs` 生成 DX12 缓存及成品。
-`tools/release-assets.json` 定义安装包和源码归档共同分发的文件。新增内置壁纸或资源时更新这份清单。
-`prebuiltNativeWallpapers` 列出随仓库分发的预构建 D3D11 原生包。发行暂存从对应的壁纸目录读取这些包，并按 ABI 1 验证。其他原生内置壁纸继续使用独立构建的 ABI 2 产物。
+`tools/release-assets.json` 定义基础资源和独立暂存的成品清单。新增内置壁纸或资源时，按交付范围更新对应清单。
+`prebuiltNativeWallpapers` 列出随仓库分发的预构建 D3D11 原生包。公开构建按 ABI 1 验证这些包，其余常规壁纸使用独立构建的 ABI 2 产物。闭源成品按对应包的 ABI 验证。
 
 `python tools/verify-release.py --receipt artifacts/distribution-build/build.json --compiler '<ISCC.exe 路径>'` 构建带独立身份的测试安装器，检查安装、重复安装、同 ID 壁纸保留、播放中卸载和正式安装登记。完整验收还会在隔离桌面导入壁纸，验证参数、目录重载和离屏负载。CI 使用 `--install-only` 完成安装生命周期检查。
 

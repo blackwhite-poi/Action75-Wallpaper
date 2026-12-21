@@ -38,6 +38,8 @@ def exercise(binary, source, root, dx12, hardware):
     name = "Action75ReconnectTest-" + uuid.uuid4().hex
     pipe = Path(r"\\.\pipe") / name
     args = [binary, "--headless-test", "--pipe", name, "--root", root, "--state-dir", state]
+    if dx12:
+        args.append("--perf-stats")
     if hardware:
         args.append("--headless-hardware")
     with subprocess.Popen(args, creationflags=subprocess.CREATE_NO_WINDOW) as player:
@@ -83,6 +85,13 @@ def exercise(binary, source, root, dx12, hardware):
                 check(legacy["renderer"] == "D3D11/NativePlugin", legacy)
             selected = call("selectPack", id=pack)
             check(selected["headlessHardware"] == hardware, selected)
+            if dx12:
+                samples = call("perfReset")["performance"]
+                check(not samples["gpuQueries"] and not samples["cpuSubmitMs"]["count"], samples)
+                call("testTrigger", code="Space")
+                until(lambda s: s["framesRendered"] > selected["framesRendered"] + 1)
+                samples = call("perfRead")["performance"]
+                check(samples["cpuSubmitMs"]["count"] and not samples["gpuMs"]["count"], samples)
             if hardware:
                 check(selected["gpuAdapter"] and "Microsoft Basic Render Driver" not in selected["gpuAdapter"], selected)
             renderer = "D3D12/NativePlugin" if dx12 else "D3D11/NativePlugin"
@@ -113,6 +122,10 @@ def exercise(binary, source, root, dx12, hardware):
             output = f"{selected['renderer']} ({selected['gpuAdapter']})"
             print(f"{output}: automatic 1600x600 output and first key recovered in {retry_ms} ms", flush=True)
             restored = topology("keyboard-port-A")
+            if dx12:
+                check(restored["restoringWallpaper"] and not restored["outputReady"], restored)
+                restored = until(lambda s: s["outputReady"] and not s["restoringWallpaper"])
+                check(restored["outputWidth"] == 1920 and restored["outputHeight"] == 720, restored)
             check(restored["outputReady"], restored)
             worker = restored["nativeWorkerPid"]
 

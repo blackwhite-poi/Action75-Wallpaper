@@ -5,6 +5,8 @@ mod branding;
 use branding::APP_NAME;
 
 fn main() {
+    // Recompile changed source copies even when copied files retain old mtimes.
+    println!("cargo:rerun-if-env-changed=ACTION75_SOURCE_DIGEST");
     println!("cargo:rerun-if-changed=../../assets/app.ico");
     println!("cargo:rerun-if-changed=src/branding.rs");
     println!("cargo:rerun-if-changed=manager.manifest");

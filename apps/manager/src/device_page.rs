@@ -288,6 +288,17 @@ impl Manager {
         {
             ui.weak(error);
         }
+        if self.status["gameInputSaveFailed"] == true {
+            ui.colored_label(guide::accent(ui, true), "游戏输入偏好保存失败，请检查配置目录后重试。");
+        } else if self.status["gameInputEnabled"] == true && !pending {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("下次启动自动开启，Windows 可能要求授权。");
+                if !active && ui.small_button("取消自动开启").clicked() {
+                    self.error.clear();
+                    self.compat = Some(game_compat::begin(self.root.clone(), ui.ctx().clone(), false));
+                }
+            });
+        }
         divide(ui);
         ui.label(RichText::new("副屏设置").size(18.).strong());
         ui.add_space(10.);

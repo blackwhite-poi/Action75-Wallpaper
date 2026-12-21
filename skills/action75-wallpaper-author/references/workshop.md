@@ -12,7 +12,7 @@ $player = Join-Path $software 'dist/Action75Native/Action75Native.exe'
 $work = Join-Path $env:TEMP ('action75-ring-' + [guid]::NewGuid().ToString('N'))
 $pack = Join-Path $work 'mint-ring'
 python -m pip install Pillow
-python scripts/create_ring.py $pack --id mint-ring --name '薄荷光环'
+python scripts/create_ring.py $pack --id mint-ring --name '薄荷光环' --name-en 'Mint Ring'
 python scripts/preview.py --player $player --pack $pack --frame "$work/trial.png"
 ```
 

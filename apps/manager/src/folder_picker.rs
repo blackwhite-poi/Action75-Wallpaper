@@ -116,12 +116,12 @@ fn pick(
             Selection::Media | Selection::Zip => {
                 let (name, pattern, flags) = match selection {
                     Selection::Zip => (
-                        windows::core::w!("互动壁纸 ZIP"),
+                        if action75_manager::i18n::english() { windows::core::w!("Wallpaper ZIP") } else { windows::core::w!("互动壁纸 ZIP") },
                         HSTRING::from("*.zip"),
                         FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT,
                     ),
                     _ => (
-                        windows::core::w!("视频或图片"),
+                        if action75_manager::i18n::english() { windows::core::w!("Videos and images") } else { windows::core::w!("视频或图片") },
                         HSTRING::from(action75_manager::wallpaper_import::media_filter_pattern()),
                         FOS_FILEMUSTEXIST,
                     ),
@@ -134,7 +134,7 @@ fn pick(
             }
         };
         dialog.SetOptions(dialog.GetOptions()? | mode | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
-        dialog.SetTitle(&HSTRING::from(title))?;
+        dialog.SetTitle(&HSTRING::from(action75_manager::i18n::tr(title)))?;
         let wide: Vec<u16> = initial.as_os_str().encode_wide().chain(Some(0)).collect();
         if let Ok(folder) =
             SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)

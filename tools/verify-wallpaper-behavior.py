@@ -24,14 +24,22 @@ def status_frames(call):
 
 
 def after(call, state, action, **fields):
-    previous = status_frames(call)
+    before = call("status")
     call(action, **fields)
     deadline = time.monotonic() + 3
-    while status_frames(call) <= previous:
+    while True:
+        status = call("status")
+        # A final frame from the old worker can race the request. A resize
+        # must complete on the same pack and at the requested resolution.
+        if not status["restoringWallpaper"] and status["framesRendered"] > before["framesRendered"]:
+            assert status["packId"] == before["packId"], status
+            if action == "testResize":
+                assert status["nativeWorkerPid"] and status["nativeWorkerPid"] != before["nativeWorkerPid"], status
+                assert (status["outputWidth"], status["outputHeight"]) == (fields["width"], fields["height"]), status
+            return capture(call, state)
         if time.monotonic() >= deadline:
-            raise AssertionError(f"{action} did not wake the renderer")
+            raise AssertionError(f"{action} did not wake the renderer: {status}")
         time.sleep(0.02)
-    return capture(call, state)
 
 
 def peak_difference(first, next_frame):

@@ -1,4 +1,5 @@
 #include "NativePath.h"
+#include "WallpaperEnglish.h"
 #include "FireworksScene.h"
 #include "Diagnostics.h"
 #include "DisplayGuard.h"
@@ -11,6 +12,7 @@
 #include "GlassShatter.h"
 #include "IpcServer.h"
 #include "InputRelay.h"
+#include "GameInputPreference.h"
 #include "KeyboardTaskbar.h"
 #include "KeycapEffect.h"
 #include "MonitorSelection.h"
@@ -22,6 +24,8 @@
 #include "PerfStats.h"
 #include "PlayerConfig.h"
 #include "PreviewStream.h"
+#include "PreviewMirror.h"
+#include "LiveFrames.h"
 #include "MediaUnderlay.h"
 #include "ProceduralBurst.h"
 #include "RawKeyboard.h"
@@ -67,6 +71,9 @@ constexpr UINT_PTR MonitorTopologyTimer = 99;
 constexpr UINT_PTR PreviewReaderTimer = 100, MediaPollTimer = 101, MediaVideoTimer = 102;
 constexpr auto MonitorDisconnectGrace = std::chrono::milliseconds(1500);
 constexpr DWORD Dx12InitializeMs = 15000;
+// Async playback and isolated import trials share the same conditional allowance.
+// A legacy synchronous IPC caller cannot poll or cancel a long-running selection.
+constexpr DWORD Dx12SelectionGraceMs = 8000;
 constexpr int SkippedTrigger = -2;
 constexpr int ExitHotkey = 0x0A75;
 static const UINT QuitSessionMessage = RegisterWindowMessageW(L"Action75.QuitSession");
@@ -212,6 +219,7 @@ struct Options {
   bool preferVolumeAtlas = false, backdropCopy = true;
   bool importTrial = false, integratedTrial = false;
   bool previewStream = false;
+  DWORD previewFollow = 0;
   std::shared_ptr<void> trialCancel;
   bool explicitPipe = false;
   TestWindow testWindow = TestWindow::None;
@@ -242,6 +250,8 @@ static Options options() {
       o.headless = true;
     else if (arg == L"--headless-hardware")
       o.hardwareHeadless = true;
+    else if (arg == L"--preview-follow")
+      o.previewFollow = std::stoul(value());
     else if (arg == L"--preview-stream")
       o.previewStream = true;
     else if (arg == L"--headless-window") {
@@ -271,6 +281,8 @@ static Options options() {
       throw std::runtime_error("Unknown command-line option");
   }
   LocalFree(argv);
+  if (o.previewFollow && !o.previewStream)
+    throw std::runtime_error("Preview follow requires a private preview stream");
   if (o.previewStream && (!o.headless || o.testWindow != TestWindow::None ||
                           o.importTrial || o.probe || o.selfTest || !o.command.empty()))
     throw std::runtime_error("Preview stream requires an isolated offscreen player");
@@ -469,6 +481,15 @@ struct Scene {
   std::unique_ptr<NativePluginSession> plugin;
   std::optional<NativeResources> stagedResources;
   int32_t pluginDelay = -1;
+  struct DeferredInput {
+    uint32_t type;
+    float x, y;
+    std::string code;
+  };
+  std::deque<DeferredInput> deferredInput;
+  bool pendingCallbacks() const {
+    return plugin && (plugin->renderPending() || !deferredInput.empty());
+  }
 
   bool load(const Pack &pack, PlayerOutput &renderer, const Options &options,
             const json &settings, std::string &error) {
@@ -482,11 +503,14 @@ struct Scene {
           return compositionSurface &&
                  plugin->startComposition(output->compositionAdapter(), compositionSurface->handle(),
                                           pack.resourceDirectory, pack.nativeModule, renderer.width(),
-                                          renderer.height(), settings.dump(), error, !pack.desktopOpacityControl.empty());
+                                          renderer.height(), settings.dump(), error, !pack.desktopOpacityControl.empty(),
+                                          options.importTrial ? Dx12InitializeMs : 5000, options.trialCancel.get(),
+                                          options.importTrial ? Dx12SelectionGraceMs : 0);
         }
         return plugin->start12(output->device(),pack.resourceDirectory,pack.nativeModule,renderer.width(),
                                renderer.height(),settings.dump(),error,
-                               options.importTrial ? Dx12InitializeMs : 5000, options.trialCancel.get());
+                               options.importTrial ? Dx12InitializeMs : 5000, options.trialCancel.get(),
+                               options.importTrial ? Dx12SelectionGraceMs : 0);
       }
       return plugin->start(device, pack.resourceDirectory, pack.nativeModule, renderer.width(),
                            renderer.height(), settings.dump(), error, options.trialCancel.get());
@@ -549,11 +573,11 @@ struct Scene {
       if (compositionSurface) {
         HRESULT presented = S_OK;
         const auto frame = output->validating ? NativePluginSession::CompositionFrame::Validate
-                                              : NativePluginSession::CompositionFrame::Present;
+                                              : NativePluginSession::CompositionFrame::Interactive;
         if (!output->showComposition(compositionSurface, error) ||
             !plugin->renderComposition(now, pluginDelay, frame, presented, error))
           return false;
-        if (!output->validating)
+        if (!output->validating && !plugin->renderPending())
           output->recordCompositionPresent(presented);
         return true;
       }
@@ -718,7 +742,8 @@ private:
   bool selectPack(const std::string &id, std::string &error);
   bool canPrepareSelection(const Pack &pack) const;
   json beginSelection(const std::string &id, bool onlyIfEmpty, const std::string &ticket = {},
-                      SelectionPurpose purpose = SelectionPurpose::User, const Pack *retained = nullptr);
+                      SelectionPurpose purpose = SelectionPurpose::User, const Pack *retained = nullptr,
+                      bool replacePending = false);
   json selectionReply(json result) const;
   json findSelection(const std::string &ticket) const;
   void rememberSelection(const json &result);
@@ -726,7 +751,7 @@ private:
   void startReconnect();
   void finishSelection();
   void cancelSelection(const char *reason);
-  void interruptForOutputChange(const char *reason);
+  void interruptSelection(const char *reason);
   bool activatePrepared(const Pack &pack, PreparedWallpaper &prepared, std::string &error,
                         bool reconnect = false);
   void saveSelection();
@@ -760,6 +785,8 @@ private:
   void updateProfile(PackSettingsCandidate &profile, const PackAppearance &appearance,
                      std::optional<bool> persist, const char **stage = nullptr);
   bool sendPluginEvent(uint32_t type, float x = 0, float y = 0, const char *code = "", const char *values = "{}");
+  bool deliverPluginEvent(uint32_t type, float x, float y, const char *code, const char *values);
+  void drainPluginInput();
   bool pluginPointerEnabled() const;
   void resetPluginPointer(bool cancel = true);
   void pluginFailed();
@@ -814,6 +841,17 @@ private:
   void clearMedia();
   void drawMedia();
   std::optional<PreviewStream> preview_;
+  PreviewMirror mirror_;
+  LiveFrames liveFrames_;
+  bool canMirrorFrames() const {
+    return !options_.headless && !desktopActive_ && !paused_ && visible_ && !sessionLocked_ &&
+           outputReady() && (!renderer_.dx12() || (renderer_.dx12()->composes() && scene_.plugin));
+  }
+  void physicalKey(const KeyEvent &event) {
+    if (!sessionLocked_ && visible_ && !paused_)
+      mirror_.key(event, packId_);
+    handleKey(event);
+  }
   unsigned idleWidth_=1920,idleHeight_=720;
   EffekseerBackend effects_;
   Scene scene_;
@@ -822,7 +860,11 @@ private:
   fs::path activeNativeModule_;
   std::string activeDesktopControl_, desktopError_;
   DesktopWallpaperLayer desktopLayer_;
-  bool desktopActive_=false;
+  // Requested transparency survives a temporary inability to display a safe layer.
+  bool desktopActive_=false, desktopPending_=false;
+  ULONGLONG desktopRetryAt_=0;
+  unsigned desktopRetryDelay_=500;
+  void deferDesktop();
   bool activeNativeUsesD3D12_ = false;
   struct MissingWallpaper {
     fs::path module;
@@ -832,11 +874,15 @@ private:
   std::optional<MissingWallpaper> missingWallpaper_;
   bool pluginRecoveryPending_ = false;
   bool reconnectPending_ = false;
+  FramePacer::Time renderRestartAfter_{};
+  unsigned deviceRetrySeconds_ = 1;
   std::string deviceRecoveryError_;
   bool pluginPointerDown_ = false, pluginPaused_ = false;
   bool effekseerReady_ = false;
   std::unique_ptr<RawKeyboard> keyboard_;
   InputRelay gameInput_;
+  GameInputPreference gamePreference_;
+  bool gamePreferenceSaveFailed_ = false;
   std::uint64_t gameInputDownEvents_ = 0, gameInputUpEvents_ = 0;
   IpcServer server_;
   DisplayGuard displayGuard_;
@@ -863,6 +909,7 @@ private:
   std::uint64_t randomState_ =
       (GetTickCount64() << 16) ^ GetCurrentProcessId() ^ 0x9e3779b97f4a7c15ull;
   bool runtimeControls_ = false;
+  bool wakeOnKey_ = false;
   uint64_t framesRendered_ = 0;
   LARGE_INTEGER diagnosticTriggerTicks_{}, diagnosticFrameTicks_{};
   uint64_t diagnosticFrameNumber_ = 0;
@@ -873,6 +920,15 @@ private:
   std::optional<FramePacer::Time> deviceRetryAt_, monitorSuspendAt_, outputRetryAt_;
   bool graphicsSuspended_ = false, ignoreSwapWait_ = false;
   std::unique_ptr<PerfStats> perf_;
+  void initializePerfStats() {
+    if (!options_.perfStats || !options_.headless)
+      return;
+    perf_ = std::make_unique<PerfStats>();
+    if (renderer_.dx12())
+      perf_->initializeHost(utf8(renderer_.adapterName()));
+    else if (!perf_->initialize(renderer_.device()))
+      perf_.reset();
+  }
   bool highResolutionWait_ = false;
   float packScale_ = 1, effectScale_ = 1, frameMs_ = 0;
   float effectBrightness_ = 1;
@@ -886,6 +942,7 @@ private:
   std::optional<std::vector<Monitor>> testMonitors_;
   bool testResizeFailure_ = false;
   bool testInvalidDesktopSibling_ = false;
+  bool testDesktopAccessDenied_ = false, testDesktopAnchorsDenied_ = false;
   unsigned testDesktopBindFailures_ = 0;
   std::string lastDesktopDiagnostic_;
   bool testAttachFailure_ = false;
@@ -895,6 +952,7 @@ private:
   std::uint64_t catalogRevision_ = 0;
   CatalogScan catalogScan_;
   std::optional<WallpaperSelection> selection_;
+  std::shared_ptr<void> retiringSelection_;
   uint64_t selectionSequence_ = 0;
   json selectionResult_ = nullptr;
   std::deque<json> selectionHistory_;
@@ -905,7 +963,7 @@ private:
 json Player::status() const {
   const char *surfaceProblem = desktopActive_ ? desktopLayer_.surfaceProblem(outputBounds_) : nullptr;
   const bool desktopReady = !desktopActive_ || !shouldShowDesktop() ||
-                            (!surfaceProblem && desktopError_.empty());
+                            (!desktopPending_ && !surfaceProblem && desktopError_.empty());
   const auto input = keyboard_ ? keyboard_->diagnostics() : RawKeyboard::Diagnostics{};
   const bool gameInputAvailable = InputRelay::helperAvailable();
   const auto guardError = options_.headless ? std::string() : displayGuard_.error();
@@ -934,6 +992,8 @@ json Player::status() const {
            (selection_ && selection_->purpose != SelectionPurpose::User &&
            selectionResult_["state"] == "loading")},
       {"nativeWorkerPid", scene_.plugin ? scene_.plugin->workerPid() : 0},
+      {"nativeRenderPending", scene_.plugin && scene_.plugin->renderPending()},
+      {"nativeDeferredInputs", scene_.deferredInput.size()},
       {"nativeWorkerAbi", scene_.plugin ? scene_.plugin->renderAbi() : 0},
       {"hostD3D11Device", renderer_.device() != nullptr},
       {"hostD3D12Device", renderer_.dx12() && renderer_.dx12()->device()},
@@ -942,6 +1002,8 @@ json Player::status() const {
       {"runtimeRoot", utf8(options_.root.wstring())},
       {"inputElevated", processElevated()},
       {"gameInputActive", gameInput_.active()},
+      {"gameInputEnabled", gamePreference_.enabled},
+      {"gameInputSaveFailed", gamePreferenceSaveFailed_},
       {"gameInputPending", gameInput_.pending()},
       {"gameInputError", gameInput_.error()},
       {"gameInputDownEvents", gameInputDownEvents_},
@@ -960,11 +1022,19 @@ json Player::status() const {
       {"mediaBackgroundError", mediaError_},
       {"desktopLayerFallback", desktopActive_ && desktopLayer_.fallback()},
       {"desktopLayerActive", desktopActive_ && desktopLayer_.ownSurface() && desktopReady},
-      {"desktopLayerVisible", desktopActive_ && !surfaceProblem},
-      {"desktopLayerIssue", !desktopReady && surfaceProblem ? surfaceProblem : ""},
+      {"desktopLayerVisible", desktopActive_ && !desktopPending_ && !surfaceProblem},
+      {"desktopLayerMode", desktopPending_ ? "pending" : desktopLayer_.mode()},
+      {"desktopLayerPending", desktopPending_},
+      {"desktopLayerIssue", desktopPending_ ? "access-blocked" :
+                            (!desktopReady && surfaceProblem ? surfaceProblem : "")},
       {"presentsCompleted", renderer_.presentsCompleted()},
       {"presentsBusy", renderer_.presentsBusy()},
       {"lastPresentResult", renderer_.lastPresentResult()},
+      {"previewFrames", canMirrorFrames()},
+      {"previewKeyMirror", !options_.headless && keyboard_ && keyboard_->registered()},
+      {"previewFollowing", options_.previewFollow},
+      {"previewDownEvents", mirror_.downs},
+      {"previewUpEvents", mirror_.ups},
       {"rawInputRegistered", keyboard_ && keyboard_->registered()},
       {"shortcutHookActive", keyboard_ && keyboard_->shortcutHookActive()},
       {"shortcutDownEvents", input.shortcutDownEvents},
@@ -1050,12 +1120,16 @@ json Player::status() const {
       {"spriteAtlas", scene_.sprite ? (scene_.sprite->volumeAtlas() ? "3d" : "2d") : "none"},
       {"cpuTimeMs", (k.QuadPart + u.QuadPart) / 10000.0},
       {"memoryMB", memory.WorkingSetSize / (1024.0 * 1024.0)},
-      {"error", error_.empty() ? json(nullptr) : json(error_)},
+      {"error", !error_.empty() ? json(error_) :
+                (desktopPending_ && shouldShowDesktop()
+                    ? json("透明显示暂时受阻，正在自动重试。可将背景不透明度调回 100%。") : json(nullptr))},
       {"headless", options_.headless},
       {"nativePaintballReady", false}};
   if (options_.headless) {
     result["mediaBackgroundConfigReads"] = mediaConfig_.reads;
     result["mediaBackgroundLoadAttempts"] = mediaLoadAttempts_;
+    result["catalogScanReady"] = catalogScan_.valid() &&
+        catalogScan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
   }
   if (options_.dx12PresentStats) {
     const auto &counters = dx12PresentCounters_;
@@ -1126,7 +1200,7 @@ json Player::listDevices(bool refresh) {
 json Player::catalogEntry(const Pack &p) const {
   const auto schemaAvailable = settings_.hasSchema(p.id);
   const auto schemaError = settings_.schemaError(p.id);
-  return {{"id", p.id},
+  json entry = {{"id", p.id},
           {"name", p.name},
           {"kind", p.kind},
           {"supported", p.supported},
@@ -1140,6 +1214,11 @@ json Player::catalogEntry(const Pack &p) const {
           {"schemaError", schemaError.empty() ? json(nullptr) : json(schemaError)},
           {"background", p.background.empty() ? json(nullptr) : json(utf8(p.background.wstring()))},
           {"path", utf8(p.directory.wstring())}};
+  if (!p.nameEn.empty())
+    entry["nameEn"] = p.nameEn;
+  if (!p.descriptionEn.empty())
+    entry["descriptionEn"] = p.descriptionEn;
+  return entry;
 }
 json Player::listPacks(const json &request) {
   json list = json::array();
@@ -1150,6 +1229,18 @@ json Player::listPacks(const json &request) {
   const auto offset = cursor.get<std::uint64_t>();
   if (offset == 0) {
     if (!request.contains("catalogRefreshRevision")) {
+      // A disconnected caller may never poll its ticket. Settle the old
+      // snapshot before accepting a fresh request, while sharing in-flight
+      // work and keeping previously issued tickets usable.
+      if (catalogScan_.valid() &&
+          catalogScan_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        auto finished = std::exchange(catalogScan_, {});
+        try {
+          publishCatalog(*finished.get());
+        } catch (const std::exception &failure) {
+          diagnostics_.write("WARN", std::string("Unclaimed catalog scan failed: ") + failure.what());
+        }
+      }
       if (!catalogScan_.valid())
         startCatalogScan();
       return {{"pendingCatalogRevision", catalogRevision_ + 1}};
@@ -1191,6 +1282,8 @@ json Player::listPacks(const json &request) {
     auto size = entry.dump().size() + 1;
     if (size > PageBytes) {
       entry["description"] = "";
+      if (entry.contains("descriptionEn"))
+        entry["descriptionEn"] = "";
       entry["schemaError"] = nullptr;
       entry["background"] = nullptr;
       size = entry.dump().size() + 1;
@@ -1233,7 +1326,9 @@ void Player::saveSettings() {
                                                         {"paused", persistedPaused_},
                                                         {"visible", visible_},
                                                         {"hideKeyboardTaskbar", hideKeyboardTaskbar_},
+                                                        {"gameInputEnabled", gamePreference_.enabled},
                                                         {"exclusiveDisplay", exclusiveDisplay_}});
+  gamePreferenceSaveFailed_ = false;
 }
 std::vector<Pack> Player::refreshPacks() {
   auto snapshot = scanWallpaperCatalog(options_.root, options_.stateDir, activeImportedPack_,
@@ -1247,7 +1342,7 @@ bool Player::canKeepWorker(const Pack &pack) const {
   if (!pack.supported || pack.kind != "native" || !scene_.plugin || !scene_.plugin->active() ||
       !scene_.stagedResources || pluginRecoveryPending_ || reconnectPending_ || deviceRetryAt_ ||
       pack.nativeModule != activeNativeModule_ || pack.usesD3D12 != activeNativeUsesD3D12_ ||
-      pack.desktopOpacityControl != activeDesktopControl_)
+      pack.desktopOpacityControl != activeDesktopControl_ || pack.wakeOnKey != wakeOnKey_)
     return false;
   if (activeImportedPack_) {
     const auto &active = *activeImportedPack_;
@@ -1366,6 +1461,15 @@ std::string Player::desktopContext() const {
          " media=" + std::to_string(mediaLayer_ != nullptr);
 }
 
+void Player::deferDesktop() {
+  desktopActive_ = desktopPending_ = true;
+  desktopLayer_.show(false);
+  desktopRetryAt_ = GetTickCount64() + desktopRetryDelay_;
+  desktopRetryDelay_ = (std::min)(desktopRetryDelay_ * 2, 5000u);
+  if (!desktopError_.empty() && error_ == desktopError_) error_.clear();
+  desktopError_.clear();
+}
+
 bool Player::setDesktopMode(bool transparent,std::string &error) {
   if (options_.importTrial || !usesOutputWindow()) return true;
   auto *output=renderer_.dx12();
@@ -1388,12 +1492,12 @@ bool Player::setDesktopMode(bool transparent,std::string &error) {
           }
           return output ? output->retargetComposition(target, bindError)
                         : renderer_.retargetDesktop11(target, bindError);
-        }, testInvalidDesktopSibling_);
+        }, testInvalidDesktopSibling_, testDesktopAccessDenied_, testDesktopAnchorsDenied_);
     std::string reason = desktopLayer_.diagnostic();
     if (!placed && reason.empty()) reason = error;
     const auto elapsed = GetTickCount64() - start;
     const auto state = !placed ? "failed" : (desktopLayer_.fallback() ? "fallback" : "attached");
-    const auto key = std::string(state) + " " + reason + " " + desktopRect(outputBounds_);
+    const auto key = std::string(state) + " " + desktopLayer_.mode() + " " + reason + " " + desktopRect(outputBounds_);
     if (placed && !desktopLayer_.fallback() && elapsed < 250) {
       lastDesktopDiagnostic_.clear();
     } else if (lastDesktopDiagnostic_ != key) {
@@ -1404,6 +1508,18 @@ bool Player::setDesktopMode(bool transparent,std::string &error) {
       lastDesktopDiagnostic_ = key;
     }
     if (!placed) {
+      if (desktopActive_ && !desktopPending_ && !desktopLayer_.surfaceProblem(outputBounds_) &&
+          desktopLayer_.accessBlocked()) {
+        error.clear();
+        return true;
+      }
+      // Only a denied placement may defer presentation. Composition, GPU and
+      // plugin failures still roll back through the normal transaction.
+      if (desktopLayer_.accessBlocked()) {
+        deferDesktop();
+        error.clear();
+        return true;
+      }
       if (!desktopActive_) desktopLayer_.reset();
       if (!desktopLayer_.diagnostic().empty())
         error = "无法在所选屏幕上建立透明窗口，请稍后重试。";
@@ -1423,6 +1539,11 @@ bool Player::setDesktopMode(bool transparent,std::string &error) {
     if (!desktopError_.empty() && error_==desktopError_) error_.clear();
     desktopError_.clear();
   }
+  if (desktopPending_ && transparent)
+    diagnostics_.write("INFO", "desktop-layer resumed" + desktopContext() + desktopLayer_.describe());
+  desktopPending_=false;
+  desktopRetryDelay_=500;
+  desktopRetryAt_=0;
   desktopActive_=transparent;
   return true;
 }
@@ -1547,6 +1668,7 @@ void Player::syncMedia() {
 }
 
 void Player::showDesktopLayer() {
+  if (desktopPending_) return;
   std::string failure;
   const bool show = shouldShowDesktop();
   if (desktopLayer_.show(show, &failure)) {
@@ -1563,6 +1685,12 @@ void Player::showDesktopLayer() {
       return;
     }
   }
+  if (show && desktopLayer_.accessBlocked()) {
+    diagnostics_.write("WARN", "desktop-visibility deferred reason=" + failure +
+                       desktopContext() + desktopLayer_.describe());
+    deferDesktop();
+    return;
+  }
   const std::string message = "透明窗口显示异常，请稍后重试。";
   if (desktopError_ != message)
     diagnostics_.write("WARN", "desktop-visibility reason=" + failure + desktopContext() + desktopLayer_.describe());
@@ -1571,6 +1699,9 @@ void Player::showDesktopLayer() {
 
 void Player::refreshDesktopLayer(const char *trigger) {
   if (!desktopActive_ || !hasMonitor_ || sessionLocked_) return;
+  const bool pending = desktopPending_;
+  if (pending && !shouldShowDesktop()) return;
+  if (pending && GetTickCount64() < desktopRetryAt_ && std::string_view(trigger) != "topology") return;
   const auto previous = desktopLayer_.get();
   const auto problem = desktopLayer_.refreshReason(outputBounds_, shouldShowDesktop());
   const bool logRepair = problem && desktopError_.empty() &&
@@ -1578,13 +1709,18 @@ void Player::refreshDesktopLayer(const char *trigger) {
   const auto before = logRepair ? desktopLayer_.describe() : std::string();
   std::string failure;
   if (!setDesktopMode(true,failure)) {
+    if (pending) {
+      deferDesktop();
+      return;
+    }
     error_=desktopError_=failure;
     // Explorer can restart independently. Keep the top-level control window alive and hidden.
     desktopLayer_.show(false);
     SetTimer(window_,MonitorTopologyTimer,1000,nullptr);
     return;
   }
-  if (previous != desktopLayer_.get()) syncMedia();
+  if (desktopPending_) return;
+  if (pending || previous != desktopLayer_.get()) syncMedia();
   showDesktopLayer();
   if (logRepair)
     diagnostics_.write(desktopError_.empty() ? "INFO" : "WARN",
@@ -1598,6 +1734,10 @@ void Player::updateProfile(PackSettingsCandidate &profile, const PackAppearance 
   if (active && pluginRecoveryPending_)
     throw std::runtime_error(error_);
   const bool notify = active && scene_.plugin && activeProfile_->values != profile.values;
+  // Settings are transactional. Do not switch windows or acknowledge a save
+  // while the worker still owns the preceding frame's mailbox.
+  if (notify && scene_.plugin->renderPending())
+    throw std::runtime_error("壁纸正在处理上一帧，请稍后重试保存。");
   const bool wasDesktop=desktopActive_;
   const bool changeDesktop=active && !graphicsSuspended_ && !reconnectPending_ && !activeDesktopControl_.empty() &&
       wasDesktop!=usesDesktopAlpha(activeDesktopControl_, profile.values, renderer_.dx12() != nullptr);
@@ -1608,7 +1748,7 @@ void Player::updateProfile(PackSettingsCandidate &profile, const PackAppearance 
   try {
     // A valid HWND is insufficient. Check the output before accepting a
     // transparent edit, while we can still restore the previous settings.
-    if (active && desktopActive_ && shouldShowDesktop()) {
+    if (active && desktopActive_ && !desktopPending_ && shouldShowDesktop()) {
       if (changeDesktop)
         showDesktopLayer();
       else if (!desktopError_.empty() || desktopLayer_.surfaceProblem(outputBounds_))
@@ -1676,6 +1816,20 @@ bool Player::resizeOutput(unsigned width, unsigned height, std::string &error) {
     error = "Graphics output is unavailable";
     return false;
   }
+  if (scene_.plugin && activeNativeUsesD3D12_ && activeProfile_ && !options_.importTrial) {
+    // A size change invalidates the DX12 worker's targets, even on the
+    // same display. Use the reconnect lifecycle (including its live
+    // profile, first gesture and async deadline), not a synchronous start.
+    interruptSelection("Display size changed");
+    releaseGraphics();
+    idleWidth_ = width;
+    idleHeight_ = height;
+    reconnectPending_ = true;
+    pacer_.reset();
+    updateVisibility();
+    startReconnect();
+    return true;
+  }
   if (!renderer_.resize(width, height, error))
     return false;
   dx12PresentCounters_.discardPending();
@@ -1699,7 +1853,7 @@ void Player::chooseMonitor(bool persistBinding, const std::vector<Monitor> &list
                           GetWindowRect(window_, &previousBounds) &&
                           EqualRect(&previousBounds, &chosen->bounds);
   if (!sameOutput) {
-    interruptForOutputChange("Display output changed");
+    interruptSelection("Display output changed");
     resetPluginPointer();
   }
   hasMonitor_ = chosen != nullptr;
@@ -1854,6 +2008,7 @@ void Player::refreshKeyboardTaskbar() {
   }
 }
 void Player::stopEffects() {
+  mirror_.reset();
   // In particular, changing the keyboard or calibration invalidates the
   // source and coordinates of any gesture captured before the rebuild.
   if (selection_)
@@ -1928,6 +2083,7 @@ bool Player::selectPack(const std::string &id, std::string &error) {
     releaseGraphics();
     deviceRetryAt_.reset();
     runtimeControls_ = false;
+    wakeOnKey_ = false;
     packId_.clear();
     activeNativeModule_.clear();
     activeDesktopControl_.clear();
@@ -1944,8 +2100,7 @@ bool Player::selectPack(const std::string &id, std::string &error) {
     error = "Wallpaper pack is unavailable or not supported";
     return false;
   }
-  startupWallpaper_.clear();
-  cancelSelection("Playback selection changed");
+  interruptSelection("Playback selection changed");
   return selectCandidate(*found, error);
 }
 
@@ -1986,7 +2141,7 @@ json Player::selectionReply(json result) const {
 }
 
 json Player::beginSelection(const std::string &id, bool onlyIfEmpty, const std::string &ticket,
-                            SelectionPurpose purpose, const Pack *retained) {
+                            SelectionPurpose purpose, const Pack *retained, bool replacePending) {
   if (!ticket.empty()) {
     if (auto known = findSelection(ticket); known.is_object()) {
       if (known["packId"] != id || known["onlyIfEmpty"] != onlyIfEmpty)
@@ -2003,18 +2158,26 @@ json Player::beginSelection(const std::string &id, bool onlyIfEmpty, const std::
   // A user's first selection may still be preparing its first frame.
   if (onlyIfEmpty && (selection_ || !packId_.empty() || !preservedPackId_.empty()))
     return decision("skipped");
+  if (GetSystemMetrics(SM_SHUTTINGDOWN))
+    throw std::runtime_error("Windows session is ending");
+  if (selection_ && purpose == SelectionPurpose::User && !onlyIfEmpty &&
+      (selection_->purpose == SelectionPurpose::Reconnect || (replacePending && !ticket.empty()))) {
+    // Cancel cooperatively. A driver call can still be outstanding. Bound the
+    // number of retiring tasks even during a rapid succession of selections.
+    interruptSelection("User chose another wallpaper");
+    if (retiringSelection_ && WaitForSingleObject(retiringSelection_.get(), 0) != WAIT_OBJECT_0)
+      return {{"state", "busy"}};
+    retiringSelection_ = selection_->completed;
+    rememberSelection(selectionResult_);
+    selectionResult_ = nullptr;
+    selection_.reset();
+  }
+  // Even a missing or legacy replacement supersedes the old request.
   if (id.empty())
     return decision("legacy");
   const auto &pack = retained ? *retained : requirePack(id);
   if (!canPrepareSelection(pack))
     return decision("legacy");
-  if (selection_ && selection_->purpose == SelectionPurpose::Reconnect &&
-      purpose == SelectionPurpose::User && !onlyIfEmpty) {
-    // A reconnect has no external ticket. Its packaged task owns all resources
-    // until cancellation, so a manual request can take the slot immediately.
-    cancelSelection("User chose another wallpaper");
-    selection_.reset();
-  }
   if (selection_) {
     if (purpose == SelectionPurpose::User && !onlyIfEmpty &&
         (selection_->onlyIfEmpty || selection_->purpose != SelectionPurpose::User))
@@ -2060,24 +2223,35 @@ json Player::beginSelection(const std::string &id, bool onlyIfEmpty, const std::
   if (!cancel)
     throw std::runtime_error("Could not create wallpaper cancellation event");
   std::packaged_task<PreparedWallpaper()> task(
-      [prepared = std::move(prepared), width, height, windowed, cancel, adapter, transparent, createCompositor,
+      [prepared = std::move(prepared), width, height, windowed, cancel, adapter, transparent, createCompositor, started,
        alpha = !pack.desktopOpacityControl.empty(), preference = gpuPreference_,
        warp = !windowed && !options_.hardwareHeadless, root = pack.resourceDirectory,
        module = pack.nativeModule]() mutable {
     const auto cancelled = [&] { return WaitForSingleObject(cancel.get(), 0) == WAIT_OBJECT_0; };
     const auto settings = prepared.profile.values.dump();
     auto &scene = prepared.scene;
+    constexpr ULONGLONG initBudget = 32000;
     const auto prepare = [&](bool composition) {
       prepared.error.clear();
       const auto initStart = GetTickCount64();
       scene.stagedResources = nativeResources(root, cancel.get());
       scene.plugin = std::make_unique<NativePluginSession>();
+      // Both render routes share the manager deadline. Reserve the last
+      // 10 seconds for staging, first-frame validation, teardown and IPC.
+      const auto elapsed = GetTickCount64() - started;
+      if (elapsed >= initBudget) {
+        prepared.error = "Wallpaper selection timed out before worker initialization";
+        return false;
+      }
+      const DWORD remaining = static_cast<DWORD>(initBudget - elapsed);
+      const DWORD timeout = (std::min)(Dx12InitializeMs, remaining);
+      const DWORD grace = (std::min)(Dx12SelectionGraceMs, remaining - timeout);
       const bool initialized = composition
           ? scene.plugin->startComposition(adapter, scene.compositionSurface->handle(), root, module,
                                            width, height, settings, prepared.error, alpha,
-                                           Dx12InitializeMs, cancel.get())
+                                           timeout, cancel.get(), grace)
           : scene.plugin->start12(prepared.output->device(), root, module, width, height, settings,
-                                  prepared.error, Dx12InitializeMs, cancel.get());
+                                  prepared.error, timeout, cancel.get(), grace);
       prepared.details += std::string(composition ? " dx12-composition" : " dx12-shared") +
           "_init_ms=" + std::to_string(GetTickCount64() - initStart);
       if (!initialized || cancelled())
@@ -2117,7 +2291,8 @@ json Player::beginSelection(const std::string &id, bool onlyIfEmpty, const std::
     if (scene.compositionSurface) {
       if (prepare(true))
         return std::move(prepared);
-      if (cancelled() || scene.plugin->initializationTimedOutInPlugin())
+      if (cancelled() || scene.plugin->stagingBusy() || scene.plugin->initializationTimedOutInPlugin() ||
+          GetTickCount64() - started >= initBudget)
         return std::move(prepared);
       if (scene.plugin->compositionDeviceUnsupported()) {
         // Both output routes use the same D3D12CreateDevice call in the worker.
@@ -2167,8 +2342,6 @@ json Player::beginSelection(const std::string &id, bool onlyIfEmpty, const std::
                                         retained ? std::optional<Pack>(*retained) : std::nullopt, width, height,
                                         started, onlyIfEmpty, purpose, std::move(cancel),
                                         std::move(completed), std::move(work)});
-  if (purpose == SelectionPurpose::User)
-    startupWallpaper_.clear();
   selectionSequence_ = sequence;
   diagnostics_.write("INFO", "wallpaper-selection id=" + std::to_string(sequence) + " pack=" + id +
                             " state=loading size=" + std::to_string(width) + "x" + std::to_string(height));
@@ -2177,7 +2350,10 @@ json Player::beginSelection(const std::string &id, bool onlyIfEmpty, const std::
   return selectionResult_;
 }
 
-void Player::interruptForOutputChange(const char *reason) {
+// An interrupted cold start or fallback remains the last viable choice until
+// another wallpaper actually produces a frame. A failed replacement may have
+// no active scene to fall back to, especially just after Windows sign-in.
+void Player::interruptSelection(const char *reason) {
   if (!selection_ || selectionResult_["state"] != "loading")
     return;
   if (selection_->purpose == SelectionPurpose::Recovery) {
@@ -2193,6 +2369,9 @@ void Player::cancelSelection(const char *reason) {
   if (!selection_ || selectionResult_["state"] != "loading")
     return;
   SetEvent(selection_->cancel.get());
+  diagnostics_.write("INFO", "wallpaper-selection id=" + std::to_string(selectionSequence_) +
+      " pack=" + selection_->id + " cancel=" + reason +
+      " elapsed_ms=" + std::to_string(GetTickCount64() - selection_->started));
   selectionResult_["state"] = "cancelled";
   selectionResult_["error"] = reason;
 }
@@ -2351,6 +2530,7 @@ bool Player::activatePrepared(const Pack &pack, PreparedWallpaper &prepared, std
                                      : prepared.output->attachSharedWindow(window_, error,
                                                                            std::exchange(testAttachFailure_, false)))) {
       renderer_.adoptDx12(std::move(prepared.output));
+      initializePerfStats();
       renderer_.allowBackdropCopy(options_.backdropCopy);
       if (activateOnCurrentOutput(&pack, error, reconnect, &prepared))
         return true;
@@ -2373,6 +2553,9 @@ bool Player::activatePrepared(const Pack &pack, PreparedWallpaper &prepared, std
 }
 
 void Player::saveSelection() {
+  startupWallpaper_.clear();
+  renderRestartAfter_ = {};
+  deviceRetrySeconds_ = 1;
   preservedPackId_.clear();
   missingWallpaper_.reset();
   deviceRecoveryError_.clear();
@@ -2554,11 +2737,7 @@ bool Player::initializeOutput(bool use12, unsigned width, unsigned height, bool 
   diagnostics_.write("INFO", std::string(renderer_.dx12() ? "D3D12 adapter " : "D3D11 adapter ") +
                                 utf8(renderer_.adapterName()));
   renderer_.allowBackdropCopy(options_.backdropCopy);
-  if (options_.perfStats && options_.headless && !use12) {
-    auto stats = std::make_unique<PerfStats>();
-    if (stats->initialize(renderer_.device()))
-      perf_ = std::move(stats);
-  }
+  initializePerfStats();
   return true;
 }
 bool Player::activatePack(const Pack *found, std::string &error, bool restoringDevice) {
@@ -2806,6 +2985,7 @@ bool Player::activateOnCurrentOutput(const Pack *found, std::string &error, bool
   activeNativeUsesD3D12_ = found->usesD3D12;
   pluginPaused_ = false;
   runtimeControls_ = found->runtimeControls;
+  wakeOnKey_ = found->wakeOnKey;
   if (effekseerReady_)
     effects_.SetBackground(renderer_.background());
   packScale_ = found->scale;
@@ -2844,6 +3024,7 @@ int Player::handleKey(const KeyEvent &event) {
 }
 
 void Player::resetInputSource() {
+  mirror_.reset();
   if (selection_)
     selection_->firstDown.reset();
   if (keyboard_)
@@ -2853,6 +3034,11 @@ void Player::resetInputSource() {
 }
 
 void Player::pumpGameInput() {
+  if (gamePreference_.restorePending &&
+      gamePreference_.takeRestore(keyboard_ && !sessionLocked_ && !quittingSession_ &&
+                                  mapping_.deviceGroup == input_relay::DeviceGroup &&
+                                  keyboard_->selectedDeviceCount() && !processElevated()))
+    gameInput_.start();
   // A single pump can consume Ready, a key-down and a disconnect.
   bool activeDuringPump = gameInput_.active();
   gameInput_.pump([this, &activeDuringPump](input_relay::Packet packet) {
@@ -2871,9 +3057,18 @@ void Player::pumpGameInput() {
         ++gameInputDownEvents_;
       else
         ++gameInputUpEvents_;
-      handleKey({key->code, key->usage, packet.kind == Kind::Down, key->x, key->y});
+      physicalKey({key->code, key->usage, packet.kind == Kind::Down, key->x, key->y});
     }
   });
+  // Only persist a new opt-in after the elevated helper sent Ready.
+  if (gameInput_.active() && gamePreference_.set(true)) {
+    try {
+      saveSettings();
+    } catch (const std::exception &e) {
+      gamePreferenceSaveFailed_ = true;
+      diagnostics_.write("WARN", std::string("Save game input preference failed: ") + e.what());
+    }
+  }
   if (activeDuringPump && !gameInput_.active())
     resetInputSource();
 }
@@ -3004,12 +3199,29 @@ json Player::dispatch(const json &request) {
       throw std::runtime_error(action == "stop" ? "Player directory changed; stop was not applied"
                                                 : "Player directory changed");
     json result;
-    if (action != "status" && action != "perfRead" && action != "perfReset" &&
+    if (action != "status" && action != "watchPreview" && action != "previewGesture" && action != "perfRead" && action != "perfReset" &&
         action != "getPackSettings" && action != "previewPackSettings" && action != "listMonitors" &&
         action != "listPacks" && action != "testTrigger" && action != "wallpaperSelection" &&
         action != "beginWallpaperSelection")
       diagnostics_.write("INFO", action);
-    if (action == "suspendDiagnostics") {
+    if (action == "watchPreview" || action == "previewGesture") {
+      if (!canMirrorFrames() || request.at("id") != packId_ || packId_.empty())
+        throw std::runtime_error("Preview output changed");
+      if (action == "watchPreview") {
+        const bool fresh = !liveFrames_.active(packId_);
+        const auto &name = liveFrames_.open(packId_);
+        if (name.empty()) throw std::runtime_error("Cannot share preview frames");
+        if (fresh) dirty_ = true;
+        result = {{"mapping", utf8(name)}};
+      } else {
+        if (!liveFrames_.active(packId_)) throw std::runtime_error("Preview expired");
+        const auto key = PreviewStream::key(mapping_, request);
+        const bool down = request.at("down").get<bool>();
+        if (down) trigger(key.x, key.y, key.code);
+        else if (scene_.plugin) sendPluginEvent(A75_KEY_UP, key.x, key.y, key.code.c_str());
+        result = {{"accepted", true}};
+      }
+    } else if (action == "suspendDiagnostics") {
       diagnostics_.suspend(true);
       result = status();
     } else if (action == "resumeDiagnostics") {
@@ -3035,9 +3247,11 @@ json Player::dispatch(const json &request) {
     } else if (action == "status")
       result = status();
     else if (action == "setGameInput") {
-      if (!keyboard_ || processElevated() || mapping_.deviceGroup != input_relay::DeviceGroup)
+      const bool enable = request.at("enabled").get<bool>();
+      if (!keyboard_ || (enable && (processElevated() || mapping_.deviceGroup != input_relay::DeviceGroup)))
         throw std::runtime_error("Game-compatible input requires an ordinary player and Action75");
-      if (request.at("enabled").get<bool>()) {
+      gamePreference_.manualRequest();
+      if (enable) {
         if (!gameInput_.start())
           return {{"ok", true}, {"result", status()}};
       } else {
@@ -3045,6 +3259,9 @@ json Player::dispatch(const json &request) {
         gameInput_.stop();
         if (wasActive)
           resetInputSource();
+        gamePreference_.set(false);
+        gamePreferenceSaveFailed_ = true;
+        saveSettings();
       }
       result = status();
     } else if (action == "testMonitor" && options_.headless) {
@@ -3057,6 +3274,8 @@ json Player::dispatch(const json &request) {
           width * height > 4096 * 2160 || x < -32768 || x > 32767 || y < -32768 || y > 32767)
         throw std::runtime_error("Invalid diagnostic monitor size");
       testInvalidDesktopSibling_ = request.value("invalidDesktopSibling", false);
+      testDesktopAccessDenied_ = request.value("desktopAccessDenied", false);
+      testDesktopAnchorsDenied_ = request.value("desktopAnchorsDenied", false);
       testDesktopBindFailures_ = request.value("failDesktopBindings", 0u);
       testResizeFailure_ = request.value("failResizeOnce", false);
       testMonitors_.emplace();
@@ -3158,10 +3377,21 @@ json Player::dispatch(const json &request) {
       // A preview never commits the candidate. Only opt-in clients that already
       // have the schema can skip the full bundle and its size check.
       const bool compact = action == "previewPackSettings" && request.value("compactReply", false);
-      updateProfile(candidate, appearance, write ? std::optional<bool>(true) : std::nullopt, &stage);
+      // Reads also cancel a live preview. Do not make loading an unchanged
+      // profile depend on successfully reordering a window in Explorer.
+      if (action != "getPackSettings" || (id == packId_ && activeProfile_ &&
+          (candidate.values != activeProfile_->values || candidate.revision != activeProfile_->revision))) {
+        // No changes have been applied or persisted yet. Only this preflight
+        // condition is safe for the pipe thread to poll again.
+        if (id == packId_ && scene_.plugin && scene_.plugin->renderPending() &&
+            activeProfile_ && candidate.values != activeProfile_->values)
+          return {{"ok", false}, {"frameBusy", true}, {"error", "壁纸正在处理上一帧，请稍后重试。"}};
+        updateProfile(candidate, appearance, write ? std::optional<bool>(true) : std::nullopt, &stage);
+      }
       stage = "reply";
       if (preview_ && id == packId_ && !preview_->ready) {
         preview_->ready = true;
+        mirror_.follow(window_, options_.previewFollow, options_.rootEndpoint, packId_);
         dirty_ = true;
       }
       if (compact)
@@ -3180,7 +3410,8 @@ json Player::dispatch(const json &request) {
       const auto ticket = request.value("clientRequestId", std::string());
       if (!ticket.empty() && (ticket.size() != 32 || ticket.find_first_not_of("0123456789abcdef") != std::string::npos))
         throw std::runtime_error("Invalid wallpaper selection ticket");
-      result = beginSelection(request.at("id").get<std::string>(), request.value("onlyIfEmpty", false), ticket);
+      result = beginSelection(request.at("id").get<std::string>(), request.value("onlyIfEmpty", false), ticket,
+                              SelectionPurpose::User, nullptr, request.value("replacePending", false));
     } else if (action == "wallpaperSelection") {
       if (request.contains("clientRequestId")) {
         const auto ticket = request.at("clientRequestId").get<std::string>();
@@ -3498,11 +3729,29 @@ bool Player::pluginPointerEnabled() const {
 }
 void Player::pluginFailed() {
   const bool deviceLost = gpuDeviceLost();
+  const bool slowFrame = scene_.plugin && scene_.plugin->renderTimedOut();
+  const auto now = FramePacer::Clock::now();
+  const bool retryFrame = slowFrame && !deviceLost && !options_.importTrial && !preview_ &&
+      activeNativeUsesD3D12_ && activeProfile_ && now >= renderRestartAfter_ &&
+      !GetSystemMetrics(SM_SHUTTINGDOWN);
+  diagnostics_.write("WARN", "worker-failure pack=" + packId_ +
+      " device_lost=" + std::to_string(deviceLost) + " retry_frame=" + std::to_string(retryFrame) +
+      " locked=" + std::to_string(sessionLocked_) + " connected=" + std::to_string(hasMonitor_) +
+      " selecting=" + std::to_string(selection_.has_value()) + " error=" + error_);
   scene_.plugin.reset();
   resetPluginPointer();
-  diagnostics_.write("WARN", error_);
-  if (deviceLost) scheduleDeviceRecovery(error_);
-  else pluginRecoveryPending_ = !options_.importTrial;
+  if (deviceLost) {
+    scheduleDeviceRecovery(error_);
+  } else if (retryFrame) {
+    // Rebuild the exact active revision with its live settings off-thread.
+    // Never replay the input that triggered the hang. A second timeout soon
+    // after recovery takes the normal previous-wallpaper fallback.
+    renderRestartAfter_ = now + std::chrono::minutes(1);
+    deviceRecoveryError_ = error_;
+    reconnectPending_ = true;
+  } else {
+    pluginRecoveryPending_ = !options_.importTrial;
+  }
 }
 void Player::fallBackAfterWallpaperFailure() {
   if (selection_) {
@@ -3550,6 +3799,43 @@ void Player::retryMissingWallpaper(FramePacer::Time now) {
     diagnostics_.write("WARN", error_);
 }
 bool Player::sendPluginEvent(uint32_t type, float x, float y, const char *code, const char *values) {
+  auto &queue = scene_.deferredInput;
+  if (type != A75_SETTINGS && (scene_.plugin->renderPending() || !queue.empty())) {
+    // Keep borrowed event strings with this scene, never with a replacement.
+    if (type == A75_POINTER_MOVE && !queue.empty() && queue.back().type == type)
+      queue.pop_back();
+    if (type == A75_INPUT_RESET || queue.size() >= 128) {
+      // Dropping a release alone would leave its key permanently pressed.
+      // A pending resume must survive the reset just like a pending pause.
+      const auto transition = std::find_if(queue.rbegin(), queue.rend(), [](const auto &item) {
+        return item.type == A75_PAUSE || item.type == A75_RESUME;
+      });
+      const auto pendingMode = transition == queue.rend() ? 0u : transition->type;
+      queue.clear();
+      queue.push_back({A75_INPUT_RESET, 0, 0, {}});
+      if (pendingMode && type != A75_PAUSE && type != A75_RESUME)
+        queue.push_back({pendingMode, 0, 0, {}});
+      if (type == A75_INPUT_RESET)
+        return true;
+    }
+    queue.push_back({type, x, y, code ? code : ""});
+    return true;
+  }
+  return deliverPluginEvent(type, x, y, code, values);
+}
+void Player::drainPluginInput() {
+  const auto until = FramePacer::Clock::now() + std::chrono::milliseconds(4);
+  while (scene_.plugin && !scene_.deferredInput.empty() && !scene_.plugin->renderPending()) {
+    auto input = std::move(scene_.deferredInput.front());
+    scene_.deferredInput.pop_front();
+    if (!deliverPluginEvent(input.type, input.x, input.y, input.code.c_str(), "{}") ||
+        FramePacer::Clock::now() >= until)
+      break;
+  }
+  if (scene_.plugin && !scene_.deferredInput.empty())
+    scene_.pluginDelay = 0;
+}
+bool Player::deliverPluginEvent(uint32_t type, float x, float y, const char *code, const char *values) {
   const A75Event event{sizeof(A75Event), type, renderer_.width(), renderer_.height(),
                        clockSeconds(FramePacer::Clock::now()), x, y, code, values};
   if (!scene_.plugin->event(event, error_)) {
@@ -3572,9 +3858,11 @@ bool Player::sendPluginEvent(uint32_t type, float x, float y, const char *code, 
       return false;
     }
   }
-  // Continuous animations already have a paced deadline. Input wakes a
-  // dormant scene without inserting an extra frame between scheduled frames.
-  if (scene_.pluginDelay < 0)
+  // Positive delays remain authoritative unless the author opts in. Keep the
+  // delay nonzero so the pacer still applies its normal frame cap to the wake.
+  if (scene_.pluginDelay < 0 ||
+      (wakeOnKey_ && (type == A75_KEY_DOWN || type == A75_KEY_UP) &&
+       std::chrono::milliseconds(scene_.pluginDelay) > FramePacer::period(renderFps())))
     dirty_ = true;
   return true;
 }
@@ -3633,6 +3921,43 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (keyboard_)
     keyboard_->process(m, w, l);
   switch (m) {
+  case PreviewMirror::Attach:
+    if (!options_.headless)
+      mirror_.attach(reinterpret_cast<HWND>(w), options_.rootEndpoint, packId_);
+    return 0;
+  case PreviewMirror::Gesture: {
+    if (!preview_ || !options_.previewFollow || !preview_->ready || paused_ || !visible_)
+      return 0;
+    if (w == PreviewMirror::Reset) {
+      resetInputSource();
+      return 0;
+    }
+    const auto usage = LOWORD(w);
+    const auto fn = usage == 0 ? mapping_.fnKey() : std::nullopt;
+    const auto *key = fn ? &*fn : mapping_.findUsage(usage);
+    if (!key) return 0;
+    const float x = LOWORD(l) / 65535.f, y = HIWORD(l) / 65535.f;
+    if (HIWORD(w)) {
+      ++mirror_.downs;
+      trigger(x, y, key->code);
+    } else {
+      ++mirror_.ups;
+      if (scene_.plugin) sendPluginEvent(A75_KEY_UP, x, y, key->code.c_str());
+    }
+    return 0;
+  }
+  case WM_WINDOWPOSCHANGING:
+    // Older guards push foreign windows off the keyboard via SetWindowPos.
+    // chooseMonitor updates outputBounds_ before moving to a new display.
+    if (!options_.headless && !desktopActive_ && hasMonitor_ && !sessionLocked_ &&
+        l && IsWindowVisible(h)) {
+      auto &pos = *reinterpret_cast<WINDOWPOS *>(l);
+      if (!(pos.flags & SWP_NOMOVE)) {
+        pos.x = outputBounds_.left;
+        pos.y = outputBounds_.top;
+      }
+    }
+    break;
   case CommandMessage: {
     auto *call = reinterpret_cast<CommandCall *>(l);
     call->response = dispatch(*call->request);
@@ -3660,12 +3985,15 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (sessionNotifications_ || (options_.headless && usesOutputWindow())) {
       if (w == WTS_SESSION_LOCK && !sessionLocked_) {
         sessionLocked_ = true;
-        interruptForOutputChange("Windows session locked");
+        interruptSelection("Windows session locked");
         if (keyboard_)
           keyboard_->resetInput(false);
         // Hide both surfaces before the plugin or shell gets a chance to block.
         ShowWindow(h, SW_HIDE);
         desktopLayer_.show(false);
+        // Raw input is cleared without synthetic key-up events above. Reset
+        // the plugin too, including gestures queued behind a slow frame.
+        stopEffects();
         updateVisibility();
       } else if (w == WTS_SESSION_UNLOCK && sessionLocked_) {
         sessionLocked_ = false;
@@ -3766,8 +4094,11 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   case WM_TIMER:
     if (w == MediaPollTimer) {
+      if (!liveFrames_.active(packId_) || !canMirrorFrames()) liveFrames_.close();
+      else liveFrames_.poll();
       if (desktopActive_ && hasMonitor_ && !sessionLocked_ &&
-          desktopLayer_.refreshReason(outputBounds_, shouldShowDesktop()))
+          (desktopPending_ ? (shouldShowDesktop() && GetTickCount64() >= desktopRetryAt_) :
+                            desktopLayer_.refreshReason(outputBounds_, shouldShowDesktop()) != nullptr))
         refreshDesktopLayer("timer");
       syncMedia();
       return 0;
@@ -3800,6 +4131,7 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
       exitShortcut_ = false;
       if (!quittingSession_) notifyManager(options_.rootEndpoint, ClaimShortcutMessage);
     }
+    if (preview_) mirror_.detach(h);
     RemovePropW(h, (options_.rootEndpoint + L"-PlayerWindow").c_str());
     resetPluginPointer();
     displayGuard_.stop();
@@ -3828,8 +4160,11 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
       POINT point{};
       if (!GetCursorPos(&point)) return 0;
       std::optional<bool> graphite;
+      bool english = false;
       try {
-        const auto theme = readJson(options_.root / L"data/app-settings.json").value("theme", std::string{});
+        const auto settings = readJson(options_.root / L"data/app-settings.json");
+        english = settings.value("language", std::string{}) == "en-US";
+        const auto theme = settings.value("theme", std::string{});
         if (theme == "graphite" || theme == "paper") graphite = theme == "graphite";
       } catch (const std::exception &) {
         // An unconfigured manager leaves the tray on the system theme.
@@ -3837,10 +4172,12 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
       TrayMenu appearance(point, graphite);
       const HMENU menu = appearance.root();
       if (!menu) return 0;
-      appearance.append(menu, 1, L"打开控制台");
+      appearance.append(menu, 1, english ? L"Open manager" : L"打开控制台");
       const bool resumeInteraction = temporaryPauseOwner_ ? persistedPaused_ : paused_;
-      appearance.append(menu, 2, resumeInteraction ? L"恢复互动" : L"暂停互动");
-      appearance.append(menu, 3, visible_ ? L"隐藏壁纸" : L"显示壁纸");
+      appearance.append(menu, 2, english ? (resumeInteraction ? L"Resume interaction" : L"Pause interaction")
+                                         : (resumeInteraction ? L"恢复互动" : L"暂停互动"));
+      appearance.append(menu, 3, english ? (visible_ ? L"Hide wallpaper" : L"Show wallpaper")
+                                         : (visible_ ? L"隐藏壁纸" : L"显示壁纸"));
       std::vector<std::string> packChoices;
       const HMENU themes = appearance.createPopup();
       if (themes) {
@@ -3848,11 +4185,11 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
           if (!p.supported || packChoices.size() >= 20)
             continue;
           const UINT id = static_cast<UINT>(100 + packChoices.size());
-          if (appearance.append(themes, id, wide(p.name), p.id == packId_))
+          if (appearance.append(themes, id, wide(english ? englishWallpaperTitle(p.id, p.name, p.nameEn) : p.name), p.id == packId_))
             packChoices.push_back(p.id);
         }
         if (packChoices.empty() ||
-            !appearance.append(menu, 0, L"互动壁纸", false, themes))
+            !appearance.append(menu, 0, english ? L"Wallpapers" : L"互动壁纸", false, themes))
           DestroyMenu(themes);
       }
       HKEY runKey = nullptr;
@@ -3863,9 +4200,9 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
                     ERROR_SUCCESS;
         RegCloseKey(runKey);
       }
-      appearance.append(menu, 24, L"开机运行", autostart);
+      appearance.append(menu, 24, english ? L"Start with Windows" : L"开机运行", autostart);
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-      appearance.append(menu, 4, L"完全退出");
+      appearance.append(menu, 4, english ? L"Exit" : L"完全退出");
       activeTrayMenu_ = &appearance;
       const auto customChoice = appearance.show(h, point);
       UINT choice = 0;
@@ -3905,6 +4242,8 @@ LRESULT Player::message(HWND h, UINT m, WPARAM w, LPARAM l) {
   return DefWindowProcW(h, m, w, l);
 }
 bool Player::hasMotion() const {
+  if (scene_.pendingCallbacks())
+    return true;
   return visible_ && (outputReady() || offscreenOnly()) &&
          (renderer_.presentPending() || renderer_.isAnimated() ||
           (!paused_ && ((scene_.plugin && scene_.pluginDelay >= 0) || (scene_.water && scene_.water->hasMotion()) ||
@@ -3921,7 +4260,13 @@ void Player::scheduleDeviceRecovery(const std::string &error) {
   deviceRetryAt_ = FramePacer::Clock::now();
   error_ = error.empty() ? "Graphics device was lost" : error;
   deviceRecoveryError_ = error_;
-  diagnostics_.write("WARN", error_);
+  const auto *dx12 = renderer_.dx12();
+  const HRESULT removed = dx12 && dx12->device() ? dx12->device()->GetDeviceRemovedReason() :
+      renderer_.device() ? renderer_.device()->GetDeviceRemovedReason() : S_OK;
+  char code[16]{};
+  std::snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(removed));
+  diagnostics_.write("WARN", "graphics-recovery pack=" + packId_ + " host_removed_reason=" +
+      code + " error=" + error_);
 }
 
 void Player::releaseGraphics() {
@@ -3942,6 +4287,9 @@ void Player::releaseGraphics() {
   renderer_.releaseResources();
   desktopLayer_.reset();
   desktopActive_=false;
+  desktopPending_=false;
+  desktopRetryAt_=0;
+  desktopRetryDelay_=500;
 }
 
 void Player::suspendGraphics() {
@@ -3962,6 +4310,7 @@ void Player::recoverGraphics() {
     error = failure.what();
   }
   if (restored) {
+    deviceRetrySeconds_ = 1;
     deviceRetryAt_.reset();
     ignoreSwapWait_ = false;
     swapWait_.ready();
@@ -3975,7 +4324,8 @@ void Player::recoverGraphics() {
   } else {
     if (graphicsSuspended_)
       releaseGraphics();
-    deviceRetryAt_ = FramePacer::Clock::now() + std::chrono::seconds(1);
+    deviceRetryAt_ = FramePacer::Clock::now() + std::chrono::seconds(deviceRetrySeconds_);
+    deviceRetrySeconds_ = (std::min)(deviceRetrySeconds_ * 2, 8u);
     deviceRecoveryError_ = error;
     if (error != error_)
       diagnostics_.write("WARN", error);
@@ -4079,10 +4429,27 @@ bool Player::restoreDevice(std::string &error) {
 
 void Player::render() {
   const bool phaseReset = dirty_;
-  const auto *output12 = options_.dx12PresentStats ? renderer_.dx12() : nullptr;
-  const bool countDraw = output12 && output12->hasWindowPresentation() && scene_.plugin;
+  if (scene_.pendingCallbacks() && (pluginPaused_ || !scene_.plugin->renderPending())) {
+    // A pause or a hidden window can arrive after submitting a frame. Finish
+    // the outstanding reply without showing the surface or starting a new
+    // frame. Service the bounded input backlog before another slow render.
+    const auto now = FramePacer::Clock::now();
+    if (scene_.plugin->renderPending()) {
+      HRESULT ignored = S_OK;
+      if (!scene_.plugin->renderComposition(clockSeconds(now), scene_.pluginDelay,
+            NativePluginSession::CompositionFrame::Interactive, ignored, error_))
+        pluginFailed();
+    }
+    drainPluginInput();
+    if (pluginPaused_ || scene_.pendingCallbacks())
+      dirty_ = false;
+    pacer_.rendered(now, renderFps(), hasMotion(), phaseReset);
+    return;
+  }
+  const auto *output12 = renderer_.dx12();
+  const bool countDraw = options_.dx12PresentStats && output12 && output12->hasWindowPresentation() && scene_.plugin;
   const bool idleDraw = countDraw && !phaseReset && scene_.pluginDelay < 0;
-  if (countDraw)
+  if (countDraw && !scene_.plugin->renderPending())
     ++dx12PresentCounters_.drawCalls;
   auto now = std::chrono::steady_clock::now();
   float elapsed = std::chrono::duration<float>(now - lastFrame_).count();
@@ -4090,9 +4457,25 @@ void Player::render() {
   auto begin = now;
   if (perf_)
     perf_->begin(renderer_.context());
+  const bool streamFrame = liveFrames_.active(packId_) && canMirrorFrames();
+  if (output12 && scene_.plugin && !scene_.plugin->renderPending()) {
+    const bool capture = streamFrame && liveFrames_.due();
+    scene_.plugin->requestPreview(streamFrame, capture);
+    if (capture) liveFrames_.requested();
+  }
   bool drew = scene_.draw(renderer_, clockSeconds(now), paused_, error_);
   if (scene_.plugin && !drew)
     pluginFailed();
+  if (drew && scene_.plugin && scene_.plugin->renderPending()) {
+    // There is no new frame yet. Keep the last presented surface visible
+    // and let the main loop handle IPC, input, display changes and shutdown.
+    if (perf_)
+      perf_->end(renderer_.context(),
+                 std::chrono::duration<float, std::milli>(FramePacer::Clock::now() - begin).count());
+    dirty_ = false;
+    pacer_.rendered(now, renderFps(), true, phaseReset);
+    return;
+  }
   const auto backgroundError = renderer_.backgroundError();
   if (drew && !backgroundError.empty())
     error_ = backgroundError;
@@ -4103,7 +4486,11 @@ void Player::render() {
     if (!drew)
       error_ = effects_.LastError();
   }
+  if (drew && streamFrame && !output12)
+    liveFrames_.copy(renderer_.context(), renderer_.outputTexture(), !hasMotion());
   const bool submitted = drew && renderer_.present(error_);
+  if (submitted && streamFrame && output12 && scene_.plugin)
+    if (const auto *pixels = scene_.plugin->previewFrame()) liveFrames_.submit(*pixels);
   if (countDraw && drew)
     dx12PresentCounters_.recordPresent(renderer_.lastPresentResult(), true, idleDraw);
   if (!submitted && gpuDeviceLost()) {
@@ -4127,6 +4514,8 @@ void Player::render() {
       diagnosticFrameNumber_ = framesRendered_;
     }
   }
+  if (submitted && !scene_.deferredInput.empty())
+    drainPluginInput();
   pacer_.rendered(now, renderFps(), preview_ || hasMotion(), phaseReset);
 }
 
@@ -4269,6 +4658,7 @@ int Player::run() {
       packId_ = stored.value("packId", std::string());
       paused_ = stored.value("paused", false);
       visible_ = stored.value("visible", true);
+      gamePreference_.load(stored.contains("gameInputEnabled") && stored["gameInputEnabled"] == true);
       exclusiveDisplay_ = stored.value("exclusiveDisplay", false);
       hideKeyboardTaskbar_ = stored.value("hideKeyboardTaskbar", false);
       legacyPackId_ = packId_;
@@ -4287,6 +4677,7 @@ int Player::run() {
       mapping_.deviceGroup = "VID_1CA6&PID_1A0B";
       paused_ = false;
       visible_ = true;
+      gamePreference_.load(false);
       exclusiveDisplay_ = false;
       hideKeyboardTaskbar_ = false;
       error_ = std::string("Settings could not be loaded; defaults are active: ") + e.what();
@@ -4312,7 +4703,7 @@ int Player::run() {
       throw std::runtime_error("Cannot create preview message endpoint");
   } else
     window_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
-                            wc.lpszClassName, L"Action75 Wallpaper · 键盘副屏", WS_POPUP, 0, 0,
+                            wc.lpszClassName, L"Action75 Wallpaper", WS_POPUP, 0, 0,
                             1920, 720,
                             nullptr, nullptr, wc.hInstance, this);
   if (!window_)
@@ -4363,7 +4754,7 @@ int Player::run() {
   if (!options_.headless) {
     keyboard_ = std::make_unique<RawKeyboard>(mapping_, [this](const KeyEvent &event) {
       if (!gameInput_.active())
-        handleKey(event);
+        physicalKey(event);
     });
     if (!keyboard_->attach(window_))
       throw std::runtime_error(keyboard_->lastError());
@@ -4406,6 +4797,16 @@ int Player::run() {
                                 !request.value("asyncRefresh", false);
         CatalogScan pending;
         auto response = onPlayerThread(request, legacyList ? &pending : nullptr);
+        if (response.value("frameBusy", false)) {
+          // Most pending frames finish in a single refresh interval. Leave
+          // the window thread free to poll the worker and process input.
+          const auto until = GetTickCount64() + 250;
+          do {
+            if (WaitForSingleObject(server_.stoppingHandle(), 8) != WAIT_TIMEOUT)
+              break;
+            response = onPlayerThread(request);
+          } while (response.value("frameBusy", false) && GetTickCount64() < until);
+        }
         if (!pending.valid())
           return response;
         // Preserve the original replies for older clients. Their blocking wait
@@ -4470,6 +4871,7 @@ int Player::run() {
     if (!running)
       break;
     pumpGameInput();
+    if (liveFrames_.active(packId_)) liveFrames_.poll();
     if (WaitForSingleObject(server_.stoppingHandle(), 0) == WAIT_OBJECT_0) {
       DestroyWindow(window_);
       break;
@@ -4478,7 +4880,14 @@ int Player::run() {
     startSavedWallpaper();
     startReconnect();
     if (scene_.plugin && !scene_.plugin->active()) {
-      error_ = "Wallpaper worker exited";
+      error_ = "Wallpaper worker exited; pack=" + packId_ + " " + scene_.plugin->diagnosticSummary();
+      // A failed worker can signal its final reply and exit between ticks.
+      // Consume the outstanding reply before losing its HRESULT and phase.
+      if (scene_.plugin->renderPending()) {
+        HRESULT ignored = S_OK;
+        scene_.plugin->renderComposition(0., scene_.pluginDelay,
+            NativePluginSession::CompositionFrame::Interactive, ignored, error_);
+      }
       pluginFailed();
     }
     if (preview_ && pluginRecoveryPending_)
@@ -4535,8 +4944,9 @@ int Player::run() {
       requestedInterval = std::max(requestedInterval, std::chrono::milliseconds(1));
     auto plan = deviceRetryAt_
         ? FramePacer::Plan{false, true, *deviceRetryAt_ - now}
-        : pacer_.plan(now, (!preview_ || (preview_->ready && !paused_)) && renderer_.hasRenderTarget() &&
-                               (offscreenOnly() || (visible_ && outputReady())),
+        : pacer_.plan(now, scene_.pendingCallbacks() ||
+                           ((!preview_ || (preview_->ready && !paused_)) && renderer_.hasRenderTarget() &&
+                               (offscreenOnly() || (visible_ && outputReady()))),
                       dirty_, hasMotion(), requestedInterval);
     const auto wallpaperRetryAt = canRetryWallpaper
         ? std::optional{missingWallpaper_->retryAt} : std::nullopt;
@@ -4549,7 +4959,7 @@ int Player::run() {
       }
     }
     if (plan.due) {
-      if (!ignoreSwapWait_ && renderer_.frameReady()) {
+      if (!scene_.pendingCallbacks() && !ignoreSwapWait_ && renderer_.frameReady()) {
         const auto immediate = WaitForSingleObject(renderer_.frameReady(), 0);
         if (immediate == WAIT_TIMEOUT) {
           const auto timeout = swapWait_.waitMilliseconds(FramePacer::Clock::now());

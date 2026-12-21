@@ -8,6 +8,8 @@ mod folder_picker;
 mod gallery_previews;
 mod gallery_selection;
 mod live_preview;
+#[cfg(test)]
+mod language_tests;
 mod media_background;
 mod monitor_ui;
 mod online_wallpapers;
@@ -26,7 +28,7 @@ use action75_manager::{
     self as core, APP_NAME, Calibration, Event, Job, command, game_compat,
     graphics_adapters::GraphicsAdapters,
     startup::{self, LegacyStartup, StartupAction, StartupState},
-    storage::{GpuPreference, InterfaceTheme},
+    storage::{GpuPreference, InterfaceEdit, InterfaceTheme},
 };
 use eframe::egui::{self, Align, Color32, FontId, RichText, Sense, Stroke, vec2};
 use serde_json::{Map, Value, json};
@@ -70,6 +72,7 @@ fn main() -> eframe::Result {
     }
     let mut updated_panel = false;
     let mut update_failed = false;
+    let mut update_restore_failed = false;
     let mut root = core::default_root();
     let mut calibrate = false;
     let mut devices = false;
@@ -114,6 +117,7 @@ fn main() -> eframe::Result {
             "--toggle-startup" => toggle_startup = true,
             "--updated-panel" => updated_panel = true,
             "--update-failed" => update_failed = true,
+            "--update-restore-failed" => update_restore_failed = true,
             "--check" => check = true,
             _ => {}
         }
@@ -134,6 +138,8 @@ fn main() -> eframe::Result {
             eframe::Error::AppCreation(error.into())
         });
     }
+    let startup_preferences = core::storage::Preferences::load(&root);
+    core::i18n::install(startup_preferences.interface.language);
     if toggle_startup {
         toggle_startup_from_tray(&root);
         return Ok(());
@@ -150,9 +156,9 @@ fn main() -> eframe::Result {
                 core::{HSTRING, w},
             };
             core::storage::log(&root, "ERROR", &format!("无法启动普通权限控制台，{error}"));
-            let message = HSTRING::from(format!(
+            let message = HSTRING::from(core::i18n::tr(&format!(
                 "Action75 Wallpaper 需要普通权限的 Windows 桌面。请从开始菜单正常打开。\n\n{error}"
-            ));
+            )));
             unsafe {
                 MessageBoxW(
                     None,
@@ -183,12 +189,24 @@ fn main() -> eframe::Result {
         );
         return Ok(());
     }
+    let allow_notes = screenshot.is_none() && !exit_after_screenshot;
+    let mut resumed_background = false;
     if background && core::storage::Preferences::load(&root).setup_complete {
-        let result = match ordinary_playback {
+        let result = match ordinary_playback.take() {
             Some(playback) => game_compat::restore_playback(&root, &playback),
             None => core::start_player(&root),
         };
-        return result.map_err(|e| eframe::Error::AppCreation(e.into()));
+        // Keep the normal tray playback path. Only a pending upgrade needs a window.
+        result.map_err(|e| eframe::Error::AppCreation(e.into()))?;
+        if !allow_notes
+            || !core::update_install::installed(&root)
+            || !core::software_update::notes::Startup::read(&root, update_failed)
+                .is_some_and(|s| s.pending)
+        {
+            return Ok(());
+        }
+        resumed_background = true;
+        background = false;
     }
     let Some(instance) =
         single_instance::acquire(&root).map_err(|e| eframe::Error::AppCreation(e.into()))?
@@ -203,7 +221,7 @@ fn main() -> eframe::Result {
         height: icon.height(),
         rgba: icon.into_raw(),
     };
-    let gpu_preference = core::storage::Preferences::load(&root).gpu_preference;
+    let gpu_preference = startup_preferences.gpu_preference;
     let mut options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: controller_wgpu_options(gpu_preference),
@@ -244,13 +262,14 @@ fn main() -> eframe::Result {
             .map_or_else(|| api.to_owned(), |name| format!("{api}（{name}）"));
         core::storage::log(&root, "INFO", &format!("管理界面使用 {renderer} 渲染"));
         ui_style::install_fonts(&cc.egui_ctx);
-        let mut manager = Manager::new(cc, root.clone(), updated_panel);
+        let mut manager = Manager::new(cc, root.clone(), updated_panel || resumed_background);
         manager.acrylic_available = cc.wgpu_render_state.is_some();
         manager.update_acrylic();
-        if updated_panel && update_failed {
-            manager
-                .updates
-                .fail("更新安装失败，已重新打开控制台。".into());
+        if updated_panel {
+            manager.updates.report_handoff(update_failed, update_restore_failed);
+        }
+        if allow_notes {
+            manager.updates.start_notes(&cc.egui_ctx, update_failed);
         }
         manager.started_gpu_preference = gpu_preference;
         manager.controller_renderer = renderer;
@@ -332,7 +351,7 @@ fn main() -> eframe::Result {
 fn toggle_startup_from_tray(root: &Path) {
     use windows::{
         Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MB_OK, MessageBoxW},
-        core::{HSTRING, w},
+        core::HSTRING,
     };
     let message = match startup::update(root, StartupAction::Toggle) {
         Ok(StartupState {
@@ -345,8 +364,8 @@ fn toggle_startup_from_tray(root: &Path) {
     unsafe {
         MessageBoxW(
             None,
-            &HSTRING::from(message),
-            w!("开机运行"),
+            &HSTRING::from(core::i18n::tr(&message)),
+            &HSTRING::from(core::i18n::tr("开机运行")),
             MB_OK | MB_ICONWARNING,
         );
     }
@@ -416,6 +435,9 @@ impl GalleryCategory {
 enum ProfileSave {
     Patch,
     Refreshing(String),
+    // Read the committed revision before offering a retry. The draft owns
+    // the uncertain fields even while the player is disconnected.
+    ReadBack(String),
     // Resets and a second attempt must never initiate another automatic write.
     NoRetry,
 }
@@ -440,6 +462,9 @@ struct Manager {
     live: live_preview::Stage,
     selection_frame: gallery_selection::SelectionFrame,
     queued_wallpaper: Option<String>,
+    // Only manual switches can be superseded. A profile refresh may still
+    // be rebasing unsaved values, even though both operations set selecting.
+    switching_since: Option<Instant>,
     profile: core::pack_model::Draft,
     profile_save: ProfileSave,
     profile_save_error: Option<String>,
@@ -449,6 +474,7 @@ struct Manager {
     exclusive: exclusive_ui::State,
     calibration: calibration_ui::Controller,
     closing: bool,
+    close_after_save: bool,
     compat: Option<mpsc::Receiver<Result<(), String>>>,
     legacy_recovery: Option<mpsc::Receiver<Result<(), String>>>,
     selecting: bool,
@@ -466,6 +492,7 @@ struct Manager {
     exit_after_screenshot: bool,
     created: Instant,
     preferences: core::storage::Preferences,
+    preference_retry: Option<(Instant, String)>,
     panel_open: bool,
     panel_width: f32,
     shell: ui_style::Shell,
@@ -520,8 +547,14 @@ enum DirectoryAction {
 
 const SETTINGS_FORM_WIDTH: f32 = 736.;
 const SETTINGS_LABEL_WIDTH: f32 = 76.;
+fn settings_label_width() -> f32 {
+    if core::i18n::english() { 134. } else { SETTINGS_LABEL_WIDTH }
+}
 const SETTINGS_SECTION_GAP: f32 = 16.;
 const DIRECTORY_BUTTON_WIDTH: f32 = 64.;
+fn directory_button_width() -> f32 {
+    if core::i18n::english() { 86. } else { DIRECTORY_BUTTON_WIDTH }
+}
 
 fn settings_control_height(ui: &egui::Ui) -> f32 {
     (ui.text_style_height(&egui::TextStyle::Button) + 2. * ui.spacing().button_padding.y)
@@ -561,7 +594,7 @@ fn settings_section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut e
 
 fn settings_detail(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.add_space(SETTINGS_LABEL_WIDTH + ui.spacing().item_spacing.x);
+        ui.add_space(settings_label_width() + ui.spacing().item_spacing.x);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), settings_control_height(ui)),
             egui::Layout::left_to_right(Align::Center),
@@ -571,7 +604,7 @@ fn settings_detail(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn settings_input_width(ui: &egui::Ui) -> f32 {
-    (ui.available_width() - 2. * (DIRECTORY_BUTTON_WIDTH + ui.spacing().item_spacing.x)).max(80.)
+    (ui.available_width() - 2. * (directory_button_width() + ui.spacing().item_spacing.x)).max(80.)
 }
 
 fn setting_row<R>(
@@ -581,7 +614,7 @@ fn setting_row<R>(
 ) -> R {
     let height = settings_control_height(ui);
     ui.horizontal(|ui| {
-        let caption = settings_label(ui, vec2(SETTINGS_LABEL_WIDTH, height), label);
+        let caption = settings_label(ui, vec2(settings_label_width(), height), label);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), height),
             egui::Layout::left_to_right(Align::Center),
@@ -604,6 +637,7 @@ fn directory_row(
         ui.add_sized(
             [settings_input_width(ui), height],
             egui::TextEdit::singleline(path)
+                .layouter(&mut core::i18n::editable)
                 .desired_width(f32::INFINITY)
                 .vertical_align(Align::Center)
                 .hint_text(placeholder.as_ref()),
@@ -617,11 +651,11 @@ fn directory_row(
             });
         });
         let pick = ui
-            .add_sized([DIRECTORY_BUTTON_WIDTH, height], egui::Button::new("选择…"))
+            .add_sized([directory_button_width(), height], egui::Button::new("选择…"))
             .labelled_by(caption)
             .clicked();
         let open = ui
-            .add_sized([DIRECTORY_BUTTON_WIDTH, height], egui::Button::new("打开"))
+            .add_sized([directory_button_width(), height], egui::Button::new("打开"))
             .labelled_by(caption)
             .clicked();
         if pick {
@@ -653,7 +687,10 @@ impl Manager {
     }
     fn with_channels(root: PathBuf, tx: mpsc::Sender<Job>, rx: mpsc::Receiver<Event>) -> Self {
         let calibration = calibration_ui::Controller::new(root.clone());
-        let preferences = core::storage::Preferences::load(&root);
+        let (preferences, preference_retry) = match core::storage::Preferences::load_checked(&root) {
+            Ok(saved) => (saved, None),
+            Err(error) => (Default::default(), Some((Instant::now(), error))),
+        };
         let panel_open = preferences.interface.panel_open.unwrap_or(true);
         let panel_width = preferences
             .interface
@@ -663,6 +700,7 @@ impl Manager {
         let setup_complete = preferences.setup_complete || cfg!(test);
         Self {
             preferences,
+            preference_retry,
             panel_open,
             panel_width,
             acrylic_available: false,
@@ -718,6 +756,7 @@ impl Manager {
             live: live_preview::Stage::default(),
             selection_frame: gallery_selection::SelectionFrame::default(),
             queued_wallpaper: None,
+            switching_since: None,
             profile: core::pack_model::Draft::default(),
             profile_save: ProfileSave::Patch,
             profile_save_error: None,
@@ -727,6 +766,7 @@ impl Manager {
             exclusive: exclusive_ui::State::default(),
             calibration,
             closing: false,
+            close_after_save: false,
             compat: None,
             legacy_recovery: None,
             selecting: false,
@@ -835,6 +875,7 @@ impl Manager {
             return;
         }
         let selection = self.profile.select(id.clone());
+        self.switching_since = activate.then(Instant::now);
         self.profile_save = ProfileSave::Patch;
         self.pending = None;
         self.clear_profile_preview();
@@ -856,6 +897,7 @@ impl Manager {
         };
         if self.tx.send(job).is_err() {
             self.selecting = false;
+            self.switching_since = None;
             self.error = "无法读取壁纸参数，请重新打开软件后重试".into();
         }
     }
@@ -893,6 +935,13 @@ impl Manager {
                     self.exclusive.fail(generation, error)
                 }
                 Event::Status(status) => self.sync(status),
+                Event::SelectionObserved { id, selection, status } => {
+                    if self.switching_since.is_some()
+                        && id == self.profile.selected && selection == self.profile.selection
+                    {
+                        self.sync(status);
+                    }
+                }
                 Event::ConnectionFailed(error) => {
                     if self.connection_error != error {
                         core::storage::log(&self.root, "WARN", &error);
@@ -921,12 +970,15 @@ impl Manager {
                     devices,
                     palettes,
                 } => {
-                    let completed =
-                        core::storage::Preferences::load(&self.root).setup_complete || cfg!(test);
-                    if !self.setup_complete && completed {
-                        self.selecting = false;
+                    if self.preference_retry.is_some() {
+                        self.recover_preferences();
+                    } else if let Ok(saved) = core::storage::Preferences::load_checked(&self.root) {
+                        let completed = saved.setup_complete || cfg!(test);
+                        if !self.setup_complete && completed {
+                            self.selecting = false;
+                        }
+                        self.setup_complete = completed;
                     }
-                    self.setup_complete = completed;
                     self.catalog_loading = false;
                     self.catalog_error = catalog_error;
                     self.connection_error = connection_error.unwrap_or_default();
@@ -969,6 +1021,7 @@ impl Manager {
                 } => {
                     if self.profile.load(&id, selection, bundle) {
                         self.selecting = false;
+                        self.switching_since = None;
                         self.profile_save_error = None;
                         self.error.clear();
                         if let Some(pack) = self.packs.iter_mut().find(|pack| pack["id"] == id)
@@ -1030,9 +1083,15 @@ impl Manager {
                 } => {
                     if id == self.profile.selected && selection == self.profile.selection {
                         if let Some(edit) = edit {
-                            if self.profile.fail(&id, selection, edit) {
+                            let conflict = core::profile_revision_conflict(&error);
+                            let current = if conflict {
+                                self.profile.fail(&id, selection, edit)
+                            } else {
+                                self.profile.lose_ack(&id, selection, edit)
+                            };
+                            if current {
                                 if matches!(self.profile_save, ProfileSave::Patch)
-                                    && core::profile_revision_conflict(&error)
+                                    && conflict
                                     && self.status["running"] == true
                                     && self.status["packId"] == id
                                 {
@@ -1046,6 +1105,10 @@ impl Manager {
                                     }
                                     continue;
                                 }
+                                if self.profile.needs_readback() {
+                                    self.read_back_profile(error);
+                                    continue;
+                                }
                                 self.profile_write_failed(error);
                                 if self.profile.dirty() && self.status["running"] == true {
                                     self.open_profile(id, false);
@@ -1053,7 +1116,8 @@ impl Manager {
                             }
                         } else {
                             self.selecting = false;
-                            if matches!(self.profile_save, ProfileSave::Refreshing(_)) {
+                            let was_switch = self.switching_since.take().is_some();
+                            if matches!(self.profile_save, ProfileSave::Refreshing(_) | ProfileSave::ReadBack(..)) {
                                 self.profile_write_failed(error);
                                 continue;
                             }
@@ -1063,7 +1127,10 @@ impl Manager {
                             self.error = error;
                             if let Some(active) = self.status["packId"].as_str().map(str::to_owned)
                             {
-                                if active != self.profile.selected && !self.profile.dirty() {
+                                if (active != self.profile.selected
+                                    || (was_switch && self.profile.bundle.is_none()))
+                                    && !self.profile.dirty()
+                                {
                                     self.open_profile(active, false);
                                 }
                             }
@@ -1083,15 +1150,19 @@ impl Manager {
                     self.migrating = false;
                     self.error = result.err().unwrap_or_default();
                 }
-                Event::PackDeleted { id, result } => {
+                Event::PackDeleted { id, result, background_error } => {
                     self.deleting = false;
+                    if result.is_err() || background_error.is_some() {
+                        self.close_after_save = false;
+                    }
                     match result {
                         Ok(()) => {
                             self.message = "壁纸已移入回收站".into();
-                            match self.backgrounds.remove(&self.root, &id) {
-                                Ok(true) => self.live.suspend(),
-                                Ok(false) => {}
-                                Err(error) => self.error = error,
+                            if self.backgrounds.reload(&self.root) {
+                                self.live.suspend();
+                            }
+                            if let Some(error) = background_error {
+                                self.error = error;
                             }
                             self.previews.forget(&id);
                             if self.profile.selected == id {
@@ -1141,8 +1212,13 @@ impl Manager {
         self.profile_preview_error = None;
     }
     fn changed(&mut self, ctx: &egui::Context, fields: Vec<String>) {
+        self.close_after_save = false;
         self.profile_preview_error = None;
         self.profile.changed(fields);
+        if !self.profile.dirty() && !self.profile.writing() {
+            // Returning to the saved value resolves an earlier failed edit.
+            self.profile_save_error = None;
+        }
         self.pending = Some(Instant::now());
         ctx.request_repaint_after(PREVIEW_INTERVAL);
     }
@@ -1208,6 +1284,18 @@ impl Manager {
         }
         self.write_profile_patch(values);
     }
+    fn read_back_profile(&mut self, error: String) {
+        self.queued_wallpaper = None;
+        if self.status["running"] == true {
+            self.open_profile(self.profile.selected.clone(), false);
+            if self.selecting {
+                self.profile_save = ProfileSave::ReadBack(error);
+                return;
+            }
+        }
+        self.profile_write_failed(error);
+    }
+
     fn finish_profile_refresh(
         &mut self,
         id: &str,
@@ -1215,10 +1303,8 @@ impl Manager {
         bundle: core::pack_model::Bundle,
     ) {
         self.selecting = false;
-        let retry = match std::mem::replace(&mut self.profile_save, ProfileSave::Patch) {
-            ProfileSave::Refreshing(error) => Some((error, self.profile.can_rebase(&bundle))),
-            _ => None,
-        };
+        let mode = std::mem::replace(&mut self.profile_save, ProfileSave::Patch);
+        let can_rebase = matches!(mode, ProfileSave::Refreshing(_)) && self.profile.can_rebase(&bundle);
         if !self.profile.reload(id, selection, bundle) {
             self.profile_write_failed("壁纸参数或版本已变更，无法合并修改".into());
             return;
@@ -1226,19 +1312,26 @@ impl Manager {
         if self.profile_recovery.as_deref() == Some(id) && !self.profile_recovery_pending {
             self.profile_recovery = None;
         }
-        if !self.profile.dirty() {
-            // All intended edits are already present. No second write is needed.
-            self.profile_save_error = None;
-        } else if let Some((error, safe)) = retry {
-            if safe && self.status["running"] == true && self.status["packId"] == id {
+        if let ProfileSave::ReadBack(error) = mode {
+            if self.profile.dirty() {
+                self.profile_write_failed(error);
+                return;
+            }
+        } else if self.profile.dirty() && let ProfileSave::Refreshing(error) = mode {
+            if can_rebase && self.status["running"] == true && self.status["packId"] == id {
                 self.write_profile_patch(self.profile.patch());
                 self.profile_save = ProfileSave::NoRetry;
             } else {
                 self.profile_write_failed(error);
             }
         }
+        if !self.profile.dirty() {
+            // All intended edits are already present. No second write is needed.
+            self.profile_save_error = None;
+        }
     }
     fn profile_write_failed(&mut self, error: String) {
+        self.close_after_save = false;
         self.profile_save = ProfileSave::Patch;
         self.pending = None;
         self.queued_wallpaper = None;
@@ -1249,6 +1342,10 @@ impl Manager {
         }
     }
     fn write_profile_patch(&mut self, values: Map<String, Value>) {
+        if self.profile.needs_readback() {
+            self.read_back_profile("请先确认上次保存的结果".into());
+            return;
+        }
         self.profile_save = ProfileSave::Patch;
         self.pending = None;
         let revision = self
@@ -1306,8 +1403,8 @@ impl Manager {
             .packs
             .iter()
             .find(|pack| pack["id"] == *id)
-            .and_then(|pack| pack["name"].as_str())
-            .unwrap_or(id);
+            .map(|pack| core::i18n::pack_title(pack, id))
+            .unwrap_or_else(|| id.as_str().into());
         let label = if self.profile_recovery_pending {
             "正在恢复壁纸参数…".to_owned()
         } else {
@@ -1326,6 +1423,50 @@ impl Manager {
             }
         }
         Some(response)
+    }
+    // Ordinary panel closes must remain reversible until the last write is
+    // acknowledged. A failed write leaves the existing retry/discard UI alive.
+    fn guard_profile_close(&mut self, ctx: &egui::Context) {
+        let close = ctx.input(|input| input.viewport().close_requested());
+        if !close && !self.close_after_save {
+            return;
+        }
+        if self.migrating || self.restart_pending || self.calibration.has_session() {
+            self.close_after_save = false;
+            return;
+        }
+        // The Shell may take longer than on_exit's final queue drain. Keep
+        // processing events until both deletion and background cleanup finish.
+        if self.deleting {
+            self.close_after_save = true;
+            if close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
+        if !self.profile.writing() && !self.profile.dirty()
+            && !matches!(self.profile_save, ProfileSave::ReadBack(..))
+        {
+            if std::mem::take(&mut self.close_after_save) && !close {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        if self.profile_save_error.is_some() {
+            self.close_after_save = false;
+            return;
+        }
+        self.close_after_save = true;
+        if !self.profile.writing() && !self.selecting {
+            if self.status["running"] != true {
+                self.profile_write_failed("播放器未连接，请重新连接后重试。".into());
+            } else {
+                self.write_profile_patch(self.profile.patch());
+            }
+        }
     }
     fn queue_finish(&self) -> mpsc::Receiver<Result<(), String>> {
         let (done, receiver) = mpsc::channel();
@@ -1366,8 +1507,7 @@ impl Manager {
                     )
                     .clicked()
                     {
-                        self.preferences.interface.navigation_hidden = !hidden;
-                        self.remember_interface();
+                        self.remember_interface(InterfaceEdit::HideNavigation(!hidden));
                     }
                     ui.label(RichText::new(APP_NAME).size(13.).extra_letter_spacing(0.9));
                     let drag_left = ui.available_rect_before_wrap().left();
@@ -1382,9 +1522,8 @@ impl Manager {
                                 let key = ui_chrome::theme_key(ui, theme, current == theme);
                                 if key.clicked() && current != theme {
                                     self.shell.theme_wave(ctx, key.rect.center(), theme);
-                                    self.preferences.interface.theme = theme;
+                                    self.remember_interface(InterfaceEdit::Theme(theme));
                                     self.update_acrylic();
-                                    self.remember_interface();
                                     ctx.request_repaint();
                                 }
                             }
@@ -1527,16 +1666,34 @@ impl Manager {
         }
     }
 
-    fn remember_interface(&mut self) {
-        self.preferences.interface.panel_open = Some(self.panel_open);
-        self.preferences.interface.panel_width = Some(self.panel_width);
-        if self
-            .tx
-            .send(Job::SaveInterface(self.preferences.interface.clone()))
-            .is_err()
-        {
+    // A transient read error is not first launch. Never persist a fallback view.
+    fn recover_preferences(&mut self) {
+        match core::storage::Preferences::load_checked(&self.root) {
+            Ok(saved) => {
+                self.preference_retry = None;
+                self.panel_open = saved.interface.panel_open.unwrap_or(true);
+                self.panel_width = saved.interface.panel_width.unwrap_or(262.).clamp(224., 400.);
+                self.setup_complete = saved.setup_complete || cfg!(test);
+                self.preferences = saved;
+                core::i18n::set(self.preferences.interface.language);
+                self.update_acrylic();
+            }
+            Err(error) => self.preference_retry = Some((Instant::now() + Duration::from_secs(1), error)),
+        }
+    }
+
+    fn remember_interface(&mut self, edit: InterfaceEdit) {
+        if self.preference_retry.is_some() {
+            return;
+        }
+        edit.apply(&mut self.preferences.interface);
+        if self.tx.send(Job::SaveInterface(edit)).is_err() {
             self.error = "无法保存界面设置".into();
         }
+    }
+
+    fn remember_panel(&mut self) {
+        self.remember_interface(InterfaceEdit::Panel { open: self.panel_open, width: self.panel_width });
     }
 
     fn controls(&mut self, ctx: &egui::Context) {
@@ -1633,13 +1790,13 @@ impl Manager {
                 self.inspector_body(&mut ui, body);
             });
         if previous_open != self.panel_open || width_committed {
-            self.remember_interface();
+            self.remember_panel();
         }
     }
 
     fn inspector_body(&mut self, ui: &mut egui::Ui, body: egui::Rect) {
         let ctx = ui.ctx().clone();
-        let id = if self.profile.bundle.is_some() {
+        let id = if self.profile.bundle.is_some() || self.switching_since.is_some() {
             &self.profile.selected
         } else {
             self.status["packId"]
@@ -1653,13 +1810,13 @@ impl Manager {
             id.clone_into(&mut self.shown_pack);
         }
         let reveal = self.pack_reveal.opacity(&ctx, changed);
-        let name = self
+        let localized = self
             .packs
             .iter()
             .find(|pack| pack["id"] == id)
-            .and_then(|pack| pack["name"].as_str())
-            .unwrap_or("壁纸参数");
-        let name = name.split(" · ").next().unwrap_or(name);
+            .map(|pack| core::i18n::pack_title(pack, "壁纸参数"))
+            .unwrap_or_else(|| "壁纸参数".into());
+        let name = localized.split(" · ").next().unwrap_or(&localized);
         let online = self.status["running"] == true;
         let paused = self.status["paused"] == true;
         let state = if !online {
@@ -1749,7 +1906,7 @@ impl Manager {
         }
         let mut edits = Vec::new();
         let mut reset = false;
-        let writing = self.profile.writing();
+        let writing = self.profile.writing() || self.profile.needs_readback();
         scroll.show(ui, |ui| {
             let viewport = ui.available_rect_before_wrap();
             let scroll = ui.spacing().scroll;
@@ -1806,7 +1963,11 @@ impl Manager {
                         || pack["id"].as_str().is_some_and(|id| {
                             self.preferences.interface.favorite_wallpapers.contains(id)
                         }))
-                    && (query.is_empty() || name.to_lowercase().contains(&query)))
+                    && (core::i18n::matches(name, &query)
+                        || core::i18n::authored(pack, "nameEn")
+                            .is_some_and(|en| en.to_lowercase().contains(&query))
+                        || pack["id"].as_str().is_some_and(|id| id.to_lowercase().contains(&query)
+                            || core::i18n::english_title(id, name).to_lowercase().contains(&query))))
                 .then_some(i)
             }));
     }
@@ -1827,7 +1988,7 @@ impl Manager {
         self.packs.insert(insert, pack);
         let mut reordered = self.packs.iter().filter_map(|p| p["id"].as_str());
         let present: std::collections::HashSet<_> = reordered.clone().collect();
-        let order = &mut self.preferences.interface.wallpaper_order;
+        let mut order = self.preferences.interface.wallpaper_order.clone();
         // Replace the slots occupied by available wallpapers and keep absent IDs in place.
         order.retain_mut(|id| {
             if !present.contains(id.as_str()) {
@@ -1841,12 +2002,14 @@ impl Manager {
         });
         order.extend(reordered.map(str::to_owned));
         self.filter_wallpapers();
-        self.remember_interface();
+        self.remember_interface(InterfaceEdit::Order(order));
     }
 
     fn wallpaper_selection_blocked(&self) -> bool {
         self.deleting
             || self.migrating
+            || self.restart_pending
+            || self.legacy_recovery.is_some()
             || self.calibration.has_session()
             || self.profile_recovery_pending
     }
@@ -1862,16 +2025,26 @@ impl Manager {
             self.queued_wallpaper = None;
             return;
         }
-        if self.selecting || self.profile.writing() {
+        let replacing = self.switching_since.is_some();
+        if (self.selecting && !replacing) || self.profile.writing() {
             return;
         }
-        if self.status["packId"] == *id
+        // Clicking the currently playing tile while something else is
+        // loading must also reach the player, so it cancels the pending switch.
+        if !replacing && self.status["packId"] == *id
             && !self
                 .packs
                 .iter()
                 .any(|pack| pack["id"] == *id && pack["importUpdatePending"] == true)
         {
-            self.queued_wallpaper = None;
+            let retry = self.profile.bundle.is_none() && self.can_reload_profile();
+            let id = self.queued_wallpaper.take().unwrap();
+            if retry {
+                self.error.clear();
+                self.open_profile(id, false);
+            } else if self.live.id_matches(&id) {
+                self.live.retry_failed();
+            }
             return;
         }
         if self.profile.dirty() {
@@ -1901,7 +2074,7 @@ impl Manager {
                 && ui_chrome::icon_button(ui, Icon::OpenPanel, "展开参数", 26.).clicked()
             {
                 self.panel_open = true;
-                self.remember_interface();
+                self.remember_panel();
             }
             if ui
                 .add(
@@ -1922,9 +2095,9 @@ impl Manager {
                     && !self.restart_pending,
             );
             if ui_chrome::preview_button(ui, !self.preferences.interface.preview_hidden) {
-                self.preferences.interface.preview_hidden =
-                    !self.preferences.interface.preview_hidden;
-                self.remember_interface();
+                self.remember_interface(InterfaceEdit::HidePreview(
+                    !self.preferences.interface.preview_hidden,
+                ));
                 ui.ctx().request_repaint();
             }
         });
@@ -1944,7 +2117,7 @@ impl Manager {
         }
         let compact = ui.ctx().content_rect().height() < 760.;
         self.live.show(ui);
-        let stack_tools = ui.available_width() < 500.;
+        let stack_tools = ui.available_width() < if core::i18n::english() { 584. } else { 500. };
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("壁纸库").font(ui_style::display_font(if compact {
@@ -1954,11 +2127,21 @@ impl Manager {
                 })),
             );
             ui.label(
-                RichText::new(format!("{} 款", self.visible_packs.len()))
+                RichText::new(if core::i18n::english() && self.visible_packs.len() == 1 {
+                    "1 item".to_owned()
+                } else {
+                    format!("{} 款", self.visible_packs.len())
+                })
                     .size(13.)
                     .weak(),
             );
-            if self.selecting && self.profile.bundle.is_none() {
+            if let Some(start) = self.switching_since {
+                ui.spinner().on_hover_text("正在加载壁纸，可以直接选择其他壁纸");
+                let seconds = start.elapsed().as_secs();
+                if seconds >= 1 && (stack_tools || ui.available_width() > 395.) {
+                    ui.weak(format!("加载中 {seconds} 秒"));
+                }
+            } else if self.selecting && self.profile.bundle.is_none() {
                 ui.spinner();
             }
             if !stack_tools {
@@ -2068,8 +2251,7 @@ impl Manager {
         let mut toggle_favorite = None;
         let mut reorder = None;
         let mut open_folder = None;
-        let allow_delete =
-            !blocked && !self.selecting && !self.wallpaper_import.busy() && !self.restart_pending;
+        let allow_delete = self.can_install_update();
         let mut scroll = egui::ScrollArea::vertical().id_salt((
             "wallpaper-gallery",
             self.gallery_category,
@@ -2136,8 +2318,8 @@ impl Manager {
                             let id = pack["id"].as_str().unwrap_or_default();
                             let active = !playing.is_empty() && playing == id;
                             let is_selected = !selected.is_empty() && selected == id;
-                            let name = pack["name"].as_str().unwrap_or(id);
-                            let name = name.split(" · ").next().unwrap_or(name);
+                            let localized = core::i18n::pack_title(pack, id);
+                            let name = localized.split(" · ").next().unwrap_or(&localized);
                             let (rect, response) = ui.allocate_exact_size(
                                 vec2(width + 2. * INSET, row_height),
                                 Sense::click_and_drag(),
@@ -2193,7 +2375,9 @@ impl Manager {
                             let clicked = response.clicked()
                                 && !blocked
                                 && !id.is_empty()
-                                && (!is_selected || pack["importUpdatePending"] == true);
+                                && (!is_selected
+                                    || (pack["importUpdatePending"] == true && self.switching_since.is_none())
+                                    || (id == playing && !self.selecting && self.profile.bundle.is_none()));
                             response.widget_info(|| {
                                 egui::WidgetInfo::selected(
                                     egui::WidgetType::SelectableLabel,
@@ -2287,8 +2471,17 @@ impl Manager {
                                 (image.right() - origin.x).max(1.),
                             );
                             let title = ui.painter().layout_job(title);
-                            if title.elided && response.hovered() {
-                                response.clone().on_hover_text(name);
+                            if response.hovered() {
+                                let description = core::i18n::pack_description(pack);
+                                if !description.is_empty() {
+                                    response.clone().on_hover_ui(|ui| {
+                                        ui.set_max_width(320.);
+                                        ui.strong(name);
+                                        ui.label(description.as_ref());
+                                    });
+                                } else if title.elided {
+                                    response.clone().on_hover_text(name);
+                                }
                             }
                             ui.painter().galley(origin, title, color);
                             if response.hovered() {
@@ -2371,14 +2564,11 @@ impl Manager {
         }
         if let Some(id) = toggle_favorite {
             selection = None;
-            let favorites = &mut self.preferences.interface.favorite_wallpapers;
-            if !favorites.remove(&id) {
-                favorites.insert(id);
-            }
+            let liked = !self.preferences.interface.favorite_wallpapers.contains(&id);
+            self.remember_interface(InterfaceEdit::Favorite { id, liked });
             if self.favorites_only {
                 self.filter_wallpapers();
             }
-            self.remember_interface();
         } else if let Some((source, target, after)) = reorder {
             self.move_gallery_pack(&source, &target, after);
         }
@@ -2481,6 +2671,20 @@ impl Manager {
             ui.label(RichText::new("设置").font(ui_style::display_font(32.)));
             ui.add_space(14.);
 
+            settings_section(ui, "语言", |ui| {
+                use core::i18n::Language;
+                ui.horizontal(|ui| {
+                    for (language, caption) in [(Language::Chinese, "中文"), (Language::English, "English")] {
+                        let selected = self.preferences.interface.language == language;
+                        if ui.selectable_label(selected, caption).clicked() && !selected && self.preference_retry.is_none() {
+                            self.remember_interface(InterfaceEdit::Language(language));
+                            core::i18n::set(language);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                });
+            });
+            ui.add_space(SETTINGS_SECTION_GAP);
             settings_section(ui, "启动", |ui| self.startup_setting(ui));
             ui.add_space(SETTINGS_SECTION_GAP);
             settings_section(ui, "图形", |ui| self.graphics_setting(ui));
@@ -2500,7 +2704,10 @@ impl Manager {
             if self.migrating {
                 ui.spinner();
                 ui.label("正在移动文件…");
-            } else if ui.button("保存并移动文件").clicked() {
+            } else if ui.add_enabled(
+                self.can_install_update(),
+                egui::Button::new("保存并移动文件"),
+            ).clicked() {
                 self.error.clear();
                 self.migrating = self.tx.send(Job::Migrate(self.preferences.clone())).is_ok();
                 if !self.migrating {
@@ -2513,6 +2720,7 @@ impl Manager {
 
     fn can_install_update(&self) -> bool {
         !self.wallpaper_selection_blocked()
+            && self.preference_retry.is_none()
             && !self.wallpaper_import.busy()
             && self.legacy_recovery.is_none()
             && !self.restart_pending
@@ -2974,6 +3182,18 @@ impl Manager {
     }
 
     fn setup(&mut self, ctx: &egui::Context) {
+        if let Some((_, error)) = &self.preference_retry {
+            egui::Modal::new("preferences-unavailable".into()).show(ctx, |ui| {
+                ui.set_width(400.);
+                ui.heading("暂时无法读取设置");
+                ui.label(error);
+                ui.weak("正在重试，原有设置和收藏将保留。");
+                if ui.button("关闭窗口").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            return;
+        }
         if self.setup_complete {
             return;
         }
@@ -3082,6 +3302,7 @@ impl Manager {
     fn needs_legacy_recovery(&self) -> bool {
         self.connection_error
             .contains(core::pipe_client::PLAYER_ACCESS_DENIED)
+            || self.error == core::pipe_client::PLAYER_ACCESS_DENIED
     }
 
     // A background handoff can finish before the user opens the panel. Read
@@ -3089,16 +3310,24 @@ impl Manager {
     fn playback_notice(&self) -> Option<&'static str> {
         if self.status["running"] != true
             || self.status["restoringWallpaper"] != false
-            || self.status["packId"] != ""
             || self.selecting
         {
+            return None;
+        }
+        if self.status["desktopLayerPending"] == true
+            && self.status["visible"] != false
+            && self.status["monitorConnected"] != false
+        {
+            return Some("透明显示暂时受阻，正在自动重试。也可以把背景不透明度调回 100%。");
+        }
+        if self.status["packId"] != "" {
             return None;
         }
         let error = self.status["error"].as_str()?.trim();
         if error.is_empty() {
             None
-        } else if error.contains("Wallpaper worker timed out") {
-            Some("壁纸加载超时。请在壁纸库重新选择，或在设置中复制诊断信息。")
+        } else if let Some(reason) = core::describe_worker_failure(error) {
+            Some(reason)
         } else {
             Some("壁纸未能播放。请在壁纸库重新选择，或在设置中复制诊断信息。")
         }
@@ -3115,6 +3344,8 @@ impl Manager {
             Ok(()) => {
                 // A catalog refresh may have been queued while Windows was
                 // waiting for consent. Queue start behind it either way.
+                self.status["running"] = json!(false);
+                self.error.clear();
                 if self.tx.send(Job::Start).is_ok() {
                     self.catalog_loading = true;
                 } else {
@@ -3147,6 +3378,15 @@ impl eframe::App for Manager {
             return;
         }
         self.events(ctx);
+        if let Some((retry_at, _)) = &self.preference_retry {
+            if Instant::now() >= *retry_at {
+                self.recover_preferences();
+                if self.preference_retry.is_none() {
+                    self.request_catalog(true);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         self.poll_legacy_recovery();
         if *self.restart_on_exit.borrow() != Restart::None {
             return;
@@ -3193,8 +3433,10 @@ impl eframe::App for Manager {
             self.calibration.end(ctx);
         }
         if self.closing && !self.calibration.has_session() {
+            self.closing = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.guard_profile_close(ctx);
         // Read the rendered UI without starting a desktop capture session.
         if self.screenshot.is_some() {
             for event in ctx.input(|i| i.events.clone()) {
@@ -3358,7 +3600,11 @@ impl eframe::App for Manager {
                                     enabled
                                         && self.status["running"] == true
                                         && self.profile.dirty(),
-                                    egui::Button::new("重试保存"),
+                                    egui::Button::new(if self.profile.needs_readback() {
+                                        "重试读取"
+                                    } else {
+                                        "重试保存"
+                                    }),
                                 )
                                 .clicked()
                             {
@@ -3437,6 +3683,9 @@ impl eframe::App for Manager {
         self.calibration.show_viewport(ctx);
         self.wallpaper_import.open_picker(frame, ctx);
         self.wallpaper_import.confirm(ctx);
+        if self.setup_complete && self.monitor_warning.is_none() {
+            self.updates.show_notes(ctx);
+        }
         self.updates.show_failure(ctx);
         self.updates.protect_handoff(ctx);
         self.confirm_delete(ctx);
@@ -3850,6 +4099,18 @@ mod manager_tests {
         }
     }
     #[test]
+    fn pending_desktop_is_a_transient_notice_not_a_failed_selection() {
+        let (mut m, _, _) = fixture();
+        m.status = json!({
+            "running":true,"packId":"stillwater","restoringWallpaper":false,
+            "desktopLayerPending":true,"outputReady":false
+        });
+        assert!(m.playback_notice().unwrap().contains("自动重试"));
+        assert!(m.profile_save_error.is_none() && !m.wallpaper_selection_blocked());
+        m.status["desktopLayerPending"] = json!(false);
+        assert!(m.playback_notice().is_none());
+    }
+    #[test]
     fn ordinary_playback_notice_keeps_diagnostics_and_allows_a_new_selection() {
         let (mut m, _, jobs) = fixture();
         let reason = "Wallpaper worker timed out; operation=Initialize";
@@ -3909,12 +4170,16 @@ mod manager_tests {
         let (mut m, _, jobs) = fixture();
         m.connection_error = "播放器响应超时".into();
         assert!(!m.needs_legacy_recovery());
+        m.error = core::pipe_client::PLAYER_ACCESS_DENIED.into();
+        assert!(m.needs_legacy_recovery());
+        m.error.clear();
         m.connection_error = core::pipe_client::PLAYER_ACCESS_DENIED.into();
         assert!(m.needs_legacy_recovery());
 
         let (send, receive) = mpsc::channel();
         m.legacy_recovery = Some(receive);
         assert!(!m.can_install_update());
+        assert!(m.wallpaper_selection_blocked());
         send.send(Err("已取消管理员授权".into())).unwrap();
         m.poll_legacy_recovery();
         assert!(jobs.try_recv().is_err());
@@ -3922,8 +4187,10 @@ mod manager_tests {
 
         let (send, receive) = mpsc::channel();
         m.legacy_recovery = Some(receive);
+        m.status["running"] = json!(true);
         send.send(Ok(())).unwrap();
         m.poll_legacy_recovery();
+        assert_eq!(m.status["running"], false);
         assert!(matches!(jobs.try_recv().unwrap(), Job::Start));
     }
     fn bundle(id: &str, value: i32) -> core::pack_model::Bundle {
@@ -4198,13 +4465,13 @@ mod manager_tests {
         assert_eq!(caption_count(frame(vec![Input::PointerMoved(to)])), 2);
         assert_eq!(caption_count(frame(vec![press(to, false)])), 1);
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::SaveInterface(p)) if p.wallpaper_order == ["card-c","offline","card-a","hidden","card-b"])
+            matches!(jobs.try_recv(), Ok(Job::SaveInterface(InterfaceEdit::Order(ids))) if ids == ["card-c","offline","card-a","hidden","card-b"])
         );
         assert!(jobs.try_recv().is_err());
     }
 
     #[test]
-    fn wallpaper_switch_dispatches_only_the_latest_waiting_selection() {
+    fn wallpaper_clicks_replace_slow_switches_and_ignore_out_of_order_replies() {
         use egui::{Event as Input, Modifiers, PointerButton, Pos2, RawInput, Rect};
 
         let (mut manager, events, jobs) = fixture();
@@ -4259,10 +4526,22 @@ mod manager_tests {
             panic!("expected the first wallpaper to be dispatched");
         };
         assert_eq!(id, "b");
-        for name in ["c", "d"] {
-            click(&mut manager, name);
-            assert!(jobs.try_recv().is_err());
-        }
+        click(&mut manager, "c");
+        let Job::SelectPack { id: c, selection: c_seq } = jobs.try_recv().unwrap() else {
+            panic!("expected an immediate replacement")
+        };
+        assert_eq!(c, "c");
+        click(&mut manager, "d");
+        let Job::SelectPack { id: d, selection: d_seq } = jobs.try_recv().unwrap() else {
+            panic!("expected the final replacement")
+        };
+        assert_eq!(d, "d");
+        events.send(Event::SelectionObserved {
+            id: c.clone(), selection: c_seq, status: json!({"running":true,"packId":"c"}),
+        }).unwrap();
+        events.send(Event::PackFailed {
+            id: c, selection: c_seq, edit: None, error: "cancelled".into(),
+        }).unwrap();
         events
             .send(Event::PackSelected {
                 id,
@@ -4272,8 +4551,44 @@ mod manager_tests {
             })
             .unwrap();
         frame(&mut manager, vec![]);
-        assert!(matches!(jobs.try_recv().unwrap(), Job::SelectPack { id, .. } if id == "d"));
+        assert!(manager.selecting && manager.error.is_empty());
+        assert_eq!(manager.status["packId"], "a");
+        assert_eq!(manager.profile.selected, "d");
+        events.send(Event::PackSelected {
+            id: d, selection: d_seq, status: json!({"running":true,"packId":"d"}),
+            bundle: bundle("d", 4),
+        }).unwrap();
+        frame(&mut manager, vec![]);
+        assert_eq!(manager.status["packId"], "d");
+        assert_eq!(manager.profile.values["any"], 4);
+        assert!(!manager.selecting && manager.switching_since.is_none());
         assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn choosing_playing_tile_replaces_pending_switch_and_failure_restores_actual_selection() {
+        let (mut m, events, jobs) = fixture();
+        m.status = json!({"running":true,"packId":"a"});
+        m.open_profile("b".into(), true);
+        assert!(matches!(jobs.try_recv(), Ok(Job::SelectPack { id, .. }) if id == "b"));
+        m.queued_wallpaper = Some("a".into());
+        m.dispatch_wallpaper_selection();
+        let Job::SelectPack { id, selection } = jobs.try_recv().unwrap() else {
+            panic!("the playing tile must cancel b");
+        };
+        assert_eq!(id, "a");
+        // b won the race at the player, then a failed to reload.
+        events.send(Event::SelectionObserved {
+            id: id.clone(), selection, status: json!({"running":true,"packId":"b"}),
+        }).unwrap();
+        events.send(Event::PackFailed {
+            id, selection, edit: None, error: "file in use".into(),
+        }).unwrap();
+        m.events(&egui::Context::default());
+        assert_eq!(m.status["packId"], "b");
+        assert_eq!(m.error, "file in use");
+        assert!(matches!(jobs.try_recv(), Ok(Job::LoadPack { id, .. }) if id == "b"));
+        assert!(m.switching_since.is_none());
     }
     #[test]
     fn stale_profile_ack_does_not_change_current_wallpaper() {
@@ -4535,6 +4850,7 @@ mod manager_tests {
             ("a", s, Some(json!(20)))
         );
         assert_eq!(values["any"], 70);
+        m.queued_wallpaper = Some("c".into());
         m.dispatch_wallpaper_selection();
         assert!(jobs.try_recv().is_err());
         events
@@ -4547,7 +4863,7 @@ mod manager_tests {
             .unwrap();
         m.events(&ctx);
         m.dispatch_wallpaper_selection();
-        assert!(matches!(jobs.try_recv().unwrap(), Job::SelectPack { id, .. } if id == "b"));
+        assert!(matches!(jobs.try_recv().unwrap(), Job::SelectPack { id, .. } if id == "c"));
         assert!(m.profile.values.is_empty());
     }
 
@@ -4667,6 +4983,158 @@ mod manager_tests {
         assert!(jobs.try_recv().is_err());
         assert_eq!(m.profile_save_error.as_deref(), Some("read failed"));
         assert_eq!(m.profile.values["any"], 70);
+    }
+
+    #[test]
+    fn missing_ack_and_failed_read_keep_the_last_edit_until_explicit_confirmation() {
+        for (disconnected, committed) in [(false, true), (false, false), (true, true)] {
+            let (mut m, events, jobs) = fixture();
+            let ctx = egui::Context::default();
+            m.status = json!({"running": true, "packId": "a"});
+            let selection = m.profile.select("a".into());
+            m.profile.load("a", selection, bundle("a", 20));
+            m.profile.values.insert("any".into(), json!(70));
+            m.changed(&ctx, vec!["any".into()]);
+            m.write_profile_patch(m.profile.patch());
+            let Job::WritePack { edit, .. } = jobs.try_recv().unwrap() else { panic!() };
+            m.profile.values.insert("any".into(), json!(20));
+            m.changed(&ctx, vec!["any".into()]);
+            m.status["running"] = json!(!disconnected);
+            events.send(Event::PackFailed {
+                id: "a".into(), selection, edit: Some(edit), error: "ack lost".into(),
+            }).unwrap();
+            m.events(&ctx);
+            if !disconnected {
+                let Job::LoadPack { id, selection } = jobs.try_recv().unwrap() else { panic!() };
+                events.send(Event::PackFailed {
+                    id, selection, edit: None, error: "read failed".into(),
+                }).unwrap();
+                m.events(&ctx);
+            }
+            m.flush_settings(&ctx);
+            assert!(m.profile_save_error.is_some() && m.profile.dirty() && m.profile.needs_readback());
+            assert!(m.profile.finish(true).values.is_empty());
+            assert_eq!(m.profile.patch()["any"], 20);
+            assert!(jobs.try_recv().is_err());
+
+            // Explicit retry first reads the revision, never blindly replays 70 or 20.
+            m.status["running"] = json!(true);
+            m.write_profile_patch(m.profile.patch());
+            let Job::LoadPack { id, selection } = jobs.try_recv().unwrap() else { panic!() };
+            let remote = bundle("a", if committed { 70 } else { 20 });
+            events.send(Event::PackLoaded { id, selection, bundle: remote }).unwrap();
+            m.events(&ctx);
+            assert_eq!(m.profile.values["any"], 20);
+            assert!(!m.profile.needs_readback());
+            assert_eq!(m.profile.dirty(), committed);
+            assert_eq!(m.profile_save_error.is_some(), committed);
+            assert!(jobs.try_recv().is_err());
+            if committed {
+                m.write_profile_patch(m.profile.patch());
+                assert!(matches!(jobs.try_recv(), Ok(Job::WritePack { values, revision: Some(r), .. })
+                    if r == 70 && values["any"] == 20));
+            }
+        }
+    }
+
+    #[test]
+    fn a_lost_write_ack_preserves_an_edit_back_to_the_previous_value() {
+        let (mut m, events, jobs) = fixture();
+        let ctx = egui::Context::default();
+        m.status = json!({"running":true,"packId":"a"});
+        let selection = m.profile.select("a".into());
+        m.profile.load("a", selection, bundle("a", 20));
+        m.profile.values.insert("any".into(), json!(70));
+        m.changed(&ctx, vec!["any".into()]);
+        m.write_profile_patch(m.profile.patch());
+        let Job::WritePack { edit, .. } = jobs.try_recv().unwrap() else { panic!() };
+        m.profile.values.insert("any".into(), json!(20));
+        m.changed(&ctx, vec!["any".into()]);
+        m.queued_wallpaper = Some("b".into());
+        events.send(Event::PackFailed {
+            id: "a".into(), selection, edit: Some(edit), error: "ack lost".into(),
+        }).unwrap();
+        m.events(&ctx);
+        let Job::LoadPack { id, selection } = jobs.try_recv().unwrap() else { panic!() };
+        events.send(Event::PackLoaded { id, selection, bundle: bundle("a", 70) }).unwrap();
+        m.events(&ctx);
+        m.dispatch_wallpaper_selection();
+        m.flush_settings(&ctx);
+        assert_eq!(m.profile.values["any"], 20);
+        assert_eq!(m.profile_save_error.as_deref(), Some("ack lost"));
+        assert!(m.queued_wallpaper.is_none() && jobs.try_recv().is_err());
+        m.write_profile_patch(m.profile.patch());
+        assert!(matches!(jobs.try_recv(), Ok(Job::WritePack { values, revision: Some(r), .. })
+            if r == 70 && values["any"] == 20));
+    }
+
+    #[test]
+    fn close_during_delete_waits_for_cleanup_and_retains_any_error() {
+        use egui::{ViewportCommand, ViewportEvent, ViewportId};
+        for failed in [false, true] {
+            let (mut m, events, _jobs) = fixture();
+            let dir = tempfile::tempdir().unwrap();
+            m.root = dir.path().to_owned();
+            let ctx = egui::Context::default();
+            let mut input = egui::RawInput::default();
+            input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+            m.deleting = true;
+            let output = ctx.run(input, |ctx| m.guard_profile_close(ctx));
+            assert!(output.viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::CancelClose));
+            events.send(Event::PackDeleted {
+                id: "photo".into(),
+                result: Ok(()),
+                background_error: failed.then(|| "cleanup failed".into()),
+            }).unwrap();
+            let output = ctx.run(Default::default(), |ctx| {
+                m.events(ctx);
+                m.guard_profile_close(ctx);
+            });
+            assert_eq!(output.viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::Close), !failed);
+            assert_eq!(m.error == "cleanup failed", failed);
+        }
+    }
+
+    #[test]
+    fn panel_close_waits_for_the_save_and_keeps_failed_edits_visible() {
+        use egui::{ViewportCommand, ViewportEvent, ViewportId};
+        let ctx = egui::Context::default();
+        let frame = |m: &mut Manager, close: bool| {
+            let mut input = egui::RawInput::default();
+            if close {
+                input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+            }
+            let out = ctx.run(input, |ctx| {
+                m.events(ctx);
+                m.guard_profile_close(ctx);
+            });
+            out.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+        for succeed in [true, false] {
+            let (mut m, events, jobs) = fixture();
+            m.status = json!({"running":true,"packId":"a"});
+            let selection = m.profile.select("a".into());
+            m.profile.load("a", selection, bundle("a", 20));
+            m.profile.values.insert("any".into(), json!(70));
+            m.changed(&ctx, vec!["any".into()]);
+            assert!(frame(&mut m, true).contains(&ViewportCommand::CancelClose));
+            let Job::WritePack { id, selection, edit, .. } = jobs.try_recv().unwrap() else { panic!() };
+            assert!(!frame(&mut m, false).contains(&ViewportCommand::Close));
+            events.send(if succeed {
+                Event::PackSaved { id, selection, edit, bundle: bundle("a", 70) }
+            } else {
+                Event::PackFailed { id, selection, edit: Some(edit), error: "sharing violation".into() }
+            }).unwrap();
+            assert_eq!(frame(&mut m, false).contains(&ViewportCommand::Close), succeed);
+            assert_eq!(m.profile.values["any"], 70);
+            assert_eq!(m.profile.dirty(), !succeed);
+            if !succeed {
+                assert_eq!(m.profile_save_error.as_deref(), Some("sharing violation"));
+                assert!(frame(&mut m, true).contains(&ViewportCommand::CancelClose));
+                assert!(matches!(jobs.try_recv(), Ok(Job::LoadPack { .. })));
+            }
+            assert!(jobs.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -5057,6 +5525,46 @@ mod calibration_lock_tests {
     }
 
     #[test]
+    fn startup_lock_recovers_all_preferences_and_theme_edits_merge_with_the_latest_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use self::core::storage::Preferences;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let mut initial = Preferences::default();
+        initial.setup_complete = true;
+        initial.interface.favorite_wallpapers.extend((0..101).map(|n| format!("sample-{n}")));
+        initial.interface.wallpaper_order = vec!["sample-7".into(), "sample-5".into()];
+        initial.interface.panel_width = Some(336.);
+        initial.save(root).unwrap();
+
+        let ctx = egui::Context::default();
+        let (tx, _worker_replies) = core::worker(root.to_owned(), ctx.clone());
+        let (events, rx) = mpsc::channel();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0)
+            .open(root.join("data/app-settings.json")).unwrap();
+        let mut m = Manager::with_channels(root.to_owned(), tx, rx);
+        assert!(m.preference_retry.is_some());
+        drop(lock);
+        events.send(Event::Full {
+            connection_error: None, catalog_error: None, status: json!({"running": false}),
+            packs: vec![], monitors: vec![], devices: vec![], palettes: vec![],
+        }).unwrap();
+        m.events(&ctx);
+        assert!(m.preference_retry.is_none());
+        assert_eq!(m.preferences.interface.favorite_wallpapers.len(), 101);
+        assert_eq!(m.panel_width, 336.);
+        initial.interface.favorite_wallpapers.insert("newer".into());
+        initial.save(root).unwrap();
+        m.remember_interface(InterfaceEdit::Theme(InterfaceTheme::Graphite));
+        m.queue_finish().recv_timeout(Duration::from_secs(6)).unwrap().unwrap();
+        let saved = Preferences::load_checked(root).unwrap();
+        assert_eq!(saved.interface.theme, InterfaceTheme::Graphite);
+        assert_eq!(saved.interface.favorite_wallpapers, initial.interface.favorite_wallpapers);
+        assert_eq!(saved.interface.wallpaper_order, initial.interface.wallpaper_order);
+        assert!(saved.setup_complete);
+    }
+
+    #[test]
     fn favorite_click_is_independent_of_playback_and_survives_reload() {
         let (tx, jobs) = mpsc::channel();
         let (_events, rx) = mpsc::channel();
@@ -5117,10 +5625,8 @@ mod calibration_lock_tests {
             panic!("expected save")
         };
         let temp = tempfile::tempdir().unwrap();
-        let prefs = core::storage::Preferences {
-            interface,
-            ..Default::default()
-        };
+        let mut prefs = core::storage::Preferences::default();
+        interface.apply(&mut prefs.interface);
         prefs.save(temp.path()).unwrap();
         m.preferences = core::storage::Preferences::load_checked(temp.path()).unwrap();
         assert!(m.preferences.interface.favorite_wallpapers.contains("b"));
@@ -5137,11 +5643,35 @@ mod calibration_lock_tests {
         heart(&mut m);
         assert!(m.visible_packs.is_empty());
         assert!(
-            matches!(jobs.try_recv(), Ok(Job::SaveInterface(p)) if p.favorite_wallpapers.is_empty())
+            matches!(jobs.try_recv(), Ok(Job::SaveInterface(InterfaceEdit::Favorite { id, liked: false })) if id == "b")
         );
         assert!(jobs.try_recv().is_err());
         assert_eq!(m.status["packId"], "a");
         assert!(m.queued_wallpaper.is_none());
+    }
+
+    #[test]
+    fn clicking_a_playing_tile_with_missing_settings_retries_just_the_profile() {
+        let (tx, jobs) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        let mut manager = Manager::with_channels(PathBuf::new(), tx, rx);
+        manager.status = json!({"running":true,"packId":"a"});
+        // The inspector repeats the title before the interactive tile.
+        manager.panel_open = false;
+        manager.packs = vec![json!({"id":"a","name":"正在播放的壁纸"})];
+        manager.filter_wallpapers();
+        let ctx = egui::Context::default();
+        ui_style::install_fonts(&ctx);
+        manager.open_profile("a".into(), false);
+        let Job::LoadPack { id, selection } = jobs.try_recv().unwrap() else { panic!() };
+        events.send(Event::PackFailed {
+            id, selection, edit: None, error: "temporary read failure".into(),
+        }).unwrap();
+        manager.events(&ctx);
+        assert!(jobs.try_recv().is_err());
+        click(&ctx, &mut manager, "正在播放的壁纸");
+        assert!(matches!(jobs.try_recv(), Ok(Job::LoadPack { id, .. }) if id == "a"));
+        assert!(jobs.try_recv().is_err() && manager.error.is_empty());
     }
 
     #[test]
@@ -5215,7 +5745,7 @@ mod calibration_lock_tests {
         );
         assert!(matches!(
             jobs.try_recv().unwrap(),
-            Job::SaveInterface(interface) if interface.panel_width == Some(initial + 40.)
+            Job::SaveInterface(InterfaceEdit::Panel { width, .. }) if width == initial + 40.
         ));
     }
 

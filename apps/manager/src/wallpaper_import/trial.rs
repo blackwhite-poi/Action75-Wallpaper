@@ -51,10 +51,10 @@ pub(super) enum Kind {
 
 impl Kind {
     pub(super) fn timeout_seconds(self) -> u32 {
-        // DX12 gets 15 seconds inside the worker, plus staging, device setup,
-        // six validation frames, readback and shutdown in the outer job.
+        // Match playback's 15 s DX12 initialization + conditional 8 s
+        // slow-pipeline grace. Keep 10 s for staging, six frames and teardown.
         match self {
-            Self::Native12 => 25,
+            Self::Native12 => 33,
             Self::Native11 | Self::Other => 8,
         }
     }

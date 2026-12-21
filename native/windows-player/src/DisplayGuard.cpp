@@ -26,7 +26,7 @@ dg::Rect virtualBounds() {
 std::string winError(const char* operation,DWORD code=GetLastError()) {
   return std::string(operation)+" failed (Windows error "+std::to_string(code)+")";
 }
-bool captureOverlayOwner(DWORD pid,std::wstring_view className) noexcept {
+bool exemptWindowOwner(DWORD pid,std::wstring_view className) noexcept {
   // Called only after the cheap class/style/full-desktop geometry checks.
   // No process inventory, input hooks, or periodic window scan is introduced.
   const HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
@@ -34,7 +34,12 @@ bool captureOverlayOwner(DWORD pid,std::wstring_view className) noexcept {
   wchar_t path[32768];DWORD length=static_cast<DWORD>(std::size(path));
   const bool queried=QueryFullProcessImageNameW(process,0,path,&length)!=FALSE;
   CloseHandle(process);
-  return queried && dg::captureOverlayProcess(className,std::wstring_view(path,length));
+  if(!queried) return false;
+  if(className==L"Action75NativeWindow") {
+    const auto* base=wcsrchr(path,L'\\');
+    return _wcsicmp(base ? base+1 : path,L"Action75Native.exe")==0;
+  }
+  return dg::captureOverlayProcess(className,std::wstring_view(path,length));
 }
 bool sameTopology(const dg::Topology& a,const dg::Topology& b) {
   if(a.screens!=b.screens || a.supported!=b.supported || a.targetPresent!=b.targetPresent || a.target!=b.target || a.allowed!=b.allowed || a.virtualBounds!=b.virtualBounds || a.allowedWorkAreas.size()!=b.allowedWorkAreas.size()) return false;
@@ -322,7 +327,9 @@ struct DisplayGuard::Impl {
     traits.topmost=(extendedStyle&WS_EX_TOPMOST)!=0;
     traits.toolWindow=(extendedStyle&WS_EX_TOOLWINDOW)!=0;
     traits.noActivate=(extendedStyle&WS_EX_NOACTIVATE)!=0;
-    if(dg::captureOverlayCandidate(topology,traits,className) && captureOverlayOwner(pid,className)) {
+    // Independent installation roots have separate pipes and player PIDs.
+    if((wcscmp(className,L"Action75NativeWindow")==0 ||
+        dg::captureOverlayCandidate(topology,traits,className)) && exemptWindowOwner(pid,className)) {
       forget();return;
     }
     const auto plan=dg::relocate(topology,traits);

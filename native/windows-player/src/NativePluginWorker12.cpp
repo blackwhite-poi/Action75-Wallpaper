@@ -108,11 +108,49 @@ HRESULT WorkerTarget12::finish(Mailbox *callback) {
   return result == WAIT_TIMEOUT ? DXGI_ERROR_WAIT_TIMEOUT : HRESULT_FROM_WIN32(GetLastError());
 }
 
+// Read the preceding submission after its normal fence, without another
+// GPU wait in moving scenes. Only a final idle frame has no following tick.
+void WorkerTarget12::publishPreview(Mailbox &msg) {
+  if (!previewPending_) return;
+  previewPending_ = false;
+  void *data = nullptr;
+  if (FAILED(preview_->Map(0, nullptr, &data))) return;
+  msg.previewPixels.sample(static_cast<const BYTE *>(data), footprint_.Footprint.RowPitch, width_, height_);
+  const D3D12_RANGE empty{0, 0};
+  preview_->Unmap(0, &empty);
+  msg.previewReady = 1;
+}
+bool WorkerTarget12::copyPreview(ID3D12Resource *target) {
+  if (!preview_) {
+    const auto source = target->GetDesc();
+    UINT64 bytes = 0;
+    device_->GetCopyableFootprints(&source, 0, 1, 0, &footprint_, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device_->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+          D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&preview_)))) return false;
+  }
+  D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
+  dst.pResource = preview_.Get();
+  dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  dst.PlacedFootprint = footprint_;
+  src.pResource = target;
+  src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  commands_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+  return true;
+}
+
 HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *state) {
   if (!chain_ && (msg.waitValue < submitted_ || msg.signalValue <= msg.waitValue || msg.signalValue == UINT64_MAX))
     return E_INVALIDARG;
   tracePhase(msg, WorkerPhase::RenderAcquire);
-  HRESULT hr = finish();
+  HRESULT hr = finish(&msg);
   if (FAILED(hr) || FAILED(hr = allocator_->Reset()) ||
       FAILED(hr = commands_->Reset(allocator_.Get(), nullptr)))
     return hr;
@@ -136,7 +174,21 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
   if (msg.delay < -1)
     return E_FAIL;
   tracePhase(msg, WorkerPhase::RenderSubmit);
-  std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+  msg.previewReady = 0;
+  if (chain_ && msg.previewRequested) {
+    publishPreview(msg);
+    if (msg.previewRequested == 2 || msg.delay != 0) {
+      barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+      barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      commands_->ResourceBarrier(1, &barrier);
+      previewPending_ = copyPreview(target);
+    }
+  } else if (preview_) {
+    previewPending_ = false;
+    preview_.Reset();
+  }
+  barrier.Transition.StateBefore = barrier.Transition.StateAfter;
+  barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
   commands_->ResourceBarrier(1, &barrier);
   // The host may have only enqueued its return signal. Wait on the queue
   // unless finish() already observed that value (including the initial 0).
@@ -151,6 +203,10 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
     return hr;
   submitted_ = signal;
   if (chain_) {
+    if (previewPending_ && msg.delay != 0) {
+      if (FAILED(hr = finish(&msg))) return hr;
+      publishPreview(msg);
+    }
     if (msg.waitForFrame) {
       msg.presentResult = S_OK;
       tracePhase(msg, WorkerPhase::RenderGpuWait);

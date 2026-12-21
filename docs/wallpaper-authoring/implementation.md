@@ -39,6 +39,7 @@
   "version": 1,
   "id": "amber-ripple",
   "name": "琥珀余波",
+  "nameEn": "Amber Ripple",
   "kind": "spriteBurst",
   "background": "background.png",
   "effect": "burst.png",
@@ -61,20 +62,21 @@
     {
       "id": "appearance",
       "label": "外观",
+      "labelEn": "Appearance",
       "controls": [
         {
-          "id": "brightness", "label": "余波亮度", "type": "slider",
-          "default": 1, "min": 0, "max": 2, "step": 0.05, "unit": "×",
+          "id": "brightness", "label": "余波亮度", "labelEn": "Ripple brightness", "type": "slider",
+          "default": 1, "min": 0, "max": 2, "step": 0.05, "unit": "×", "unitEn": "×",
           "surface": "foreground", "binding": {"target": "effectBrightness"}
         },
         {
-          "id": "spread", "label": "余波范围", "type": "slider",
-          "default": 1, "min": 0.5, "max": 2, "step": 0.05, "unit": "×",
+          "id": "spread", "label": "余波范围", "labelEn": "Ripple spread", "type": "slider",
+          "default": 1, "min": 0.5, "max": 2, "step": 0.05, "unit": "×", "unitEn": "×",
           "surface": "foreground", "advanced": true, "binding": {"target": "effectScale"}
         },
         {
-          "id": "backgroundBrightness", "label": "背景亮度", "type": "slider",
-          "default": 1, "min": 0.25, "max": 1.5, "step": 0.05, "unit": "×",
+          "id": "backgroundBrightness", "label": "背景亮度", "labelEn": "Background brightness", "type": "slider",
+          "default": 1, "min": 0.25, "max": 1.5, "step": 0.05, "unit": "×", "unitEn": "×",
           "surface": "background", "binding": {"target": "background.brightness"}
         }
       ]
@@ -129,3 +131,7 @@
 ### 着色器怎样验证
 
 先分清自己沿用的构建方式。`embed_hlsl` 只把 HLSL 源码嵌入程序，实际编译发生在加载场景时。若增加或修改了入口，在 VS 开发者终端用 Windows SDK 的 `fxc.exe` 按实际入口名分别编译，并使用对应的 `vs_5_0`、`ps_5_0` 或 `cs_5_0`。例如可用 `/T cs_5_0 /E StepWave` 检查水面模拟入口。接着运行播放器 `selectPack` 和渲染探针，验证设备资源、常量布局与实际画面。若切换首帧耗时明显，参考「烟火」的构建期编译方式，把着色器的编译成本放到构建阶段。 [CMake 着色器入口](../../native/windows-player/CMakeLists.txt) · [烟火着色器编译器](../../native/windows-player/cmake/CompileFireworksShaders.cpp)
+
+### 低频壁纸的按键唤醒
+
+原生壁纸可在 manifest.json 顶层声明 `"wakeOnKey": true`。按下或松开按键时，播放器可将下一次绘制提前到 60 FPS 上限允许的时刻。空闲时仍按插件要求的间隔刷新。省略该字段或使用 `false` 时保留原有调度。依赖固定时间步进的效果应按实际经过的时间计算动画进度。

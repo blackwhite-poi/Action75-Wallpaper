@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes as c
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,9 +44,56 @@ def file_version(path):
     return f"{ms >> 16}.{ms & 65535}.{ls >> 16}"
 
 
+# Only include build inputs, never user data, compiler output or an entire
+# checkout. Enumerating the source directories also covers newly added files.
+INPUTS = (
+    "apps/manager/src", "apps/manager/assets", "apps/manager/vendor/egui-wgpu",
+    "apps/manager/vendor/epaint",
+    "apps/manager/.cargo", "apps/manager/manager.manifest", "apps/manager/Cargo.toml",
+    "apps/manager/build.rs", "native/windows-player/CMakeLists.txt",
+    "native/windows-player/src", "native/windows-player/include",
+    "native/windows-player/cmake", "native/windows-player/materials",
+    "assets/app.ico", "assets/app.png", "assets/ui/action75-display.otf",
+    "assets/defaults/fm-calibration.json", "tools/build-player.ps1",
+)
+
+
+def source_digest(root):
+    paths = []
+    for entry in INPUTS:
+        source = root / entry
+        files = source.rglob("*") if source.is_dir() else (source,)
+        for file in files:
+            if file.is_file() and not {"target", "__pycache__"}.intersection(file.relative_to(root).parts):
+                paths.append(file.relative_to(root).as_posix())
+    # json.hpp is pinned by tools/build-player.ps1 and may be downloaded on
+    # first build. Use its required digest before download, actual digest after.
+    header = root / "vendor-source/windows-native/nlohmann/json.hpp"
+    header_hash = digest(header) if header.is_file() else "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63"
+    manifest = [(name, digest(root / name)) for name in sorted(paths)]
+    flags = {key: os.environ.get(key) for key in (
+        "ACTION75_UPDATE_REPO", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CL", "_CL_",
+    )}
+    return hashlib.sha256(json.dumps([manifest, header_hash, flags], sort_keys=True).encode()).hexdigest()
+
+
+def claim_build_directory(output, root, qa_id):
+    # Cargo can consider two same-version source copies fresh in the same
+    # target directory, even if the older timestamps refer to different code.
+    owner = output / ".action75-build-owner"
+    identity = hashlib.sha256(json.dumps([os.path.normcase(str(root.resolve())), qa_id]).encode()).hexdigest()
+    try:
+        with owner.open("x", encoding="ascii") as stream:
+            stream.write(identity)
+    except FileExistsError:
+        if owner.read_text(encoding="ascii") != identity:
+            raise ValueError("Choose a separate build directory for each source tree and QA identity")
+
+
 def build_inputs(root, qa_id):
     return {
         "version": version(root),
+        "sourceSha256": source_digest(root),
         "cargoLockSha256": digest(root / "apps/manager/Cargo.lock"),
         "assetInventorySha256": digest(root / "tools/release-assets.json"),
         "updateQaIdentity": qa_id,
@@ -57,7 +105,7 @@ def validate_receipt(root, receipt, qa_id=None):
     build = json.loads(receipt.read_text(encoding="utf-8"))
     expected = build_inputs(root, build["updateQaIdentity"])
     if any(build.get(key) != value for key, value in expected.items()):
-        raise ValueError("Build receipt does not match the version, dependency lock or asset inventory")
+        raise ValueError("Build receipt does not match the source, compiler options, version, dependency lock or asset inventory")
     if build["updateQaIdentity"] is not None and build["updateQaIdentity"] != qa_id:
         raise ValueError("A test update build can only be packaged for its own QA identity")
     binaries = {relative: receipt.parent / path for relative, path in OUTPUTS.items()}
@@ -79,10 +127,12 @@ def build_release(output, *, root=ROOT, qa_id=None, update_feed=None, cargo=None
     root = root.resolve()
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    claim_build_directory(output, root, qa_id)
     receipt = output / "build.json"
     receipt.unlink(missing_ok=True)
     inputs = build_inputs(root, qa_id)
     env = dict(os.environ)
+    env["ACTION75_SOURCE_DIGEST"] = inputs["sourceSha256"]
     command = [cargo or cargo_executable(), "build", "--release", "--locked", "--target-dir", output / "cargo"]
     if qa_id is not None:
         command.extend(("--features", "update-qa"))

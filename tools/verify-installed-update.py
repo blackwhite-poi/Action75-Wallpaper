@@ -24,7 +24,10 @@ from zipfile import ZipFile
 import psutil
 import win32ts
 from release_build import OUTPUTS, build_release, file_version as version, validate_receipt
-from release_payload import ROOT, MANAGER, PLAYER, GAME_INPUT, DEFAULT_COMPILER, build_installer, release_asset, release_files, version as project_version
+from release_payload import (
+    ROOT, MANAGER, PLAYER, GAME_INPUT, DEFAULT_COMPILER, build_installer,
+    external_wallpaper_assets, release_asset, release_files, version as project_version,
+)
 from release_qa_binaries import snapshot, verify_binaries, verify_input_status
 from release_qa_gui import (
     W, checked, client_rect, installer_on_desktop, manager_session, per_monitor_coordinates, post,
@@ -56,6 +59,21 @@ def read(path):return json.loads(path.read_bytes())
 def write(path,obj):path.write_text(json.dumps(obj,indent=2,ensure_ascii=False),encoding="utf-8")
 def require(condition,message):
     if not condition:raise RuntimeError(str(message))
+
+
+def snapshot_wallpapers(destination, wallpapers):
+    # The licensed stillwater replaces public files at identical paths. A path
+    # difference against the public archive would copy only its license.
+    library = destination / "wallpapers-native"
+    for relative in release_files(wallpapers=wallpapers):
+        if relative.parts[0] != "wallpapers-native":
+            continue
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(release_asset(ROOT, relative, wallpapers), target)
+    return library
+
+
 def prepare(work, cargo, previous, current, wallpapers=None):
     work.mkdir(parents=True)
     token = uuid.uuid4().hex
@@ -69,14 +87,19 @@ def prepare(work, cargo, previous, current, wallpapers=None):
         with ZipFile(source_zip) as archive:
             archive.extractall(scratch)
         source = Path(scratch) / f"ACTION75-{project_version()}"
-        external = set(release_files(wallpapers=wallpapers)) - set(release_files(include_external=False, wallpapers=wallpapers))
-        pinned_runtime = Path("vendor-source/windows-native/EffekseerForCpp1.80.8.zip")
-        if (ROOT / pinned_runtime).is_file():
-            external.add(pinned_runtime)
-        for relative in external:
+        # Freeze the same reviewed payload for both builds. Keep the licensed
+        # edition out of the public source tree and the source archive.
+        library = snapshot_wallpapers(Path(scratch) / "payload", wallpapers)
+        # Restore only the public build's missing native resources (e.g. paintball).
+        for relative in external_wallpaper_assets(source):
             target = source / relative
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(release_asset(ROOT, relative, wallpapers), target)
+            shutil.copy2(library.parent / relative, target)
+        pinned_runtime = Path("vendor-source/windows-native/EffekseerForCpp1.80.8.zip")
+        if (ROOT / pinned_runtime).is_file():
+            target = source / pinned_runtime
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / pinned_runtime, target)
         for ver in (previous, current):
             for name in ("Cargo.toml", "Cargo.lock"):
                 path = Path("apps/manager") / name
@@ -88,7 +111,8 @@ def prepare(work, cargo, previous, current, wallpapers=None):
             receipt = build_release(work / f"build-{ver}", root=source, qa_id=token,
                                     update_feed=replay, cargo=cargo)
             build, _ = validate_receipt(source, receipt, token)
-            package = build_installer(DEFAULT_COMPILER, receipt, work, root=source, qa_id=token)
+            package = build_installer(DEFAULT_COMPILER, receipt, work, root=source, qa_id=token,
+                                      wallpapers=library)
             require(version(package) == ver, "Installer PE version mismatch")
             builds[ver] = dict(installer=package.name, installerSha256=qa.digest(package),
                                sha256=build["sha256"])

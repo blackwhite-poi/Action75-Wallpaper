@@ -74,9 +74,15 @@ fn request_panel_exit(endpoint: &str) -> Result<(), String> {
 fn wait_for_exit(paths: &[PathBuf], deadline: Instant) -> Result<(), String> {
     let paths: Vec<_> = paths
         .iter()
-        .map(|path| path.canonicalize().map_err(|error| error.to_string()))
+        .filter_map(|path| match path.canonicalize() {
+            Ok(path) => Some(Ok(path)),
+            // A partially removed installation may already lack its player.
+            // Never treat an inaccessible executable as an absent one.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error.to_string())),
+        })
         .collect::<Result<_, _>>()?;
-    while session_running(&paths)? {
+    while !paths.is_empty() && session_running(&paths)? {
         if Instant::now() >= deadline {
             return Err("当前安装目录的程序未及时退出".into());
         }
@@ -148,6 +154,15 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_player_does_not_block_uninstall_of_a_partially_removed_installation() {
+        let scratch = tempfile::tempdir().unwrap();
+        let missing = scratch.path().join("removed/Action75Native.exe");
+        let manager = scratch.path().join("Action75Manager.exe");
+        std::fs::write(&manager, b"fixture").unwrap();
+        wait_for_exit(&[manager, missing], Instant::now()).unwrap();
+    }
+
+    #[test]
     fn uninstall_waits_for_the_same_executable_launched_with_different_case() {
         struct TestChild(Child);
         impl Drop for TestChild {
@@ -172,5 +187,8 @@ mod tests {
                 .unwrap(),
         );
         assert!(session_running(&[executable.canonicalize().unwrap()]).unwrap());
+        let missing = scratch.path().join("removed/Action75Native.exe");
+        let error = wait_for_exit(&[missing, executable], Instant::now()).unwrap_err();
+        assert!(error.contains("未及时退出"), "{error}");
     }
 }

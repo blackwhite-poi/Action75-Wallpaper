@@ -1,0 +1,49 @@
+﻿Action75 互动壁纸个人使用许可 1.0
+
+适用作品　仅限随附本许可的以下 32 款壁纸成品
+
+等距脉冲（ar-island）
+繁花叶语（botanical-gale）
+荧管合奏（cm-pipes）
+键球跳跳（cm-pop）
+弹网上的键（cm-trampoline）
+掸雪（cw-snow）
+荧光捕网（el-warp）
+微风灯穗（gd-reeds）
+夜行爪印（hn-paw）
+气泡（im-inflate）
+回弹光球（im-rebound）
+合焦（kb-finder）
+翻牌习作（kb-folding-signs）
+末班车（kb-last-train）
+透镜列阵（kb-lenticular）
+跳火（kb-live-wire）
+倍频器（kb-octave）
+磁极迁移（kb-pole-shift）
+阈环（kg-eclipse）
+坐标航行（mx-crosshair）
+千层镜井（pr-mirror-well）
+银叶转镜（pr-venetian）
+柑橘网版（pt-citrus）
+果冻熔迹（rb-pixel-trail）
+星芒沿边（rb-star-border）
+离键碎砂（sb-crumbles）
+星点合奏（sp-particles）
+枝状放电（ss-fork）
+水波（stillwater）
+磁环沙（sw-ferro）
+弹性丝网（sw-springnet）
+磷光指令窗（te-faulty-terminal）
+
+以上 32 款壁纸以闭源成品形式提供。个人用户可以免费安装、运行、调整参数，用于个人非商业用途，并可分享非商业效果展示及官方下载链接。
+
+除法律另有规定外，未经权利人事先书面授权，不得将作品或其中的素材用于商业用途，包括店铺商品展示、广告、带货、收费销售、商业赠送、硬件预装及捆绑分发。授权仅限书面约定的主体、产品、用途、期限和渠道，不得擅自转授权。
+
+未经许可不得重新上传或分发壁纸包、提取素材另行发布、改名或修改后再发布。本许可不授予壁纸源码或工程文件。其他权利由相应权利人保留。
+
+商用授权可通过项目主页联系维护者，取得书面授权后方可使用。
+https://github.com/blackwhite-poi/Action75-Wallpaper
+
+本许可仅适用于上述 32 款作品，不限制 Action75 Wallpaper 程序代码的 Apache-2.0 授权或第三方组件的原有许可。
+
+本许可不改变已发布版本及已有代码、素材的原有许可。《水波》（stillwater）仅限随附本许可的新版成品，同一标识下的旧版壁纸及已公开的示例代码仍按各自原有许可使用。

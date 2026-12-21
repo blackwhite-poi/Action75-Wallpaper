@@ -2,6 +2,7 @@
   "version": 1,
   "id": "night-platform-runner",
   "name": "夜站拾光",
+  "nameEn": "Night Platform Runner",
   "kind": "native",
   "abi": 2,
   "renderer": "d3d12",

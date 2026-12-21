@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const GITHUB: &str =
@@ -57,6 +57,8 @@ impl Source {
 pub struct Entry {
     pub id: String,
     name: String,
+    #[serde(default, rename = "nameEn")]
+    name_en: Value,
     preview: String,
     download: String,
     size: u64,
@@ -222,7 +224,9 @@ pub struct Package {
 impl Package {
     pub fn download(&self, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
         check_download(cancel)?;
-        let client = client(Duration::from_secs(90))?;
+        // Bound each blocking read so cancellation and mirror fallback
+        // do not have to wait 90 seconds on a stalled socket.
+        let client = client(Duration::from_secs(8))?;
         self.download_from(&client, self.source, path, cancel)
             .or_else(|primary| {
                 check_download(cancel)?;
@@ -254,7 +258,12 @@ impl Package {
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         let mut response = response.take(self.entry.size + 1);
-        let mut file = File::create(path).map_err(|_| "无法创建临时壁纸文件")?;
+        // Do not expose a partial ZIP between attempts or truncate an existing
+        // file on a failed download. Persist only after the final cancellation
+        // check and verification of both length and digest.
+        check_download(cancel)?;
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("壁纸文件目录无效")?)
+            .map_err(|_| "无法创建临时壁纸文件")?;
         let mut digest = Sha256::new();
         let mut size = 0;
         let mut buffer = [0; 64 * 1024];
@@ -278,7 +287,10 @@ impl Package {
         {
             return Err(format!("{} 壁纸包校验失败", source.name()));
         }
-        file.flush().map_err(|_| "无法保存临时壁纸文件".into())
+        file.flush().map_err(|_| "无法保存临时壁纸文件")?;
+        check_download(cancel)?;
+        file.persist(path).map_err(|_| "无法保存临时壁纸文件")?;
+        Ok(())
     }
 }
 
@@ -290,6 +302,7 @@ fn check_download(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 enum Message {
+    Cached(Vec<Entry>),
     Catalog(Vec<Entry>, Option<Source>),
     Cover(String, egui::ColorImage),
     Failed(String),
@@ -299,122 +312,181 @@ fn load(
     cache: PathBuf,
     sources: &[Source],
     cancelled: &AtomicBool,
-    publish: impl Fn(Message) -> bool,
+    publish: impl Fn(Message) -> bool + Sync,
 ) -> Result<(), String> {
-    let client = client(Duration::from_secs(7))?;
-    let allow_write = !action75_manager::game_compat::is_elevated().unwrap_or(true);
     let catalog_path = cache.join("catalog.json");
-    let mut catalog = None;
-    for &source in sources {
-        if cancelled.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let url = format!("{}/catalog.json", source.base());
-        if let Ok(bytes) =
-            get(&client, source, &url).and_then(|response| read_bounded(response, CATALOG_LIMIT))
-            && let Ok(entries) = parse(&bytes)
-        {
+    let cached = File::open(&catalog_path)
+        .ok()
+        .and_then(|f| read_bounded(f, CATALOG_LIMIT).ok())
+        .and_then(|bytes| parse(&bytes).ok());
+    let mut covers = Covers::new(&cache, cancelled);
+    // Show the last usable catalog and every local cover before doing any
+    // network I/O, including the initial request on a cold start.
+    if let Some(entries) = &cached
+        && (!publish(Message::Cached(entries.clone())) || !covers.local(entries, &publish))
+    {
+        return Ok(());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if !sources.is_empty() && let Ok(client) = client(Duration::from_secs(7)) {
+        let allow_write = !action75_manager::game_compat::is_elevated().unwrap_or(true);
+        for &source in sources {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
-            if allow_write {
-                cache_file(&catalog_path, &bytes, cancelled);
+            let url = format!("{}/catalog.json", source.base());
+            if let Ok(bytes) =
+                get(&client, source, &url).and_then(|response| read_bounded(response, CATALOG_LIMIT))
+                && let Ok(entries) = parse(&bytes)
+            {
+                if cancelled.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if allow_write {
+                    cache_file(&catalog_path, &bytes, cancelled);
+                }
+                if publish(Message::Catalog(entries.clone(), Some(source)))
+                    && covers.local(&entries, &publish)
+                {
+                    covers.refresh(&entries, &client, source, allow_write, &publish);
+                }
+                return Ok(());
             }
-            catalog = Some((entries, Some(source)));
-            break;
         }
     }
-    let (entries, source) = match catalog {
-        Some(online) => online,
-        None => {
-            let file = File::open(catalog_path).map_err(|_| "无法连接 GitHub 或 Gitee")?;
-            let entries = parse(&read_bounded(file, CATALOG_LIMIT)?)?;
-            (entries, None)
-        }
-    };
-    if !publish(Message::Catalog(entries.clone(), source)) {
-        return Ok(());
+    if let Some(entries) = cached {
+        publish(Message::Catalog(entries, None));
+        Ok(())
+    } else {
+        Err("无法连接 Gitee 或 GitHub".into())
     }
-    Covers {
-        cache,
-        client,
-        source,
-        allow_write,
-        cancelled,
+}
+
+// Store the revision and the cover together in a single atomic replacement.
+// Old raw cache files are still usable offline, but refreshed once online.
+const COVER_HEADER: &[u8] = b"A75-cover-v1\0";
+const COVER_WORKERS: usize = 3;
+
+fn cover_revision(entry: &Entry) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(entry.sha256.as_bytes());
+    hash.update(entry.preview.as_bytes());
+    hash.finalize().into()
+}
+
+fn cached_cover(path: &Path) -> Option<(Option<[u8; 32]>, egui::ColorImage)> {
+    let bytes = read_bounded(File::open(path).ok()?, COVER_LIMIT + COVER_HEADER.len() as u64 + 32).ok()?;
+    if let Some(body) = bytes.strip_prefix(COVER_HEADER) {
+        let (revision, image) = body.split_at_checked(32)?;
+        Some((Some(revision.try_into().ok()?), decode_cover(image).ok()?))
+    } else {
+        Some((None, decode_cover(&bytes).ok()?))
     }
-    .load(entries, false, publish);
-    Ok(())
+}
+
+fn cover_bytes(entry: &Entry, bytes: &[u8]) -> Vec<u8> {
+    [COVER_HEADER, &cover_revision(entry), bytes].concat()
 }
 
 struct Covers<'a> {
-    cache: PathBuf,
-    client: Client,
-    source: Option<Source>,
-    allow_write: bool,
+    cache: &'a Path,
     cancelled: &'a AtomicBool,
+    displayed: HashMap<String, Option<[u8; 32]>>,
 }
 
-impl Covers<'_> {
-    fn load(self, entries: Vec<Entry>, prefer_cache: bool, publish: impl Fn(Message) -> bool) {
-        let Self {
-            cache,
-            client,
-            source,
-            allow_write,
-            cancelled,
-        } = self;
+impl<'a> Covers<'a> {
+    fn new(cache: &'a Path, cancelled: &'a AtomicBool) -> Self {
+        Self { cache, cancelled, displayed: HashMap::new() }
+    }
+
+    fn path(&self, entry: &Entry) -> PathBuf {
+        self.cache.join(format!("wallpaper-{}.cover", entry.id))
+    }
+
+    fn local(&mut self, entries: &[Entry], publish: &impl Fn(Message) -> bool) -> bool {
         for entry in entries {
-            if cancelled.load(Ordering::Acquire) {
-                break;
+            if self.cancelled.load(Ordering::Acquire) {
+                return false;
             }
-            let path = cache.join(format!("wallpaper-{}.cover", entry.id));
-            let local = || {
-                File::open(&path)
-                    .ok()
-                    .and_then(|file| read_bounded(file, COVER_LIMIT).ok())
-                    .and_then(|bytes| decode_cover(&bytes).ok())
-            };
-            let remote = || {
-                source.and_then(|preferred| {
-                    [preferred, preferred.fallback()]
-                        .into_iter()
-                        .find_map(|mirror| {
-                            if cancelled.load(Ordering::Acquire) {
-                                return None;
-                            }
-                            let url = cover_url(mirror, &entry.preview).ok()?;
-                            let bytes =
-                                read_bounded(get(&client, mirror, url.as_str()).ok()?, COVER_LIMIT)
-                                    .ok()?;
-                            if cancelled.load(Ordering::Acquire) {
-                                return None;
-                            }
-                            let cover = decode_cover(&bytes).ok()?;
-                            if allow_write {
-                                cache_file(&path, &bytes, cancelled);
-                            }
-                            Some(cover)
-                        })
-                })
-            };
-            let cover = if prefer_cache {
-                local().or_else(remote)
-            } else {
-                remote().or_else(|| {
-                    if cancelled.load(Ordering::Acquire) {
-                        None
-                    } else {
-                        local()
-                    }
-                })
-            };
-            if let Some(cover) = cover
-                && !publish(Message::Cover(entry.id, cover))
+            if !self.displayed.contains_key(&entry.id)
+                && let Some((revision, image)) = cached_cover(&self.path(entry))
             {
+                if !publish(Message::Cover(entry.id.clone(), image)) {
+                    return false;
+                }
+                self.displayed.insert(entry.id.clone(), revision);
+            }
+        }
+        true
+    }
+
+    fn pending<'b>(&self, entries: &'b [Entry]) -> Vec<&'b Entry> {
+        entries.iter().filter(|entry| {
+            self.displayed.get(&entry.id).copied().flatten() != Some(cover_revision(entry))
+        }).collect()
+    }
+
+    fn refresh(
+        &self,
+        entries: &[Entry],
+        client: &Client,
+        source: Source,
+        allow_write: bool,
+        publish: &(impl Fn(Message) -> bool + Sync),
+    ) {
+        load_pending(&self.pending(entries), self.cancelled, |entry| {
+            for mirror in [source, source.fallback()] {
+                if self.cancelled.load(Ordering::Acquire) {
+                    return false;
+                }
+                let Ok(url) = cover_url(mirror, &entry.preview) else { continue };
+                let Ok(bytes) = get(client, mirror, url.as_str())
+                    .and_then(|response| read_bounded(response, COVER_LIMIT))
+                else { continue };
+                if self.cancelled.load(Ordering::Acquire) {
+                    return false;
+                }
+                let Ok(cover) = decode_cover(&bytes) else { continue };
+                if allow_write {
+                    cache_file(&self.path(entry), &cover_bytes(entry, &bytes), self.cancelled);
+                }
+                return !self.cancelled.load(Ordering::Acquire)
+                    && publish(Message::Cover(entry.id.clone(), cover));
+            }
+            true
+        });
+    }
+}
+
+// The existing catalog thread is one of the workers. Each worker takes the
+// next item in display order; the receiver supplies backpressure on upload.
+fn load_pending(
+    entries: &[&Entry],
+    cancelled: &AtomicBool,
+    load: impl Fn(&Entry) -> bool + Sync,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        while !cancelled.load(Ordering::Acquire) {
+            let Some(entry) = entries.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+            if !load(entry) {
+                cancelled.store(true, Ordering::Release);
                 break;
             }
         }
-    }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..COVER_WORKERS.min(entries.len()) {
+            // If a helper cannot start, keep serving the queue on this thread.
+            let _ = std::thread::Builder::new().name("online-cover".into()).spawn_scoped(scope, &run);
+        }
+        run();
+    });
 }
 
 // Each view owns its own receiver. Dropping it also unblocks a producer
@@ -436,6 +508,7 @@ pub struct OnlineWallpapers {
     entries: Vec<Entry>,
     textures: HashMap<String, egui::TextureHandle>,
     source: Option<Source>,
+    loaded_at: Option<Instant>,
     error: Option<String>,
     worker: Option<CatalogWorker>,
 }
@@ -458,8 +531,20 @@ impl OnlineWallpapers {
     pub fn open(&mut self, root: &Path, ctx: &egui::Context) {
         self.visible = true;
         if self.worker.is_none() {
-            self.start(root, ctx, !self.entries.is_empty());
+            self.start(root, ctx, self.reuse_catalog());
         }
+    }
+
+    fn reuse_catalog(&self) -> bool {
+        // A cache hit during an outage must not pin this view offline for
+        // the entire process lifetime. Reopening after a short interval
+        // retries the catalog; explicit refresh always skips the cache.
+        let ttl = if self.source.is_some() {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(30)
+        };
+        !self.entries.is_empty() && self.loaded_at.is_some_and(|t| t.elapsed() < ttl)
     }
 
     fn start(&mut self, root: &Path, ctx: &egui::Context, reopen: bool) {
@@ -479,20 +564,18 @@ impl OnlineWallpapers {
                     ok
                 };
                 let result = if let Some((entries, source)) = cached {
-                    client(Duration::from_secs(7)).map(|client| {
-                        let allow_write =
-                            !action75_manager::game_compat::is_elevated().unwrap_or(true);
-                        Covers {
-                            cache,
-                            client,
-                            source,
-                            allow_write,
-                            cancelled: &stop,
-                        }
-                        .load(entries, true, &publish);
-                    })
+                    let mut covers = Covers::new(&cache, &stop);
+                    if covers.local(&entries, &publish)
+                        && let Some(source) = source
+                        && !covers.pending(&entries).is_empty()
+                        && let Ok(client) = client(Duration::from_secs(7))
+                    {
+                        let allow_write = !action75_manager::game_compat::is_elevated().unwrap_or(true);
+                        covers.refresh(&entries, &client, source, allow_write, &publish);
+                    }
+                    Ok(())
                 } else {
-                    load(cache, &[Source::GitHub, Source::Gitee], &stop, &publish)
+                    load(cache, &[Source::Gitee, Source::GitHub], &stop, &publish)
                 };
                 if let Err(error) = result {
                     publish(Message::Failed(error));
@@ -510,9 +593,15 @@ impl OnlineWallpapers {
         // Keep a warm-cache burst from uploading the entire catalog in a frame.
         for _ in 0..4 {
             match worker.receive.try_recv() {
+                Ok(Message::Cached(entries)) => {
+                    self.entries = entries;
+                    self.source = None;
+                    self.loaded_at = None;
+                }
                 Ok(Message::Catalog(entries, source)) => {
                     self.entries = entries;
                     self.source = source;
+                    self.loaded_at = Some(Instant::now());
                     self.textures
                         .retain(|id, _| self.entries.iter().any(|entry| entry.id == *id));
                 }
@@ -539,7 +628,7 @@ impl OnlineWallpapers {
         Package {
             id: entry.id.clone(),
             entry: entry.clone(),
-            source: self.source.unwrap_or(Source::GitHub),
+            source: self.source.unwrap_or(Source::Gitee),
         }
     }
 
@@ -575,6 +664,8 @@ impl OnlineWallpapers {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             } else if let Some(source) = self.source {
                 ui.weak(format!("{} 款 · {}", self.entries.len(), source.name()));
+            } else if !self.entries.is_empty() && self.worker.is_some() && self.loaded_at.is_none() {
+                ui.weak("显示缓存，正在检查更新…");
             } else if !self.entries.is_empty() {
                 ui.weak("离线，显示上次加载的壁纸");
             } else {
@@ -603,8 +694,11 @@ impl OnlineWallpapers {
                                     .rect_filled(rect, 3., cell.visuals().faint_bg_color);
                             }
                             cell.horizontal(|ui| {
-                                ui.add(egui::Label::new(&entry.name).truncate())
-                                    .on_hover_text(&entry.name);
+                                let name = entry.name_en.as_str().map(str::trim)
+                                    .filter(|s| action75_manager::i18n::english() && !s.is_empty())
+                                    .unwrap_or(&entry.name);
+                                ui.add(egui::Label::new(name).truncate())
+                                    .on_hover_text(name);
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -704,11 +798,15 @@ mod tests {
         let save =
             |reader: &mut dyn Read| package.save_verified(reader, package.source, &path, &cancel);
         assert_eq!(save(&mut CancelOnRead(&cancel)).unwrap_err(), "已取消下载");
-        assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+        assert!(!path.exists());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        fs::write(&path, b"existing").unwrap();
         cancel.store(false, Ordering::Release);
         assert!(save(&mut Cursor::new(&body[..400])).is_err());
         assert!(save(&mut Cursor::new(vec![0; body.len()])).is_err());
         assert!(save(&mut Cursor::new(vec![0; body.len() + 1])).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         save(&mut Cursor::new(&body)).unwrap();
         assert_eq!(fs::read(path).unwrap(), body);
     }
@@ -752,6 +850,7 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), png);
         let mut view = OnlineWallpapers {
             entries: vec![serde_json::from_value(entry()).unwrap()],
+            loaded_at: Some(Instant::now()),
             ..Default::default()
         };
         let ctx = egui::Context::default();
@@ -771,6 +870,93 @@ mod tests {
     }
 
     #[test]
+    fn offline_and_online_catalogs_expire_on_reopen() {
+        let (send, receive) = mpsc::sync_channel(1);
+        let mut view = OnlineWallpapers {
+            worker: Some(CatalogWorker {
+                receive,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            }),
+            ..Default::default()
+        };
+        send.send(Message::Catalog(
+            vec![serde_json::from_value(entry()).unwrap()],
+            None,
+        ))
+        .unwrap();
+        view.poll(&egui::Context::default());
+        view.close();
+        assert!(view.reuse_catalog());
+        view.loaded_at = Some(Instant::now() - Duration::from_secs(35));
+        assert!(!view.reuse_catalog());
+        view.source = Some(Source::Gitee);
+        assert!(view.reuse_catalog());
+        view.loaded_at = Some(Instant::now() - Duration::from_secs(301));
+        assert!(!view.reuse_catalog());
+    }
+
+    #[test]
+    fn local_covers_publish_first_and_only_stale_or_missing_entries_need_mirrors() {
+        let cache = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let mut covers = Covers::new(cache.path(), &stop);
+        let entries: Vec<Entry> = (0..19).map(|n| {
+            let mut item: Entry = serde_json::from_value(entry()).unwrap();
+            item.id = format!("card-{n}");
+            item
+        }).collect();
+        let png = include_bytes!("../../../assets/app.png");
+        let mut latest = entries.clone();
+        for item in &entries[..17] {
+            cache_file(&covers.path(item), &cover_bytes(item, png), &stop);
+        }
+        // A previous-release cache file without a revision remains displayable.
+        cache_file(&covers.path(&entries[17]), png, &stop);
+        latest[1].sha256 = "ab".repeat(32);
+        latest[3].preview = "previews/new.png".into();
+        let (tx, rx) = mpsc::channel();
+        assert!(covers.local(&entries, &|msg| tx.send(msg).is_ok()));
+        assert!(covers.local(&latest, &|msg| tx.send(msg).is_ok()));
+        assert_eq!(rx.try_iter().count(), 18, "cached covers should only be decoded once");
+        let pending = covers.pending(&latest);
+        let ids: Vec<_> = pending.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["card-1", "card-3", "card-17", "card-18"]);
+        let pkg = OnlineWallpapers::default().package(&entries[0]);
+        assert!(matches!(pkg.source, Source::Gitee));
+    }
+
+    #[test]
+    fn a_slow_first_cover_does_not_block_others_and_cancel_prevents_queued_requests() {
+        use std::sync::{Mutex, atomic::AtomicUsize};
+        let mut entries = vec![serde_json::from_value::<Entry>(entry()).unwrap(); 19];
+        for (index, item) in entries.iter_mut().enumerate() {
+            item.id = index.to_string();
+        }
+        let queue: Vec<_> = entries.iter().collect();
+        let cancel = AtomicBool::new(false);
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let (tx, rx) = mpsc::channel();
+        let wake = Mutex::new(rx);
+        load_pending(&queue, &cancel, |item| {
+            peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            calls.fetch_add(1, Ordering::SeqCst);
+            if item.id == "0" {
+                wake.lock().unwrap().recv_timeout(Duration::from_secs(2)).unwrap();
+            } else {
+                cancel.store(true, Ordering::Release);
+                tx.send(()).unwrap();
+            }
+            active.fetch_sub(1, Ordering::SeqCst);
+            true
+        });
+        assert!((2..=COVER_WORKERS).contains(&calls.load(Ordering::SeqCst)));
+        assert!(peak.load(Ordering::SeqCst) <= COVER_WORKERS);
+        load_pending(&queue, &cancel, |_| panic!("cancelled queue resumed"));
+    }
+
+    #[test]
     fn offline_load_returns_the_last_valid_catalog() {
         let cache = tempfile::tempdir().unwrap();
         cache_file(
@@ -786,6 +972,7 @@ mod tests {
             |item| tx.send(item).is_ok(),
         )
         .unwrap();
+        assert!(matches!(rx.recv().unwrap(), Message::Cached(_)));
         let Message::Catalog(entries, source) = rx.recv().unwrap() else {
             panic!("missing cached catalog")
         };

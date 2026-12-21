@@ -1,3 +1,4 @@
+pub mod i18n;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
@@ -11,6 +12,7 @@ use std::{
 };
 
 mod branding;
+pub mod background_binding;
 pub use branding::APP_NAME;
 pub mod calibration_fit;
 pub mod game_compat;
@@ -28,7 +30,7 @@ pub mod thumbnail;
 pub mod update_install;
 pub mod wallpaper_import;
 mod wallpaper_library;
-pub use player_control::command;
+pub use player_control::{command, describe_worker_failure};
 use player_control::command_timeout;
 
 pub const SETUP_PLAYER_TIMEOUT: &str = "播放器未及时响应，请点「重新连接」后重试。";
@@ -282,7 +284,7 @@ pub enum Job {
         revision: Option<Value>,
     },
     Migrate(storage::Preferences),
-    SaveInterface(storage::InterfacePreferences),
+    SaveInterface(storage::InterfaceEdit),
     Startup(startup::StartupAction),
     DetectGraphicsAdapters,
     SaveGpuPreference(storage::GpuPreference),
@@ -332,6 +334,7 @@ pub enum Event {
     PackDeleted {
         id: String,
         result: Result<(), String>,
+        background_error: Option<String>,
     },
     Previewed {
         id: String,
@@ -358,6 +361,11 @@ pub enum Event {
         palettes: Vec<Value>,
     },
     Status(Value),
+    SelectionObserved {
+        id: String,
+        selection: u64,
+        status: Value,
+    },
     PackSelected {
         id: String,
         selection: u64,
@@ -404,6 +412,35 @@ pub enum Event {
     MigrationFinished(Result<(), String>),
     Error(String),
 }
+// Finish the binding update before posting the event. The window may already
+// be closing and waiting for FlushAndQuit, with no further UI events handled.
+fn delete_result(root: &Path, id: String, result: Result<(), String>) -> Event {
+    let background_error = if result.is_ok() {
+        background_binding::clear_if_selected(root, &id)
+            .err()
+            .map(|e| format!("壁纸已删除，清理背景配置失败，{e}"))
+    } else {
+        None
+    };
+    if let Some(error) = &background_error {
+        storage::log(root, "WARN", error);
+    }
+    Event::PackDeleted { id, result, background_error }
+}
+
+#[test]
+fn deleting_selected_background_does_not_need_a_live_window() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    background_binding::set(root, "movie").unwrap();
+    drop(delete_result(root, "movie".into(), Err("busy".into())));
+    assert_eq!(background_binding::read(root).unwrap(), "movie");
+    drop(delete_result(root, "other".into(), Ok(())));
+    assert_eq!(background_binding::read(root).unwrap(), "movie");
+    drop(delete_result(root, "movie".into(), Ok(())));
+    assert_eq!(background_binding::read(root).unwrap(), "");
+}
+
 pub fn worker(
     root: PathBuf,
     repaint: eframe::egui::Context,
@@ -413,14 +450,11 @@ pub fn worker(
     thread::spawn(move || {
         let mut preview = PackPreview::default();
         let mut catalog = None::<mpsc::Receiver<LoadedCatalog>>;
-        let mut selection_task = None::<(
-            String,
-            u64,
-            mpsc::Receiver<Result<(Value, pack_model::Bundle), player_control::SelectionFailure>>,
-        )>;
+        let selections = player_control::SelectionQueue::new(root.clone());
+        let mut selection_task = None::<(String, u64, player_control::SelectionTask)>;
         loop {
             if let Some((id, selection, task)) = &selection_task {
-                let result = match task.try_recv() {
+                let result = match task.result.try_recv() {
                     Ok(result) => Some(result),
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => Some(Err("壁纸加载任务已退出".to_owned().into())),
@@ -436,7 +470,9 @@ pub fn worker(
                         }
                         Err(failure) => {
                             if let Some(status) = failure.observed {
-                                let _ = reply.send(Event::Status(status));
+                                let _ = reply.send(Event::SelectionObserved {
+                                    id: id.clone(), selection, status,
+                                });
                             }
                             storage::log(&root, "WARN", &format!("壁纸 {id} 加载失败，{}", failure.error));
                             Event::PackFailed {
@@ -483,6 +519,9 @@ pub fn worker(
             }
             let event = match job {
                 Job::FlushAndQuit { write, done } => {
+                    if let Some((_, _, task)) = &selection_task {
+                        task.finish_dispatch();
+                    }
                     let result = preview
                         .finish(&root, write)
                         .inspect_err(|error| storage::log(&root, "ERROR", error));
@@ -507,7 +546,7 @@ pub fn worker(
                     if result.is_ok() {
                         preview.settled(&id);
                     }
-                    Ok(Event::PackDeleted { id, result })
+                    Ok(delete_result(&root, id, result))
                 }
                 Job::Quit => break,
                 Job::Status => Ok(match command(&root, json!({"action":"status"})) {
@@ -537,19 +576,12 @@ pub fn worker(
                     Err(error) => Event::SettingsFailed { generation, error },
                 }),
                 Job::SelectPack { id, selection } => {
-                    if selection_task.is_some() {
-                        Ok(Event::PackFailed {
-                            id, selection, edit: None, error: "正在加载另一款壁纸".into(),
-                        })
-                    } else {
-                        let (complete, task) = mpsc::channel();
-                        selection_task = Some((id.clone(), selection, task));
-                        let root = root.clone();
-                        thread::spawn(move || {
-                            let _ = complete.send(player_control::select_pack(&root, &id));
-                        });
-                        continue;
-                    }
+                    // Drop the previous poll and its reply channel before allowing
+                    // a new begin to run. In-flight writes still finish in order.
+                    drop(selection_task.take());
+                    let task = selections.submit(id.clone());
+                    selection_task = Some((id, selection, task));
+                    continue;
                 }
                 Job::LoadPack { id, selection } => Ok(
                     match load_pack(&root, &id).inspect(|_| preview.settled(&id)) {
@@ -630,7 +662,11 @@ pub fn worker(
                             let (completed, pending) = mpsc::channel();
                             let root = root.clone();
                             thread::spawn(move || {
-                                let _ = completed.send(load_catalog(&root));
+                                let result = load_catalog(&root);
+                                let connected = result.player_pid.is_some() && result.error.is_none();
+                                if completed.send(result).is_ok() && connected {
+                                    wallpaper_import::retry_deferred_cleanup(&root);
+                                }
                             });
                             catalog = Some(pending);
                         }
@@ -712,7 +748,7 @@ pub fn worker(
                 Job::SaveInterface(interface) => {
                     let saved =
                         storage::Preferences::load_checked(&root).and_then(|mut preferences| {
-                            preferences.interface = interface;
+                            interface.apply(&mut preferences.interface);
                             preferences.save(&root)
                         });
                     match saved {
@@ -1320,7 +1356,8 @@ fn local_packs(root: &Path) -> Vec<Value> {
         }
         let managed = manifest[wallpaper_library::REVISION]
             .as_str()
-            .is_some_and(wallpaper_library::valid_revision);
+            .is_some_and(wallpaper_library::valid_revision)
+            || (!bundled && wallpaper_library::legacy_import(root, &dir, id, manifest["abi"] == 2));
         let row = |id: &str| {
             let schema_available = if kind == "native" {
                 native_available
@@ -1994,6 +2031,39 @@ mod tests {
                 assert_eq!(requests[2]["expectedPlayerPid"], pid);
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_panel_dispatches_last_switch_without_waiting_for_first_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = runtime_identity::installation_endpoint(root.path()).unwrap();
+        let status = json!({
+            "playerPid":std::process::id(), "runtimeRoot":root.path(), "packId":"a",
+            "asyncWallpaperSelection":true, "wallpaperSelectionReplay":true
+        });
+        let (accepted, sent) = mpsc::channel();
+        let server = pipe_client::test_server::spawn_responses(endpoint, 2, move |request| {
+            let result = if request["action"] == "status" {
+                status.clone()
+            } else {
+                assert_eq!(request["action"], "beginWallpaperSelection");
+                assert_eq!(request["id"], "b");
+                accepted.send(()).unwrap();
+                json!({"state":"loading", "requestId":2, "clientRequestId":request["clientRequestId"]})
+            };
+            Some(json!({"ok":true,"result":result}))
+        });
+        let (jobs, events) = worker(root.path().to_owned(), eframe::egui::Context::default());
+        jobs.send(Job::SelectPack { id:"b".into(), selection:2 }).unwrap();
+        let (done, finished) = mpsc::channel();
+        jobs.send(Job::FlushAndQuit {
+            write: pack_model::Draft::default().finish(true), done,
+        }).unwrap();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(events.try_recv().is_err());
+        sent.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[cfg(windows)]

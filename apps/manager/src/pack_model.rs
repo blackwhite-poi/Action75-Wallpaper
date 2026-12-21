@@ -35,6 +35,9 @@ pub struct Draft {
     pub values: Map<String, Value>,
     pub edit: u64,
     in_flight: Option<PendingWrite>,
+    // After losing an ACK, even a value equal to our old baseline can be an
+    // edit. Keep its key until the player actually confirms a new baseline.
+    unconfirmed: BTreeSet<String>,
 }
 impl Draft {
     pub fn select(&mut self, id: String) -> u64 {
@@ -43,6 +46,7 @@ impl Draft {
             self.selected = id;
             self.bundle = None;
             self.values.clear();
+            self.unconfirmed.clear();
         }
         self.in_flight = None;
         self.edit = 0;
@@ -53,6 +57,7 @@ impl Draft {
             return false;
         }
         self.values = bundle.values.clone();
+        self.unconfirmed.clear();
         self.bundle = Some(bundle);
         true
     }
@@ -136,6 +141,7 @@ impl Draft {
         true
     }
     pub fn discard(&mut self) {
+        self.unconfirmed.clear();
         if let Some(bundle) = &self.bundle {
             self.values.clone_from(&bundle.values);
         }
@@ -156,10 +162,11 @@ impl Draft {
     pub fn writing(&self) -> bool {
         self.in_flight.is_some()
     }
+    pub fn needs_readback(&self) -> bool {
+        !self.unconfirmed.is_empty()
+    }
     pub fn dirty(&self) -> bool {
-        self.bundle
-            .as_ref()
-            .is_some_and(|bundle| self.values != bundle.values)
+        self.needs_readback() || self.bundle.as_ref().is_some_and(|bundle| self.values != bundle.values)
     }
     pub fn patch(&self) -> Map<String, Value> {
         let Some(bundle) = &self.bundle else {
@@ -167,7 +174,7 @@ impl Draft {
         };
         self.values
             .iter()
-            .filter(|(k, v)| bundle.values.get(*k) != Some(*v))
+            .filter(|(k, v)| self.unconfirmed.contains(*k) || bundle.values.get(*k) != Some(*v))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
@@ -176,7 +183,7 @@ impl Draft {
             .in_flight
             .as_ref()
             .map(|write| (self.selection, write.edit));
-        let values = if !save {
+        let values = if !save || self.needs_readback() {
             Map::new()
         } else if let Some(write) = &self.in_flight {
             // The worker will already have applied the write that is in flight.
@@ -216,6 +223,19 @@ impl Draft {
     }
     pub fn fail(&mut self, id: &str, selection: u64, edit: u64) -> bool {
         self.take_write(id, selection, edit).is_some()
+    }
+    pub fn lose_ack(&mut self, id: &str, selection: u64, edit: u64) -> bool {
+        let Some(write) = self.take_write(id, selection, edit) else {
+            return false;
+        };
+        if let Some(base) = &self.bundle {
+            for key in write.edited_after_send {
+                if self.values.contains_key(&key) && self.values.get(&key) == base.values.get(&key) {
+                    self.unconfirmed.insert(key);
+                }
+            }
+        }
+        true
     }
     fn take_write(&mut self, id: &str, selection: u64, edit: u64) -> Option<PendingWrite> {
         if id == self.selected

@@ -32,17 +32,51 @@ def version(root=ROOT):
     return tomllib.loads(cargo)["package"]["version"]
 
 
+def _licensed_pack(root, library, name, files, license_name):
+    folder = library / name
+    if not re.fullmatch(r"[a-z0-9-]+", name) or "LICENSE.txt" not in files:
+        raise ValueError(f"Invalid licensed pack declaration: {name}")
+    expected = (root / license_name).read_bytes()
+    if not expected or (folder / "LICENSE.txt").read_bytes() != expected:
+        raise ValueError(f"Missing or incorrect wallpaper license: {name}")
+    # Never package a private revision wrapper, stale development files or a
+    # pack with a missing shader. All runtime filenames must be reviewed.
+    actual = {p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file()}
+    if actual != set(files) or len(files) != len({path.casefold() for path in files}):
+        raise ValueError(f"Unexpected contents in {name}: {sorted(actual.symmetric_difference(files))}")
+    manifest = json.loads((folder / "manifest.json").read_bytes())
+    if manifest.get("id") != name or "_action75Revision" in manifest:
+        raise ValueError(f"Expected a flat release manifest for {name}")
+
+
 def inventory(root=ROOT, *, wallpapers=None):
     assets = json.loads((root / "tools/release-assets.json").read_text(encoding="utf-8"))
-    # Only an explicitly staged distribution may include the closed-source collection.
-    ids = assets.get("christmasPacks", [])
-    if wallpapers is not None and any((wallpapers / name).exists() for name in ids):
-        for name in ids:
-            if not re.fullmatch(r"[a-z0-9-]+", name) or name in assets["wallpapers"]:
-                raise ValueError(f"Invalid Christmas pack ID: {name}")
-            if (wallpapers / name / "LICENSE.txt").read_bytes() != (root / "CHRISTMAS-LICENSE.txt").read_bytes():
-                raise ValueError(f"Missing or incorrect wallpaper license: {name}")
-            assets["wallpapers"][name] = assets["christmasFiles"]
+    if wallpapers is None:
+        return assets
+    # Public builds have no dependency on the separately licensed assets.
+    # Any new pack activates the entire edition, including the four Christmas
+    # packs. Older Christmas-only staging libraries remain supported.
+    stock = assets["wallpapers"]
+    bundles = assets.get("bundlePacks", {})
+    christmas = assets.get("christmasPacks", [])
+    if bundles and (set(bundles) & set(stock) != {"stillwater"}
+                    or not set(assets["bundleAbi1"]).issubset(bundles)):
+        raise ValueError("Only stillwater may override a public wallpaper")
+    if (set(christmas) & (set(stock) | set(bundles)) or len(christmas) != len(set(christmas))):
+        raise ValueError("Duplicate Christmas wallpaper ID")
+    extended = any((wallpapers / name).exists() for name in bundles if name not in stock)
+    if bundles and (wallpapers / "stillwater/LICENSE.txt").is_file():
+        extended = True
+    if extended or any((wallpapers / name).exists() for name in christmas):
+        for name in christmas:
+            files = assets["christmasFiles"]
+            _licensed_pack(root, wallpapers, name, files, "CHRISTMAS-LICENSE.txt")
+            stock[name] = files
+    if extended:
+        for name, files in bundles.items():
+            _licensed_pack(root, wallpapers, name, files, "BUNDLE-LICENSE.txt")
+            stock[name] = files
+        assets["prebuiltNativeWallpapers"].extend(assets["bundleAbi1"])
     return assets
 
 
@@ -71,9 +105,16 @@ def external_wallpaper_assets(root=ROOT):
     return files
 
 
-def release_asset(root, relative, wallpapers=None):
-    if wallpapers is not None and relative.parts[0] == "wallpapers-native":
-        return wallpapers.joinpath(*relative.parts[1:])
+def release_asset(root, relative, wallpapers=None, *, public_only=False):
+    if relative.parts[0] == "wallpapers-native":
+        # The public archive must never pick up the private stillwater DLL
+        # or settings from a full installer staging tree with the same ID.
+        if public_only and relative.parts[1] == "stillwater":
+            if (root / "wallpapers-native/stillwater/LICENSE.txt").exists():
+                raise ValueError("The public stillwater directory contains a licensed replacement")
+            return root / relative
+        if wallpapers is not None:
+            return wallpapers.joinpath(*relative.parts[1:])
     return root / relative
 
 
@@ -84,7 +125,7 @@ def release_files(root=ROOT, *, include_external=True, wallpapers=None):
     files = [Path(name) for name in included["files"]]
     for pack_id in included["wallpapers"]:
         directory = Path("wallpapers-native") / pack_id
-        names = wallpaper_files(included, pack_id, release_asset(root, directory, wallpapers),
+        names = wallpaper_files(included, pack_id, release_asset(root, directory, wallpapers, public_only=not include_external),
                                 include_generated=include_external)
         if "manifest.json" not in names:
             raise ValueError(f"{pack_id} is missing its manifest in release-assets.json")
@@ -94,13 +135,14 @@ def release_files(root=ROOT, *, include_external=True, wallpapers=None):
     if not include_external:
         files = set(files) - external_wallpaper_assets(root)
     for relative in files:
-        source = release_asset(root, relative, wallpapers)
+        source = release_asset(root, relative, wallpapers, public_only=not include_external)
         if relative.is_absolute() or ".." in relative.parts or source.resolve() != source:
             raise ValueError(f"Release assets must be local files without redirects: {relative}")
         if not source.is_file():
             raise FileNotFoundError(source)
     for pack_id in included["wallpapers"]:
-        manifest = release_asset(root, Path("wallpapers-native", pack_id, "manifest.json"), wallpapers)
+        manifest = release_asset(root, Path("wallpapers-native", pack_id, "manifest.json"),
+                                 wallpapers, public_only=not include_external)
         if json.loads(manifest.read_text(encoding="utf-8-sig"))["id"] != pack_id:
             raise ValueError(f"Wallpaper ID does not match the release inventory: {manifest}")
     return sorted(files)
@@ -151,7 +193,7 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
             check=True,
         )
         pack_entries = workspace / "wallpaper-files.iss"
-        write_pack_entries(root, pack_entries, wallpapers=wallpapers)
+        write_pack_entries(root, pack_entries, wallpapers=payload / "wallpapers-native")
         definitions = [f"/DAppVersion={app_version}", f"/DPayloadDir={payload}",
                        f"/DPackEntries={pack_entries}"]
         if qa_id is not None:
@@ -167,15 +209,27 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
 
 def write_pack_entries(root, path, *, wallpapers=None):
     lines = []
-    for pack_id in sorted(inventory(root, wallpapers=wallpapers)["wallpapers"]):
+    guards = []
+    assets = inventory(root, wallpapers=wallpapers)
+    for pack_id in sorted(assets["wallpapers"]):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", pack_id):
             raise ValueError(f"Invalid wallpaper ID: {pack_id}")
         directory = rf"wallpapers-native\{pack_id}"
+        # Existing flat imports have no revision wrapper. The licensed edition
+        # must distinguish them from old public water and prior official builds.
+        license_hash = ""
+        if pack_id in assets["bundlePacks"]:
+            license_hash = (digest(root / "BUNDLE-LICENSE.txt")
+                            if "LICENSE.txt" in assets["wallpapers"][pack_id] else "public")
+        guards.append(f"  ProtectImportedPack('{pack_id}', '{license_hash}');")
         lines.append(
             rf'''Source: "{{#PayloadDir}}\{directory}\*"; DestDir: "{{app}}\{directory}"; '''
-            rf'''Flags: ignoreversion recursesubdirs createallsubdirs; Check: CanInstallPack('{pack_id}')'''
+            rf'''Flags: ignoreversion recursesubdirs createallsubdirs; Check: CanInstallPack('{pack_id}', '{license_hash}')'''
         )
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    # Only compile trusted inventory IDs into the uninstall pass. The notice
+    # in data/ can be dismissed or edited, and imports can occur after setup.
+    Path(str(path) + ".protect.iss").write_text("\n".join(guards) + "\n", encoding="ascii")
 
 
 def main():

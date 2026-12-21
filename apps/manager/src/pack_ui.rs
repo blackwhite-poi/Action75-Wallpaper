@@ -1,4 +1,4 @@
-use action75_manager::Settings;
+use action75_manager::{Settings, i18n};
 #[cfg(test)]
 use eframe::egui::Rect;
 use eframe::egui::{self, RichText};
@@ -34,6 +34,13 @@ pub struct Panel<'a> {
 }
 
 impl<'a> Panel<'a> {
+    #[cfg(test)]
+    pub fn expand_for_test(&mut self) {
+        if let Some(layout) = self.layout.as_mut() {
+            layout.expand_for_test();
+        }
+    }
+
     pub fn new(schema: &'a Value) -> Self {
         let layout = (schema["presentation"] == "layered" && schema["version"] == 1)
             .then(|| {
@@ -88,7 +95,7 @@ impl<'a> Panel<'a> {
                         out.errors.push(error.into());
                     }
                 } else if let Some(label) =
-                    group["label"].as_str().filter(|label| !label.is_empty())
+                    i18n::display(group, "label", "labelEn").filter(|label| !label.is_empty())
                 {
                     ui.label(RichText::new(label).size(15.).strong());
                 }
@@ -173,7 +180,7 @@ fn show_controls<'a>(
         let label = if master {
             layered::master_label(control)
         } else {
-            control["label"].as_str().unwrap_or(id)
+            i18n::display(control, "label", "labelEn").unwrap_or(id)
         };
         let mut value = values.get(id).unwrap_or(&control["default"]).clone();
         let result = ui
@@ -292,14 +299,14 @@ fn show_controls<'a>(
                                         }
                                     });
                                     for group in groups {
-                                        let name = group["label"].as_str().unwrap_or("特效");
+                                        let name = i18n::display(group, "label", "labelEn").unwrap_or("特效");
                                         let Some(items) = group["items"].as_array() else {
                                             continue;
                                         };
                                         egui::CollapsingHeader::new(name).show(ui, |ui| {
                                             for item in items {
                                                 let effect = &item["value"];
-                                                let name = item["label"].as_str().unwrap_or("特效");
+                                                let name = i18n::display(item, "label", "labelEn").unwrap_or("特效");
                                                 let mut enabled = selected.contains(effect);
                                                 let checked = if let (Some(atlas), Some(index)) =
                                                     (&thumbnails, effect.as_u64())
@@ -371,8 +378,7 @@ fn show_controls<'a>(
                             .iter()
                             .find(|o| o.get("value").unwrap_or(o) == &value)
                             .map(|o| {
-                                o["label"]
-                                    .as_str()
+                                i18n::display(o, "label", "labelEn")
                                     .map(str::to_owned)
                                     .unwrap_or_else(|| o.to_string())
                             })
@@ -380,12 +386,11 @@ fn show_controls<'a>(
                         let _response = egui::ComboBox::from_id_salt("select")
                             .width(ui.available_width().min(210.))
                             .wrap_mode(egui::TextWrapMode::Truncate)
-                            .selected_text(caption)
+                            .selected_text(&caption)
                             .show_ui(ui, |ui| {
                                 for option in options {
                                     let v = option.get("value").unwrap_or(option);
-                                    let name = option["label"]
-                                        .as_str()
+                                    let name = i18n::display(option, "label", "labelEn")
                                         .map(str::to_owned)
                                         .unwrap_or_else(|| {
                                             v.as_str()
@@ -397,6 +402,9 @@ fn show_controls<'a>(
                                     }
                                 }
                             });
+                        if action75_manager::i18n::english() {
+                            _response.response.clone().on_hover_text(&caption);
+                        }
                         #[cfg(test)]
                         out.rendered.insert(id.into(), _response.response.rect);
                     }

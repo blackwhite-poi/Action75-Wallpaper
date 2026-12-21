@@ -36,9 +36,20 @@ static json readManifest(const fs::path &path) {
   return json::parse(input);
 }
 
+static std::string optionalTranslation(const json &manifest, const char *key, size_t limit) {
+  const auto it = manifest.find(key);
+  if (it == manifest.end() || !it->is_string())
+    return {};
+  const auto &value = it->get_ref<const std::string &>();
+  const auto first = value.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos || value.size() > limit || value.find('\0') != std::string::npos)
+    return {};
+  return value;
+}
+
 static bool fireworksAuthorManifest(const json &manifest) {
-  static constexpr std::array<std::string_view, 10> fields = {
-      "version", "id", "name", "kind", "description", "settings",
+  static constexpr std::array<std::string_view, 12> fields = {
+      "version", "id", "name", "nameEn", "kind", "description", "descriptionEn", "settings",
       "preview", "author", "license", "packVersion"};
   for (const auto &field : manifest.items()) {
     if (field.key() == "enabled" && field.value() == true)
@@ -52,6 +63,34 @@ static bool fireworksAuthorManifest(const json &manifest) {
 static bool existingNonReparsePath(const fs::path &path) {
   const auto attributes = GetFileAttributesW(path.c_str());
   return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+// Match wallpaper_library.rs. Missing, unrelated or unreadable licenses must
+// not turn a same-ID flat private pack into a stale bundled copy.
+static std::optional<std::string> licenseBytes(const fs::path &path) {
+  std::error_code error;
+  if (!existingNonReparsePath(path) || !fs::is_regular_file(path, error))
+    return std::nullopt;
+  const auto bytes = fs::file_size(path, error);
+  if (error || !bytes || bytes > 64 * 1024)
+    return std::nullopt;
+  std::ifstream input(path, std::ios::binary);
+  std::string data(static_cast<size_t>(bytes), '\0');
+  if (!input.read(data.data(), static_cast<std::streamsize>(bytes)) ||
+      input.peek() != std::char_traits<char>::eof() || input.bad())
+    return std::nullopt;
+  return data;
+}
+
+static bool legacyFlatImport(const fs::path &root, const Pack &pack) {
+  // DX12 stillwater was already stock before the licensed collection.
+  if (samePackId(pack.id, "stillwater") && pack.usesD3D12)
+    return false;
+  if (std::none_of(LicensedWallpaperIds.begin(), LicensedWallpaperIds.end(),
+                   [&](std::string_view id) { return samePackId(id, pack.id); }))
+    return false;
+  const auto candidate = licenseBytes(pack.directory / L"LICENSE.txt");
+  return !candidate || candidate != licenseBytes(root / L"BUNDLE-LICENSE.txt");
 }
 
 static fs::path strictPackPath(const fs::path &root, const fs::path &relative) {
@@ -101,12 +140,14 @@ static fs::path nativeAsset(const Pack &pack, const std::string &asset, bool pub
 }
 
 static void readNativePack(Pack &pack, const json &manifest, bool recovering) {
-  static constexpr std::array<std::string_view, 16> fields = {
-      "version", "id", "name", "kind", "description", "settings", "preview",
-      "author", "license", "packVersion", "enabled", "abi", "entry", "renderer", "desktopOpacityControl", "_action75Revision"};
+  static constexpr std::array<std::string_view, 19> fields = {
+      "version", "id", "name", "nameEn", "kind", "description", "descriptionEn", "settings", "preview",
+      "author", "license", "packVersion", "enabled", "abi", "entry", "renderer", "desktopOpacityControl",
+      "wakeOnKey", "_action75Revision"};
   for (const auto &field : manifest.items())
     if (std::find(fields.begin(), fields.end(), field.key()) == fields.end())
       throw std::runtime_error("Unsupported native wallpaper manifest property");
+  pack.wakeOnKey = manifest.value("wakeOnKey", false);
   const auto &abi = manifest.at("abi");
   const auto renderer = manifest.find("renderer");
   pack.usesD3D12 = abi.is_number_integer() && abi == 2 &&
@@ -258,6 +299,8 @@ std::vector<Pack> packs(const fs::path &root, const ImportedRevision *recovery) 
         p.id = m.at("id").get<std::string>();
         p.name = m.at("name").get<std::string>();
         p.description = m.value("description", std::string());
+        p.nameEn = optionalTranslation(m, "nameEn", 256);
+        p.descriptionEn = optionalTranslation(m, "descriptionEn", 1024 * 1024);
         p.kind = m.value("kind", std::string("effekseer"));
         p.importedRevision = m.value("_action75Revision", std::string());
         const bool native = p.kind == "native";
@@ -385,7 +428,8 @@ std::vector<Pack> packs(const fs::path &root, const ImportedRevision *recovery) 
             ids.erase(existing);
             throw;
           }
-        } else if (bundledOnly && result[existing->second].importedRevision.empty()) {
+        } else if (bundledOnly && result[existing->second].importedRevision.empty() &&
+                   !legacyFlatImport(root, result[existing->second])) {
           // Upgrades replace the view of legacy bundled copies, while a managed
           // author pack with the same ID keeps its published version.
           auto &replaced = result[existing->second];

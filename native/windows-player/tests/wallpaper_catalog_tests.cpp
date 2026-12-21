@@ -1,4 +1,5 @@
 #include "WallpaperCatalog.h"
+#include "WallpaperEnglish.h"
 #include <algorithm>
 #include <chrono>
 #include <fstream>
@@ -126,6 +127,26 @@ static void checkNativeImport(const fs::path &root) {
               catalogue[0].resourceDirectory == fs::canonical(directory) &&
               catalogue[0].nativeModule == fs::canonical(directory / "bin/sparks.dll"),
           "native scan resolves the resource root and DLL without loading code");
+
+  auto translated = author;
+  translated["name"] = "繁花叶语";
+  translated["nameEn"] = "Garden Wind";
+  translated["description"] = "花叶";
+  translated["descriptionEn"] = "Petals and leaves";
+  write(manifest, translated.dump());
+  catalogue = packs(root);
+  require(catalogue.size() == 1 && catalogue[0].id == id && catalogue[0].name == "繁花叶语" &&
+              catalogue[0].description == "花叶" && catalogue[0].descriptionEn == "Petals and leaves" &&
+              englishWallpaperTitle(id, catalogue[0].name, catalogue[0].nameEn) == "Garden Wind",
+          "authored English takes precedence without changing the Chinese title or ID");
+  translated["nameEn"] = " \t ";
+  translated["descriptionEn"] = "";
+  write(manifest, translated.dump());
+  catalogue = packs(root);
+  require(catalogue.size() == 1 && catalogue[0].nameEn.empty() && catalogue[0].descriptionEn.empty() &&
+              englishWallpaperTitle(id, catalogue[0].name, catalogue[0].nameEn) == "Botanical Breeze" &&
+              englishWallpaperTitle(id, "未收录") == "未收录",
+          "empty translations fall back to dictionary then original title");
 
   auto dx12 = author;
   dx12["abi"] = 2;
@@ -268,6 +289,11 @@ int main() {
     sprite(legacy / "legacy-private", "legacy-private", "legacy pack");
     sprite(installed / "afterimage", "afterimage", "upgraded version");
     sprite(installed / "glass-shatter", "glass-shatter", "new bundled pack");
+    sprite(installed / "starwish", "starwish", "Christmas pack");
+    sprite(installed / "botanical-gale", "botanical-gale", "additional licensed pack");
+    sprite(installed / "cw-snow", "cw-snow", "new bundled snow");
+    sprite(library / "kg-eclipse", "kg-eclipse", "legacy flat import");
+    sprite(installed / "kg-eclipse", "kg-eclipse", "bundled eclipse");
     sprite(installed / "unlisted-private", "unlisted-private", "private content outside custom library");
     sprite(installed / "carrier", "unlisted-alias", "unlisted ID in a reserved directory");
 
@@ -276,6 +302,32 @@ int main() {
     require(upgrade && upgrade->id == "AfterImage" && upgrade->name == "upgraded version" &&
                 upgrade->directory == installed / "afterimage",
             "bundled upgrade replaces the migrated entry and preserves its existing ID");
+    const auto *flat = find(catalogue, "kg-eclipse");
+    require(flat && flat->directory == library / "kg-eclipse", "preserve legacy flat custom pack");
+    const auto expectEclipse = [&](const fs::path &expected) {
+      const auto rows = packs(fixture.root);
+      const auto *entry = find(rows, "kg-eclipse");
+      require(entry && entry->directory == expected / "kg-eclipse", "flat license content precedence");
+    };
+    const auto reference = fixture.root / "BUNDLE-LICENSE.txt";
+    const auto local = library / "kg-eclipse/LICENSE.txt";
+    write(local, "Edition\r\n");
+    expectEclipse(library);
+    write(reference, "Edition\r\n");
+    expectEclipse(installed);
+    write(local, "edition\r\n");
+    expectEclipse(library);
+    write(local, "Edition\n");
+    expectEclipse(library);
+    write(local, "");
+    write(reference, "");
+    expectEclipse(library);
+    write(local, std::string(65537, 'x'));
+    write(reference, std::string(65537, 'x'));
+    expectEclipse(library);
+    write(reference, "Edition\r\n");
+    require(find(catalogue, "starwish") && find(catalogue, "botanical-gale") &&
+                find(catalogue, "cw-snow"), "custom library includes both licensed collections");
     require(find(catalogue, "glass-shatter") && find(catalogue, "author-private") &&
                 find(catalogue, "legacy-private"),
             "new bundled packs, author packs and legacy packs coexist");
@@ -287,10 +339,15 @@ int main() {
     std::cout << "PASS: migrated library merges new and upgraded bundled packs with private packs\n";
 
     const std::string revision = "v-" + std::string(40, '1');
+    sprite(library / "cw-snow", "cw-snow", "custom snow", revision);
+    write(library / "cw-snow/LICENSE.txt", "Edition\r\n");
     sprite(library / "AfterImage", "AfterImage", "managed author pack", revision);
     sprite(library / "AfterImage/.action75-versions" / revision, "afterimage", "retained version");
     catalogue = packs(fixture.root);
     const auto *managed = find(catalogue, "afterimage");
+    const auto *snow = find(catalogue, "cw-snow");
+    require(snow && snow->importedRevision == revision && snow->directory == library / "cw-snow",
+            "new licensed entry must not shadow a managed custom pack");
     require(managed && managed->directory == library / "AfterImage" &&
                 managed->importedRevision == revision,
             "bundled entry does not shadow a same-ID managed author pack");

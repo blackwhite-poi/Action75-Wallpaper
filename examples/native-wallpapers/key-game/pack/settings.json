@@ -5,36 +5,43 @@
     {
       "id": "runnerLook",
       "label": "游戏物件",
+      "labelEn": "Game objects",
       "controls": [
         {
           "id": "foregroundOpacity",
           "type": "slider",
           "label": "不透明度",
+          "labelEn": "Opacity",
           "default": 100,
           "min": 0,
           "max": 100,
           "step": 1,
           "unit": "%",
+          "unitEn": "%",
           "surface": "foreground",
           "appearance": "opacity"
         },
         {
           "id": "runnerStyle",
           "label": "配色风格",
+          "labelEn": "Color scheme",
           "type": "select",
           "default": 0,
           "options": [
             {
               "value": 0,
-              "label": "经典"
+              "label": "经典",
+              "labelEn": "Classic"
             },
             {
               "value": 1,
-              "label": "霓虹"
+              "label": "霓虹",
+              "labelEn": "Neon"
             },
             {
               "value": 2,
-              "label": "暖金"
+              "label": "暖金",
+              "labelEn": "Warm gold"
             }
           ],
           "surface": "foreground",
@@ -44,42 +51,49 @@
           "id": "runnerBrightness",
           "type": "slider",
           "label": "亮度",
+          "labelEn": "Brightness",
           "default": 1,
           "surface": "foreground",
           "appearance": "brightness",
           "min": 0,
           "max": 2,
           "step": 0.05,
-          "unit": "×"
+          "unit": "×",
+          "unitEn": "×"
         },
         {
           "id": "runnerHue",
           "type": "slider",
           "label": "色相",
+          "labelEn": "Hue",
           "default": 0,
           "surface": "foreground",
           "appearance": "hue",
           "min": -180,
           "max": 180,
           "step": 1,
-          "unit": "°"
+          "unit": "°",
+          "unitEn": "°"
         },
         {
           "id": "runnerSaturation",
           "type": "slider",
           "label": "饱和度",
+          "labelEn": "Saturation",
           "default": 1,
           "surface": "foreground",
           "appearance": "saturation",
           "min": 0,
           "max": 3,
           "step": 0.05,
-          "unit": "×"
+          "unit": "×",
+          "unitEn": "×"
         },
         {
           "id": "runnerColor",
           "type": "color",
           "label": "颜色",
+          "labelEn": "Color",
           "default": [
             255,
             255,
@@ -91,47 +105,56 @@
         {
           "id": "amber_lights",
           "label": "琥珀色灯光",
+          "labelEn": "Amber light",
           "type": "toggle",
           "default": false,
           "surface": "foreground",
           "advanced": true
         }
       ],
-      "entity": "游戏物件"
+      "entity": "游戏物件",
+      "entityEn": "Game objects"
     },
     {
       "id": "stationLook",
       "label": "站台背景",
+      "labelEn": "Platform background",
       "controls": [
         {
           "id": "backgroundOpacity",
           "type": "slider",
           "label": "不透明度",
+          "labelEn": "Opacity",
           "default": 100,
           "min": 0,
           "max": 100,
           "step": 1,
           "unit": "%",
+          "unitEn": "%",
           "surface": "background",
           "appearance": "opacity"
         },
         {
           "id": "stationStyle",
           "label": "配色风格",
+          "labelEn": "Color scheme",
           "type": "select",
           "default": 0,
           "options": [
             {
               "value": 0,
-              "label": "夜站"
+              "label": "夜站",
+              "labelEn": "Night station"
             },
             {
               "value": 1,
-              "label": "薄暮"
+              "label": "薄暮",
+              "labelEn": "Dusk"
             },
             {
               "value": 2,
-              "label": "雾蓝"
+              "label": "雾蓝",
+              "labelEn": "Misty blue"
             }
           ],
           "surface": "background",
@@ -141,42 +164,49 @@
           "id": "stationBrightness",
           "type": "slider",
           "label": "亮度",
+          "labelEn": "Brightness",
           "default": 1,
           "surface": "background",
           "appearance": "brightness",
           "min": 0,
           "max": 2,
           "step": 0.05,
-          "unit": "×"
+          "unit": "×",
+          "unitEn": "×"
         },
         {
           "id": "stationHue",
           "type": "slider",
           "label": "色相",
+          "labelEn": "Hue",
           "default": 0,
           "surface": "background",
           "appearance": "hue",
           "min": -180,
           "max": 180,
           "step": 1,
-          "unit": "°"
+          "unit": "°",
+          "unitEn": "°"
         },
         {
           "id": "stationSaturation",
           "type": "slider",
           "label": "饱和度",
+          "labelEn": "Saturation",
           "default": 1,
           "surface": "background",
           "appearance": "saturation",
           "min": 0,
           "max": 3,
           "step": 0.05,
-          "unit": "×"
+          "unit": "×",
+          "unitEn": "×"
         },
         {
           "id": "stationColor",
           "type": "color",
           "label": "颜色",
+          "labelEn": "Color",
           "default": [
             255,
             255,
@@ -186,7 +216,8 @@
           "appearance": "color"
         }
       ],
-      "entity": "车站"
+      "entity": "车站",
+      "entityEn": "Station"
     }
   ]
 }

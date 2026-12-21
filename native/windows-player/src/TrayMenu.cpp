@@ -401,7 +401,7 @@ private:
     panel.bounds = {x, y, x + width, y + height};
     panel.visibleBounds = panel.bounds;
     panel.window = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | (child ? WS_EX_NOACTIVATE : 0),
-                                   className, L"Action75 · 托盘菜单", WS_POPUP,
+                                   className, L"Action75", WS_POPUP,
                                    x, y, width, height, owner, nullptr, instance, &panel);
     if (!panel.window) return false;
     const auto corners = DWMWCP_ROUND;

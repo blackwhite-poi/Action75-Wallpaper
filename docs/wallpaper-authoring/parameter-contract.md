@@ -2,12 +2,29 @@
 
 将作者包里的 `settings.json` 作为控件 ID、范围、单位、默认值和展示规则的共同依据。模板展开后检查最终文件。改名优先改 `label`，保留 ID、枚举取值及单位的存储含义，确保旧存档仍能读取。确实要变更含义时，先提供迁移和回退验证。
 
+## 新壁纸自带英文
+
+中文字段保持原样，英文写在同一对象内。切换到英文时优先显示非空的作者译文。缺失、空串或只有空格时逐项回退到内置词典，再回退到原文。旧包可不补译文。新增英文字段仍计入设置文件的 32 KiB 限制。
+
+| 位置 | 原字段 | 英文字段 |
+|---|---|---|
+| 清单标题、简介 | `name`、`description` | `nameEn`、`descriptionEn`，分别最多 256、4096 个 UTF-8 字节 |
+| 参数组 | `label`、`entity`、`advancedLabel` | `labelEn`、`entityEn`、`advancedLabelEn` |
+| 控件 | `label`、`unit` | `labelEn`、`unitEn` |
+| 选项、动作分组和动作项 | `label` | `labelEn` |
+| 自定义配色预设 | `name` | `nameEn` |
+
+例如 `{"label":"时长","labelEn":"Duration","unit":"秒","unitEn":"s"}`。只有显示文字会变化。保留 `id`、`value`、`default`、绑定、路径和单位含义。选项的值即使是嵌套对象也要保持原样。切换语言后复核同一个选项、数值和效果，重开作品确认存档可读。
+
+对新包使用 `--require-english` 检查每个已有显示字段的英文是否齐全，通用单位可在两处都写 `%` 或 `×`。该开关检查字段和长度，翻译质量需人工复核。旧包批检省略该开关即可。
+
 ## 从仓库根目录检查
 
 使用 Python 3.11 或更高版本，无需装第三方库。
 
 ```powershell
 python -B tools/wallpaper_parameters.py wallpapers-native/black-hole
+python -B tools/wallpaper_parameters.py --require-english examples/native-wallpapers/key-game/pack examples/native-wallpapers/tidal-signal/pack
 python -B tools/wallpaper_parameters.py --project tools/fixtures --report artifacts/wallpaper-parameters.json
 python -B tools/test_wallpaper_parameters.py -v
 ```

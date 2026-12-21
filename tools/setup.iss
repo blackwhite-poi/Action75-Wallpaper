@@ -86,17 +86,103 @@ var
   UpdateParent: Integer;
   UpdateToken, UpdateDir, UpdateManager, PreservedPacks: String;
   ResumePanel, Installed: Boolean;
+  PreviousVersion, AllowedPacks: String;
+  ShelteredPacks: TArrayOfString;
 
-function CanInstallPack(Id: String): Boolean;
-var
-  PackDir: String;
+function MatchesFile(Path, Expected: String): Boolean;
 begin
+  Result := False;
+  if not FileExists(Path) then exit;
+  try
+    Result := CompareText(GetSHA256OfFile(Path), Expected) = 0;
+  except
+    Log('Cannot verify installed wallpaper file: ' + Path);
+  end;
+end;
+
+function PublicWater(Dir: String): Boolean;
+begin
+  { Public 1.1.0, both published settings revisions (0.4.1 and later),
+    CRLF and LF checkouts. User profiles live outside this directory. }
+  Result :=
+    (MatchesFile(Dir + 'manifest.json', '8ffa6d9c24b65643f9a7b93c671e3f16b3edeb08575a620eb312404d524021f4') or
+     MatchesFile(Dir + 'manifest.json', '3a2709728c2f221849b2f461dc94a471c87ada8a915da81ec27afc32f577fa0d')) and
+    MatchesFile(Dir + 'preview.png', 'c4a5efedced5a073724e82be514d2f4ad3c1370bdcac3a0f29baccfb2f5c76cb') and
+    (MatchesFile(Dir + 'settings.json', '386f80cf6723c17de949f950ebcb57720667df3a72f150db70329720b5231bad') or
+     MatchesFile(Dir + 'settings.json', '670176bede7fe6b38becbd5a21e7e6a987140d3ff7ee68ef5f3afa6c28f8af79') or
+     MatchesFile(Dir + 'settings.json', '3361e7c565b2801755639a5944e73ed21f64049db8fdacc3502a352114275f50') or
+     MatchesFile(Dir + 'settings.json', 'b80cd25463a287fd04fe8d12efa3028789953b929892b26f933a54307e8fe6f9')) and
+    MatchesFile(Dir + 'wallpaper.dll', 'b8723f537e76c780c29b121ec64956210ef1fcaf8bdfd3327a0e55155414ca8d');
+end;
+
+function CanInstallPack(Id, LicenseHash: String): Boolean;
+var
+  PackDir, Token: String;
+begin
+  { Inno can evaluate Check separately for each file. Decide once before
+    copying the first file so the new manifest cannot change the decision. }
+  Token := '|' + Id + '|';
+  Result := Pos(Token, AllowedPacks) > 0;
+  if Result or (Pos(Token, PreservedPacks) > 0) then exit;
   PackDir := ExpandConstant('{app}\wallpapers-native\') + Id + '\';
-  Result := not (FileExists(PackDir + 'manifest.json') and DirExists(PackDir + '.action75-versions'));
-  if not Result and (Pos('|' + Id + '|', PreservedPacks) = 0) then begin
+  Result := not DirExists(PackDir + '.action75-versions');
+  if Result and (LicenseHash <> '') and FileExists(PackDir + 'manifest.json') then
+    Result := ((Id = 'stillwater') and PublicWater(PackDir)) or
+              MatchesFile(PackDir + 'LICENSE.txt', LicenseHash);
+  if Result then
+    AllowedPacks := AllowedPacks + Token
+  else begin
     if PreservedPacks = '' then PreservedPacks := '|';
     PreservedPacks := PreservedPacks + Id + '|';
     Log('Preserving imported wallpaper instead of installing same-ID bundle: ' + Id);
+  end;
+end;
+
+{ Old Inno logs still own e.g. stillwater\manifest.json even if this
+  installer skipped the imported replacement. Temporarily rename the entire
+  folder on the same volume, keeping revisions and sidecar files together. }
+function RestoreImportedPacks: Boolean;
+var
+  I: Integer;
+  Dir: String;
+begin
+  Result := True;
+  for I := GetArrayLength(ShelteredPacks) - 1 downto 0 do begin
+    Dir := ShelteredPacks[I];
+    if Dir <> '' then begin
+      if RenameFile(Dir + '.action75-keep', Dir) then begin
+        ShelteredPacks[I] := '';
+        Log('Restored imported wallpaper: ' + Dir);
+      end else begin
+        Log('Imported wallpaper safely retained at: ' + Dir + '.action75-keep');
+        Result := False;
+      end;
+    end;
+  end;
+end;
+
+procedure ProtectImportedPack(Id, LicenseHash: String);
+var
+  Dir: String;
+  I: Integer;
+begin
+  if CanInstallPack(Id, LicenseHash) then exit;
+  Dir := ExpandConstant('{app}\wallpapers-native\') + Id;
+  I := GetArrayLength(ShelteredPacks);
+  SetArrayLength(ShelteredPacks, I + 1);
+  if not RenameFile(Dir, Dir + '.action75-keep') then
+    RaiseException('Cannot protect imported wallpaper: ' + Dir);
+  ShelteredPacks[I] := Dir;
+  Log('Protected imported wallpaper from previous uninstall logs: ' + Dir);
+end;
+
+procedure DeinitializeUninstall;
+begin
+  if not RestoreImportedPacks then begin
+    if ActiveLanguage = 'chinesesimp' then
+      SuppressibleMsgBox('导入的壁纸已保留在 wallpapers-native 下以 .action75-keep 结尾的文件夹内，请检查同名目录后恢复原名。', mbError, MB_OK, IDOK)
+    else
+      SuppressibleMsgBox('Imported wallpapers were saved in wallpapers-native with a .action75-keep suffix. Resolve any name conflicts before restoring the original names.', mbError, MB_OK, IDOK);
   end;
 end;
 
@@ -105,6 +191,10 @@ var
   Args, Message: String;
   Code: Integer;
 begin
+  if CurUninstallStep = usPostUninstall then begin
+    RestoreImportedPacks;
+    exit;
+  end;
   if CurUninstallStep <> usUninstall then exit;
   Args := '--uninstall-session';
 #ifdef QaId
@@ -115,6 +205,15 @@ begin
     Message := 'ACTION75 could not close its session. Close the controller and player, then retry uninstalling.';
     if ActiveLanguage = 'chinesesimp' then
       Message := '请完全退出 Action75 Wallpaper 后重试卸载。';
+    Log(Message);
+    SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
+    Abort;
+  end;
+  try
+#include PackEntries + ".protect.iss"
+  except
+    Message := GetExceptionMessage;
+    RestoreImportedPacks;
     Log(Message);
     SuppressibleMsgBox(Message, mbError, MB_OK, IDOK);
     Abort;
@@ -175,8 +274,19 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Event, Code: Integer;
+  OldDir: String;
 begin
   Result := '';
+  { Record the previous registered installation, including manual upgrades.
+    A fresh install must not inherit a notice from leftover user data. }
+  PreviousVersion := '';
+  if RegQueryStringValue(HKCU64,
+     'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#Registration}',
+     'InstallLocation', OldDir) and SameDir(OldDir, WizardDirValue) and
+     FileExists(AddBackslash(OldDir) + 'dist\Action75Manager\Action75Manager.exe') then
+    RegQueryStringValue(HKCU64,
+      'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#Registration}',
+      'DisplayVersion', PreviousVersion);
   if UpdateToken = '' then exit;
   if not SameDir(UpdateDir, WizardDirValue) then begin
     Result := 'The selected directory differs from the registered installation.';
@@ -211,6 +321,10 @@ var
 begin
   if CurStep <> ssPostInstall then exit;
   Installed := True;
+  ForceDirectories(ExpandConstant('{app}\data'));
+  if not SaveStringToFile(ExpandConstant('{app}\data\release-installed.txt'),
+     PreviousVersion + '|{#AppVersion}', False) then
+    Log('Could not save the version transition for the release notice.');
   if PreservedPacks <> '' then begin
     Packs := Copy(PreservedPacks, 2, Length(PreservedPacks) - 2);
     StringChangeEx(Packs, '|', ', ', True);

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <utility>
 #include "Action75Wallpaper12.h"
+#include "PreviewPixels.h"
 
 namespace action75::worker {
 using Microsoft::WRL::ComPtr;
@@ -53,6 +54,8 @@ struct Mailbox {
     alignas(8) volatile LONG64 started, elapsed, longest;
     volatile LONG calls;
   } initTimings[A75_INIT12_PHASE_COUNT];
+  uint32_t previewRequested, previewReady;
+  PreviewPixels previewPixels;
 };
 inline void tracePhase(Mailbox &msg, WorkerPhase phase) noexcept {
   const auto index = static_cast<LONG>(phase);

@@ -219,12 +219,15 @@ def exercise(root, desktop, desktop_name):
         shutil.copyfile(repo / name, root / name)
     packs = root / "wallpapers-native"
     for name, marker in (("previous", ""), ("crash", "exit-on-key"), ("manual", ""), ("bad", "no-frame"),
-                         ("legacy", "")):
+                         ("legacy", ""), ("stall", "hang-on-key"), ("lazy", "lazy-on-key"),
+                         ("idle", "delayed"), ("interactive", "delayed")):
         folder = packs / name
         folder.mkdir(parents=True)
         abi, renderer = (1, "d3d11") if name == "legacy" else (2, "d3d12")
-        (folder / "manifest.json").write_text(json.dumps(dict(
-            version=1, id=name, name=name, kind="native", abi=abi, entry="wallpaper.dll", renderer=renderer)))
+        manifest = dict(version=1, id=name, name=name, kind="native", abi=abi, entry="wallpaper.dll", renderer=renderer)
+        if name == "interactive":
+            manifest["wakeOnKey"] = True
+        (folder / "manifest.json").write_text(json.dumps(manifest))
         shutil.copyfile(fixture, folder / "wallpaper.dll")
         if marker:
             (folder / marker).touch()
@@ -324,8 +327,133 @@ def exercise(root, desktop, desktop_name):
             result = ctypes.c_size_t()
             win.checked(win.send_timeout(host, 0x02B1, 7 if locked else 8, 0, 2, 2000, ctypes.byref(result)))
 
+        # Opt-in key wake must leave other delayed plugins and the idle
+        # cadence untouched. Observe the first post-selection frame first.
+        for name in ("idle", "interactive"):
+            previous = call()["framesRendered"]
+            select(name)
+            win.wait_for(lambda: call()["framesRendered"] > previous, "initial delayed frame", 3)
+            time.sleep(.08)
+            for event in (1, 2):
+                start = time.monotonic()
+                count = call("testPluginEvent", type=event, code="KeyA")["framesRendered"]
+                if name == "interactive":
+                    win.wait_for(lambda: call()["framesRendered"] > count, "early paced key frame", .6)
+                    print(f"{name} type={event} wake={time.monotonic()-start:.3f}s", flush=True)
+                    count += 1
+                time.sleep(.1)
+                check(call()["framesRendered"] == count, name + " ignored its idle delay")
+
+        # Replacing an in-flight manual switch must not publish its old ticket,
+        # even when slow staging, a lost reply and another click overlap.
+        select("manual")
+        original = call()["nativeWorkerPid"]
         slow.touch()
+        def replace(name):
+            token = uuid.uuid4().hex
+            def attempt():
+                r = call("beginWallpaperSelection", id=name, clientRequestId=token, replacePending=True)
+                return r if r["state"] != "busy" else None
+            check(win.wait_for(attempt, "accept replacement", 3)["state"] == "loading", name)
+            return token
+
+        started = time.monotonic()
+        missing_old = replace("previous")
+        call("beginWallpaperSelection", id="absent", clientRequestId=uuid.uuid4().hex,
+             replacePending=True, fail=True)
+        check(call("wallpaperSelection", clientRequestId=missing_old)["state"] == "cancelled", missing_old)
+        retired = []
+        for _ in range(8):
+            retired.append(replace("previous"))
+            time.sleep(.045)
+        check(call("beginWallpaperSelection", id="manual", onlyIfEmpty=True, replacePending=True,
+                   clientRequestId=uuid.uuid4().hex)["state"] == "skipped", call())
+        last = replace("bad")
+        win.wait_for(lambda: call("wallpaperSelection", clientRequestId=last)["state"] == "failed",
+                     "failed replacement", 4)
+        check(call()["nativeWorkerPid"] == original, call())
+        for token in retired:
+            check(call("beginWallpaperSelection", id="previous", clientRequestId=token,
+                       replacePending=True)["state"] == "cancelled", token)
+        check_saved("manual")
+        check(time.monotonic() - started < 6, "replacement blocked on cancelled init")
+        last = replace("crash")
+        win.wait_for(lambda: call("wallpaperSelection", clientRequestId=last)["state"] == "ready",
+                     "latest choice", 5)
+        check_saved("crash")
+        print("Rapid supersession, cancelled ticket replay, rollback and last choice passed", flush=True)
+
+        if hardware:
+            for mode in ("key-up", "pause", "lock"):
+                select("manual")
+                select("lazy")
+                before = call()
+                check(before["dx12Presentation"] == "worker-composition", before)
+                call("testPluginEvent", type=1, code="KeyA")
+                def rendering():
+                    s = call()
+                    return s["nativeRenderPending"] and not s["nativeDeferredInputs"]
+                win.wait_for(rendering, "interactive slow frame", 1)
+                start = time.monotonic()
+                if mode == "lock":
+                    # Key-up can occur on the secure desktop. The pending
+                    # plugin frame must be followed by an input reset.
+                    lock(True)
+                    held = call()
+                elif mode == "pause":
+                    call("pause")
+                    held = call("hide")
+                else:
+                    held = call("testPluginEvent", type=2, code="KeyA")
+                check(held["nativeDeferredInputs"] and time.monotonic() - start < 1, held)
+
+                def drained():
+                    s = call()
+                    check(s["nativeWorkerPid"] == before["nativeWorkerPid"], s)
+                    return s if not s["nativeRenderPending"] and not s["nativeDeferredInputs"] else None
+
+                done = win.wait_for(drained, "drain outstanding render and callbacks", 5)
+                if mode == "lock":
+                    lock(False)
+                elif mode == "pause":
+                    check(done["paused"] and not done["visible"], done)
+                    call("show")
+                    call("resume")
+                win.wait_for(lambda: call()["framesRendered"] > done["framesRendered"], "next live frame", 2)
+                check(call()["nativeWorkerPid"] == before["nativeWorkerPid"], call())
+            print("Slow frame, key release, pause/hide and lock/unlock reset passed", flush=True)
+
+        # A hung render gets one reconnect with the same preference. Another
+        # timeout within a minute must yield to the last good wallpaper.
+        select("manual")
+        select("stall")
+        original = call()["nativeWorkerPid"]
+        call("testPluginEvent", type=1, code="KeyA")
+        def retried():
+            s = call()
+            return s if s["packId"] == "stall" and s["outputReady"] and s["nativeWorkerPid"] != original else None
+        recovered = win.wait_for(retried, "rebuild slow renderer", 14)
+        check(not recovered.get("error"), recovered)
+        check_saved("stall")
+        call("testPluginEvent", type=1, code="KeyA")
+        win.wait_for(lambda: call()["packId"] == "manual" and call()["outputReady"], "bounded fallback", 14)
+        check_saved("stall")
+        print("Slow frame reconnect and bounded fallback passed", flush=True)
+
+        check(not call("selectPack", id="")["packId"], "clear fixture before cold selection")
         select("previous", check_setup=True)
+        # A resolution change without unplugging also uses the async path.
+        # The fixture takes 6.5 seconds to initialize, above the old 5s limit.
+        prior = call()
+        started = time.monotonic()
+        resized = call("testMonitor", device="A", width=800, height=400)
+        latency = time.monotonic() - started
+        check(latency < 1 and resized["restoringWallpaper"] and not resized["outputReady"], resized)
+        current = win.wait_for(restored, "slow resize", 19)
+        check(current["outputWidth"] == 800 and current["outputHeight"] == 400 and
+              current["nativeWorkerPid"] != prior["nativeWorkerPid"] and not current["error"], current)
+        check_saved("previous")
+        print(f"Slow resize request {latency:.3f}s; restored the chosen wallpaper", flush=True)
         # Disconnect a healthy worker, keeping slow-init present for the rebuild.
         def reconnect():
             call("testMonitor", device="")
@@ -436,6 +564,16 @@ def exercise(root, desktop, desktop_name):
         # Take over a live rebuild while its worker is still initializing.
         manual_slow = packs / "manual/slow-init"
         manual_slow.touch()
+        resizing = call("testMonitor", device="B", width=800, height=400)
+        check(resizing["restoringWallpaper"] and not resizing["outputReady"], resizing)
+        time.sleep(.25)
+        before = time.monotonic()
+        select("crash")
+        check(time.monotonic() - before < 5, "manual switch waited for resize")
+        check_saved("crash")
+        manual_slow.unlink()
+        select("manual")
+        manual_slow.touch()
         reconnect()
         time.sleep(.25)
         before = time.monotonic()
@@ -445,6 +583,14 @@ def exercise(root, desktop, desktop_name):
         manual_slow.unlink()
         select("manual")
         # A failed rebuild may try the previous wallpaper once, then must stop.
+        (packs / "manual/no-frame").touch()
+        resizing = call("testMonitor", device="A", width=800, height=400)
+        check(resizing["restoringWallpaper"] and not resizing["outputReady"], resizing)
+        win.wait_for(lambda: call()["packId"] == "crash" and call()["outputReady"], "resize fallback", 8)
+        check_saved("manual")
+        (packs / "manual/no-frame").unlink()
+        select("manual")
+        print("Manual takeover and single fallback from failed resize passed", flush=True)
         (packs / "manual/no-frame").touch()
         reconnect()
         win.wait_for(lambda: call()["packId"] == "crash" and call()["outputReady"], "reconnect fallback", 8)
@@ -472,6 +618,22 @@ def exercise(root, desktop, desktop_name):
         (packs / "manual/no-frame").unlink()
         select("manual")
         print("DX12 reconnect failure restored DX11 worker and kept the saved preference", flush=True)
+        # A failed manual replacement during startup must resume the saved
+        # wallpaper, even though no previous frame has been displayed yet.
+        (packs / "manual/slow-init").touch()
+        restart()
+        win.wait_for(recovering, "cold startup before invalid switch")
+        ticket = replace("bad")
+        (packs / "manual/slow-init").unlink()
+        win.wait_for(lambda: call("wallpaperSelection", clientRequestId=ticket)["state"] == "failed",
+                     "cold replacement failure", 5)
+        # Restart cleared the simulated monitor. Confirm the offscreen worker
+        # first, then reconnect and verify its visible output.
+        win.wait_for(lambda: call()["packId"] == "manual" and call()["nativeWorkerPid"],
+                     "resume interrupted cold startup", 9)
+        check(call("testMonitor", device="A", width=1920, height=720)["outputReady"], call())
+        check_saved("manual")
+        print("Cold startup resumed after failed replacement", flush=True)
         # Interrupt a cold load. The launcher must be able to finish its
         # handoff while the remembered keyboard screen is still missing.
         (packs / "manual/slow-init").touch()

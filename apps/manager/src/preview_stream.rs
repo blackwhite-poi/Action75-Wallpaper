@@ -1,5 +1,7 @@
-//! A preview is a private, offscreen player. It never uses the installation's
-//! command endpoint, display binding, saved settings or global keyboard input.
+//! Prefer the active player's published frames. Use the isolated renderer
+//! only for unavailable outputs, layered media and private preview clients.
+#[cfg(windows)]
+mod live_frames;
 use eframe::egui::{Color32, ColorImage, Context};
 use serde_json::{Map, Value, json};
 use std::{
@@ -125,6 +127,12 @@ pub struct Stream(Arc<Shared>);
 
 impl Stream {
     pub fn start(root: &Path, id: &str, values: Values, ctx: Context) -> Self {
+        Self::following(root, id, values, ctx, None, false)
+    }
+
+    pub fn following(
+        root: &Path, id: &str, values: Values, ctx: Context, player: Option<u32>, actual_frames: bool,
+    ) -> Self {
         let (stream, requests, exit) = Self::channels(ctx, values);
         let service = stream.0.clone();
         let root = root.to_owned();
@@ -135,7 +143,18 @@ impl Stream {
             .name("preview".into())
             .spawn(move || {
                 let _guard = guard;
-                if let Err(error) = run(&root, &id, &service, requests, exit) {
+                #[cfg(windows)]
+                if actual_frames && let Some(pid) = player {
+                    let original = service.pending.lock().unwrap().values.clone();
+                    if live_frames::run(&root, &id, pid, &service, &requests).is_ok()
+                        || service.closed.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    let mut pending = service.pending.lock().unwrap();
+                    if pending.values.is_none() { pending.values = original; }
+                }
+                if let Err(error) = run(&root, &id, &service, requests, exit, player) {
                     service.fail(error);
                 }
             })
@@ -380,6 +399,7 @@ fn run(
     state: &Shared,
     requests: Receiver<()>,
     exit: Receiver<Completion>,
+    player: Option<u32>,
 ) -> Completion {
     if state.closed.load(Ordering::Acquire) {
         return Ok(());
@@ -397,6 +417,9 @@ fn run(
         .to_string_lossy()
         .into_owned();
     let mut command = Command::new(crate::player(&root));
+    if let Some(pid) = player {
+        command.arg("--preview-follow").arg(pid.to_string());
+    }
     command
         .arg("--root")
         .arg(&root)

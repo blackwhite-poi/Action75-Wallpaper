@@ -102,6 +102,9 @@ pub(crate) struct Resume {
     pipe: Option<String>,
     headless: bool,
     hardware: bool,
+    // 0.5.2 and earlier handed off launch arguments only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    playback: Option<restore::Playback>,
 }
 
 pub(crate) fn status(root: &Path) -> Result<Option<Value>, String> {
@@ -134,6 +137,7 @@ impl Resume {
             pipe,
             headless,
             hardware: s["headlessHardware"] == true,
+            playback: restore::Playback::capture(s),
         })
     }
 
@@ -173,6 +177,22 @@ impl Resume {
 
     pub(crate) fn restore(&self, root: &Path) -> Result<(), String> {
         self.restore_checked(root, |_| Ok(()))
+    }
+
+    fn restore_update(&self, root: &Path) -> Result<(), String> {
+        // Read legacy settings before the replacement player can rewrite them.
+        let expected = self.playback.clone().or_else(|| {
+            let data = root.join("data");
+            restore::Playback::legacy(self.state.as_deref().unwrap_or(&data), self.headless)
+        });
+        // Confirm the process separately. A verified player waiting for a
+        // monitor must remain alive and able to handle the next reconnect.
+        let mut playback = Ok(());
+        self.restore_checked(root, |status| {
+            playback = restore::check_playback(expected.as_ref(), status);
+            Ok(())
+        })?;
+        playback
     }
 
     pub(crate) fn restore_checked(
@@ -358,7 +378,7 @@ pub fn helper_mode() -> Option<i32> {
             }
             return Ok(());
         }
-        let restored = resume.map(|r| r.restore(&root)).transpose();
+        let restored = resume.map(|r| r.restore_update(&root)).transpose();
         if let Err(error) = &restored {
             storage::log(&root, "ERROR", error);
         }
@@ -366,8 +386,11 @@ pub fn helper_mode() -> Option<i32> {
         if failed {
             storage::log(&root, "ERROR", "更新安装失败，重新打开原会话");
         }
-        if failed || restored.is_err() {
+        if failed {
             panel.arg("--update-failed");
+        }
+        if restored.is_err() {
+            panel.arg("--update-restore-failed");
         }
         panel
             .args(["--updated-panel", "--settings", "--root"])

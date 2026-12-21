@@ -18,11 +18,11 @@ pub struct Stage {
     blend: f32,
     reveal: f32,
     ready_at: f64,
-    next_hit: f64,
-    rng: u32,
     sent: Option<(u64, u64)>,
     touch: Option<Pos2>,
     manual: bool,
+    following: Option<u32>,
+    actual_frames: bool,
     card_alpha: f32,
     interactive: bool,
     card_visible: bool,
@@ -33,6 +33,19 @@ pub struct Stage {
     base: Option<Color32>,
     pulse: Option<f64>,
     error: Option<String>,
+    failures: u8,
+    retry_at: f64,
+}
+
+// A collapsed card wakes on a local gesture. The open stage can follow
+// the selected physical device even when another window has focus.
+fn preview_source(status: &serde_json::Value, expanded: bool) -> Option<u32> {
+    if !expanded || (status["previewFrames"] != true &&
+        (status["previewKeyMirror"] != true || status["selectedKeyboardDevices"].as_u64().unwrap_or(0) == 0))
+    {
+        return None;
+    }
+    u32::try_from(status["playerPid"].as_u64()?).ok().filter(|pid| *pid != 0)
 }
 
 impl Manager {
@@ -68,7 +81,6 @@ impl Manager {
             s.cover = None;
             s.color_from = s.current_color(now);
             s.ready_at = now + 0.15;
-            s.next_hit = now + 5.;
             s.card_until = 0.;
             s.base = None;
             s.error = None;
@@ -109,8 +121,14 @@ impl Manager {
             && self.profile.bundle.is_some()
             && !self.selecting
             && self.queued_wallpaper.is_none();
-        // A visible preview can demonstrate a wallpaper without owning
-        // Windows input focus. Only accept physical keys from a focused UI.
+        let following = preview_source(&self.status, expanded && s.interactive);
+        let actual_frames = following.is_some() && self.status["previewFrames"] == true;
+        if ready && expanded && s.stream.is_some()
+            && (s.following != following || s.actual_frames != actual_frames)
+        {
+            s.detach();
+        }
+        // Focused UI input is the fallback for other keyboards and older players.
         let can_interact = ready
             && s.interactive
             && !ctx.wants_keyboard_input()
@@ -133,7 +151,6 @@ impl Manager {
             if pressed {
                 s.pulse = Some(now);
             }
-            s.next_hit = now + 7.;
         }
         // When collapsed a visible card may wake briefly on direct input.
         // No periodic preview, hidden animation or wallpaper wash runs then.
@@ -148,6 +165,11 @@ impl Manager {
                 s.previous = None;
                 s.cover = None;
             }
+        } else if now < s.retry_at {
+            // Key repeats must not bypass backoff or respawn a broken plugin.
+            if s.retry_at.is_finite() {
+                ctx.request_repaint_after(Duration::from_secs_f64(s.retry_at - now));
+            }
         } else if now < s.ready_at && !pressed {
             ctx.request_repaint_after(Duration::from_secs_f64(s.ready_at - now));
         } else {
@@ -155,28 +177,33 @@ impl Manager {
                 ctx.request_repaint_after(Duration::from_secs_f64(s.card_until - now));
             }
             let stream = s.stream.get_or_insert_with(|| {
+                s.following = following;
+                s.actual_frames = actual_frames;
                 s.sent = Some(stamp);
                 s.error = None;
-                Stream::start(&self.root, id, self.profile.values.clone(), ctx.clone())
+                Stream::following(
+                    &self.root, id, self.profile.values.clone(), ctx.clone(), following, actual_frames,
+                )
             });
             if s.sent != Some(stamp) {
                 stream.settings(self.profile.values.clone());
                 s.sent = Some(stamp);
             }
-            if keyboard {
+            if keyboard && s.following.is_none() {
                 ctx.input(|i| {
                     for (code, down) in i.events.iter().filter_map(key_event) {
                         stream.key(0.5, 0.5, &code, down);
-                        s.next_hit = now + 7.;
                     }
                 });
             } else if s.manual {
                 stream.reset();
                 s.touch = None;
             }
-            s.manual = keyboard;
-            s.error = stream.error();
-            if let Some(frame) = stream.take_frame() {
+            s.manual = keyboard && s.following.is_none();
+            if let Some(error) = stream.error() {
+                s.preview_failed(now, error);
+                ctx.request_repaint();
+            } else if let Some(frame) = stream.take_frame() {
                 // Packs without a cover can contribute their first idle frame
                 // once. Keys, subsequent frames and parameter previews never
                 // feed back into the shell color.
@@ -197,29 +224,7 @@ impl Manager {
                     s.texture =
                         Some(ctx.load_texture("live wallpaper", frame, TextureOptions::LINEAR));
                     s.blend_start = now;
-                    s.next_hit = now + 4.5;
                 }
-            }
-            if expanded
-                && can_interact
-                && s.texture.is_some()
-                && s.error.is_none()
-                && ui_style::motion_duration(ctx, 1.) > 0.
-            {
-                if now >= s.next_hit {
-                    if ctx.input(|i| i.pointer.any_down() || !i.keys_down.is_empty()) {
-                        s.next_hit = now + 3.;
-                    } else {
-                        let x = 0.16 + s.random() * 0.68;
-                        let y = 0.18 + s.random() * 0.64;
-                        if let Some(stream) = &mut s.stream {
-                            stream.hit(x, y, pointer_code(id));
-                        }
-                        s.pulse = Some(now);
-                        s.next_hit = now + 5. + f64::from(s.random()) * 4.;
-                    }
-                }
-                ctx.request_repaint_after(Duration::from_secs_f64((s.next_hit - now).max(0.)));
             }
         }
         let duration = ui_style::motion_duration(ctx, ui_style::PANEL);
@@ -332,16 +337,37 @@ impl Stage {
         self.id == id
     }
 
+    fn preview_failed(&mut self, now: f64, error: String) {
+        self.detach();
+        self.texture = None;
+        self.error = Some(error);
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = now + match self.failures {
+            1 => 0.5,
+            2 => 2.,
+            _ => f64::INFINITY,
+        };
+    }
+
+    pub fn retry_failed(&mut self) {
+        if self.failures > 0 && self.error.is_some() {
+            self.suspend();
+            self.error = None;
+        }
+    }
+
     pub fn suspend(&mut self) {
+        self.detach();
+        self.failures = 0;
+        self.retry_at = 0.;
+    }
+
+    fn detach(&mut self) {
         self.stream = None;
         self.touch = None;
         self.manual = false;
+        self.following = None;
         self.sent = None;
-    }
-
-    fn random(&mut self) -> f32 {
-        self.rng = self.rng.wrapping_mul(1664525).wrapping_add(1013904223);
-        (self.rng >> 8) as f32 / 16777216.
     }
 
     fn transition(&mut self, now: f64) {
@@ -436,7 +462,9 @@ impl Stage {
                 .set(slot, shape);
         }
         if let Some(error) = &self.error {
-            let text = if displayed.is_some() {
+            let text = if self.failures > 0 {
+                "实时预览不可用 · 点击重试"
+            } else if displayed.is_some() {
                 "实时预览不可用 · 当前为封面"
             } else {
                 "实时预览不可用"
@@ -454,8 +482,14 @@ impl Stage {
                 egui::FontId::proportional(13.),
                 ui.visuals().text_color().gamma_multiply(opacity),
             );
-            ui.interact(area, ui.id().with("preview-error"), egui::Sense::hover())
-                .on_hover_text(error);
+            let retry = self.failures > 0;
+            let sense = if retry { egui::Sense::click() } else { egui::Sense::hover() };
+            if ui.interact(area, ui.id().with("preview-error"), sense)
+                .on_hover_text(error).clicked() && retry
+            {
+                self.retry_failed();
+                ui.ctx().request_repaint();
+            }
             return;
         } else if displayed.is_none() && self.previous.is_none() {
             painter.text(
@@ -491,13 +525,11 @@ impl Stage {
             let xy = view.uv(pos);
             stream.key(xy.x, xy.y, pointer_code(&self.id), true);
             self.touch = Some(xy);
-            self.next_hit = now + 7.;
             self.pulse = Some(now);
             ui.ctx().request_repaint();
         }
         if !down && let Some(pos) = self.touch.take() {
             stream.key(pos.x, pos.y, pointer_code(&self.id), false);
-            self.next_hit = now + 7.;
         }
     }
 
@@ -548,6 +580,19 @@ mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, RawInput};
     use serde_json::json;
+    #[test]
+    fn open_stage_uses_one_physical_source_and_keeps_local_fallback() {
+        let mut s = json!({"playerPid":42,"selectedKeyboardDevices":1});
+        assert_eq!(preview_source(&s, true), None);
+        s["previewKeyMirror"] = json!(true);
+        assert_eq!(preview_source(&s, true), Some(42));
+        assert_eq!(preview_source(&s, false), None);
+        s["selectedKeyboardDevices"] = json!(0);
+        assert_eq!(preview_source(&s, true), None);
+        s["previewFrames"] = json!(true);
+        assert_eq!(preview_source(&s, true), Some(42));
+    }
+
     fn key(key: Key, pressed: bool) -> Event {
         Event::Key {
             key,
@@ -565,6 +610,27 @@ mod tests {
             key_event(&key(Key::ArrowLeft, true)),
             Some(("ArrowLeft".into(), true))
         );
+    }
+
+    #[test]
+    fn preview_backoff_stops_after_two_retries_and_manual_retry_only_resets_the_preview() {
+        let mut stage = Stage::default();
+        stage.id = "active".into();
+        stage.sent = Some((1, 9));
+        stage.manual = true;
+        stage.preview_failed(1., "error".into());
+        assert_eq!(stage.retry_at, 1.5);
+        assert!(!stage.manual && stage.sent.is_none() && stage.stream.is_none());
+        stage.preview_failed(1.5, "error".into());
+        assert_eq!(stage.retry_at, 3.5);
+        stage.preview_failed(3.5, "error".into());
+        assert!(stage.retry_at.is_infinite());
+        stage.retry_failed();
+        assert!(stage.error.is_none() && stage.failures == 0 && stage.retry_at == 0.);
+        assert_eq!(stage.id, "active");
+        stage.preview_failed(10., "error".into());
+        stage.suspend();
+        assert_eq!(stage.retry_at, 0.);
     }
 
     #[test]

@@ -5,11 +5,13 @@
     {
       "id": "sonar",
       "label": "光环",
+      "labelEn": "Ring",
       "controls": [
         {
           "id": "glow",
           "type": "slider",
           "label": "亮度",
+          "labelEn": "Brightness",
           "default": 1,
           "min": 0,
           "max": 2,
@@ -22,37 +24,44 @@
         {
           "id": "reach",
           "label": "扩散范围",
+          "labelEn": "Spread",
           "type": "slider",
           "default": 1,
           "min": 0.5,
           "max": 1.4,
           "step": 0.05,
           "unit": "×",
+          "unitEn": "×",
           "binding": {
             "target": "effectScale"
           },
           "surface": "foreground"
         }
       ],
-      "entity": "光环"
+      "entity": "光环",
+      "entityEn": "Ring"
     },
     {
       "id": "background",
       "label": "背景",
+      "labelEn": "Background",
       "controls": [
         {
           "id": "backgroundStyle",
           "type": "select",
           "label": "背景",
+          "labelEn": "Background",
           "default": 0,
           "options": [
             {
               "value": 0,
-              "label": "原作"
+              "label": "原作",
+              "labelEn": "Original"
             },
             {
               "value": 1,
-              "label": "纯色"
+              "label": "纯色",
+              "labelEn": "Solid"
             }
           ],
           "appearance": "style",
@@ -69,11 +78,13 @@
           "id": "backgroundBrightness",
           "type": "slider",
           "label": "背景亮度",
+          "labelEn": "Background brightness",
           "default": 1,
           "min": 0,
           "max": 2,
           "step": 0.05,
           "unit": "×",
+          "unitEn": "×",
           "appearance": "brightness",
           "surface": "background",
           "advanced": false,
@@ -88,11 +99,13 @@
           "id": "backgroundHue",
           "type": "slider",
           "label": "背景色相",
+          "labelEn": "Background hue",
           "default": 0,
           "min": 0,
           "max": 360,
           "step": 1,
           "unit": "°",
+          "unitEn": "°",
           "appearance": "hue",
           "surface": "background",
           "advanced": false,
@@ -107,11 +120,13 @@
           "id": "backgroundSaturation",
           "type": "slider",
           "label": "背景饱和度",
+          "labelEn": "Background saturation",
           "default": 1,
           "min": 0,
           "max": 2,
           "step": 0.05,
           "unit": "×",
+          "unitEn": "×",
           "appearance": "saturation",
           "surface": "background",
           "advanced": false,
@@ -126,6 +141,7 @@
           "id": "backgroundColor",
           "type": "color",
           "label": "背景颜色",
+          "labelEn": "Background color",
           "default": [
             255,
             255,
@@ -139,7 +155,8 @@
           }
         }
       ],
-      "entity": "底板"
+      "entity": "底板",
+      "entityEn": "Base"
     }
   ]
 }

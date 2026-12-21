@@ -40,7 +40,7 @@ pub fn show_with_limit(
     let mut trace = Trace::default();
     let selected_preset = |id: &str| palettes.iter().copied().find(|p| p["id"] == id);
     let name = selected_preset(&settings.palette)
-        .and_then(|p| p["name"].as_str())
+        .and_then(|p| action75_manager::i18n::display(p, "name", "nameEn"))
         .unwrap_or("选择配色");
     let mut selected = None;
     ui.spacing_mut().button_padding.y = 3.;
@@ -53,7 +53,7 @@ pub fn show_with_limit(
             ui.set_min_width(218.);
             for p in palettes {
                 let Some(id) = p["id"].as_str() else { continue };
-                let name = p["name"].as_str().unwrap_or(id);
+                let name = action75_manager::i18n::display(p, "name", "nameEn").unwrap_or(id);
                 let cs = if id == "custom" {
                     settings.palette_colors.clone()
                 } else {

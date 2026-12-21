@@ -33,6 +33,59 @@ def rect(h):
 def displayed(h,host):
     return win.visible(h) and not iconic(h) and rect(h)==rect(host)
 
+def check_denied_order(call, top, host, pack_id, control, opaque, worker, hide_bar, check_bars):
+    def monitor(**fields):
+        call("testMonitor", device="A", width=640, height=360, **fields)
+    def set_opacity(value):
+        call("setPackSettings", id=pack_id, values={control:value})
+    def saved():
+        return call("getPackSettings", id=pack_id)["values"][control]
+    def check_mode(mode):
+        status=call("status")
+        assert status["desktopLayerMode"]==mode and not status["desktopLayerPending"],status
+        assert status["outputReady"] and status["desktopLayerVisible"] and not status["error"],status
+        assert status["nativeWorkerPid"]==worker and status["mediaBackgroundReady"],status
+        assert not win.visible(host)
+        if mode!="child":
+            surface,=top("Action75DesktopSurface")
+            assert displayed(surface,host)
+            style=win.api(win.USER,"GetWindowLongW",W.LONG,W.HWND,C.c_int)(surface,-20)
+            assert style & 0x08080020 == 0x08080020 and not style & 8,hex(style)
+    for mode,all_denied in (("regional",False),("independent",True)):
+        monitor(desktopAccessDenied=True,desktopAnchorsDenied=all_denied)
+        original=saved()
+        call("previewPackSettings", id=pack_id, values={control:opaque/2},compactReply=True)
+        check_mode(mode)
+        assert saved()==original==opaque
+        for value in (opaque/2,0):
+            set_opacity(value)
+            assert saved()==value
+            check_mode(mode)
+        if not all_denied:
+            set_opacity(opaque)
+    # A real overlapping fixture window below the independent surface is unsafe.
+    hide_bar(False)
+    check_bars(False)
+    win.wait_for(lambda:call("status")["desktopLayerPending"],"independent surface yields")
+    assert not win.visible(host) and not any(map(win.visible,top("Action75DesktopSurface")))
+    assert saved()==0
+    set_opacity(opaque)
+    assert win.visible(host) and not call("status")["desktopLayerPending"]
+    # First attempt with no safe placement. Save, read and restore automatically.
+    set_opacity(opaque/2)
+    status=call("status")
+    assert status["desktopLayerPending"] and not status["outputReady"] and status["error"],status
+    assert not win.visible(host) and saved()==opaque/2
+    hide_bar(True)
+    check_bars(True)
+    win.wait_for(lambda:call("status")["desktopLayerActive"],"autonomous retry after overlap")
+    check_mode("independent")
+    monitor()
+    win.wait_for(lambda:call("status")["desktopLayerMode"]=="child","return to desktop")
+    check_mode("child")
+    set_opacity(opaque)
+    print(pack_id,"access denied, regional/independent, yield, save, recovery passed",flush=True)
+
 def check_shell_variant(layout,call,top,child,host,progman,background,pack_id,control):
     """Use the manager's preview and commit sequence on a private Explorer layout."""
     shell_dpi={"unaware":0,"system-aware":1}.get(layout,2)
@@ -74,6 +127,7 @@ def check_shell_variant(layout,call,top,child,host,progman,background,pack_id,co
         for x,y,width,height in ((-1440,-900,1440,2560),(1440,-720,1920,720)):
             call("testMonitor",device="A",x=x,y=y,width=width,height=height)
             assert rect(host)==(x,y,x+width,y+height)
+            win.wait_for(lambda:call("status")["outputReady"],"resized output restored")
             adjust(False)
         assert move(background,None,0,0,3200,1800,0x14)
         adjust(True)
@@ -213,6 +267,7 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     assert win.visible(host) and call("status")["nativeWorkerPid"]==worker
                 else:
                     if layout == "modern":
+                        check_denied_order(call,top,host,pack_id,control,opaque,worker,hide_taskbar,check_taskbars)
                         # Fail a child bind, then fail both routes. A failed
                         # preview/save cannot replace the worker or profile.
                         original=call("getPackSettings",id=pack_id)
@@ -324,8 +379,9 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     popup=top("Action75DesktopSurface")[0]
                     show_sync(popup,6)  # SW_MINIMIZE leaves WS_VISIBLE set.
                     assert iconic(popup)
-                    win.wait_for(lambda:displayed(popup,host),"minimized popup recovery")
-                    assert sibling(popup,2)==parent_window
+                    # ShowWindow restores visibility before positionPopup restores z-order.
+                    win.wait_for(lambda:displayed(popup,host) and sibling(popup,2)==parent_window,
+                                 "minimized popup geometry and z-order recovery")
                     check_session_lock(popup)
                     assert move(parent_window,None,-100,-50,3200,1800,0x14)
                     # No settings change or user action should be needed to reattach.
@@ -442,6 +498,9 @@ with tempfile.TemporaryDirectory(prefix="a75-desktop-qa-") as temp:
     exercise(root,"modern","native",rollback_target=legacy)
     print("DX12 output recovery clears its stale error",flush=True)
     log=(root/"logs/player.log").read_text(encoding="utf8")
+    for marker in ("CreateWindowExW.child win32=5","SetWindowPos.popup win32=5",
+                   "mode=regional","mode=independent","desktop-layer resumed","uiAccess="):
+        assert marker in log,marker
     for marker in ("desktop-layer fallback","SetWindowPos.child win32=",
                    "bind.child injected-composition-failure","bind.popup injected-composition-failure"):
         assert marker in log,marker

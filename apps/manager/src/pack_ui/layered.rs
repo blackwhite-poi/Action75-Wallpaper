@@ -70,6 +70,7 @@ fn is_background(group: &Value, item: &Value) -> bool {
 struct Section<'a> {
     key: &'a str,
     title: &'a str,
+    title_en: Option<&'a str>,
     controls: Vec<&'a Value>,
     playback: Option<&'a Value>,
 }
@@ -79,24 +80,40 @@ impl<'a> Section<'a> {
         Self {
             key,
             title,
+            title_en: None,
             controls: Vec::new(),
             playback: None,
         }
     }
 
+    fn with_english(mut self, title: Option<&'a str>) -> Self {
+        self.title_en = title;
+        self
+    }
+
     fn matches(&self, c: &Value, query: &str) -> bool {
         query.is_empty()
-            || self.title.to_lowercase().contains(query)
-            || (self.key.is_empty() && master_label(c).contains(query))
-            || ["label", "id"]
+            || action75_manager::i18n::matches(self.title, query)
+            || self.title_en.is_some_and(|s| s.to_lowercase().contains(query))
+            || c["palettes"].as_array().into_iter().flatten().any(|p| {
+                ["name", "nameEn"].iter().any(|k| name(p, k)
+                    .is_some_and(|s| action75_manager::i18n::matches(s, query)))
+            })
+            || (self.key.is_empty() && action75_manager::i18n::matches(master_label(c), query))
+            || c["options"].as_array().into_iter().flatten().any(|o| {
+                ["label", "labelEn"].iter().any(|k| name(o, k)
+                    .is_some_and(|s| action75_manager::i18n::matches(s, query)))
+            })
+            || ["label", "labelEn", "id"]
                 .iter()
-                .any(|&key| name(c, key).is_some_and(|s| s.to_lowercase().contains(query)))
+                .any(|&key| name(c, key).is_some_and(|s| action75_manager::i18n::matches(s, query)))
     }
 
     fn visible(&self, values: &Map<String, Value>, query: &str) -> bool {
         self.playback.is_some_and(|group| {
             self.matches(group, query)
                 || "播放随机间隔顺序".contains(query)
+                || "playback random interval order".contains(query)
                 || group["controls"]
                     .as_array()
                     .into_iter()
@@ -117,6 +134,12 @@ pub(super) struct Layout<'a> {
 }
 
 impl<'a> Layout<'a> {
+    #[cfg(test)]
+    pub(super) fn expand_for_test(&mut self) {
+        // An empty search shows every section without forcing color popups open.
+        self.view.search = Some(String::new());
+    }
+
     pub(super) fn build(groups: &'a [Value]) -> Self {
         let mut result = Self::default();
         let mut common = HashMap::new();
@@ -152,11 +175,16 @@ impl<'a> Layout<'a> {
                 .copied()
                 .or(name(group, "entity"))
                 .unwrap_or(label);
-            let mut background = Section::new(id, title);
-            let mut effects = Section::new(id, name(group, "advancedLabel").unwrap_or(label));
-            let mut secondary = Section::new(id, name(group, "advancedLabel").unwrap_or(label));
+            // Keep the original entity and section keys for grouping and UI state.
+            let label_en = name(group, "labelEn");
+            let entity_en = name(group, "entityEn").or_else(|| (title == label).then_some(label_en).flatten());
+            let advanced = name(group, "advancedLabel").unwrap_or(label);
+            let advanced_en = name(group, "advancedLabelEn").or_else(|| (advanced == label).then_some(label_en).flatten());
+            let mut background = Section::new(id, title).with_english(entity_en);
+            let mut effects = Section::new(id, advanced).with_english(advanced_en);
+            let mut secondary = Section::new(id, advanced).with_english(advanced_en);
             if variant_playback::is_group(group) {
-                let mut playback = Section::new(id, label);
+                let mut playback = Section::new(id, label).with_english(label_en);
                 playback.playback = Some(group);
                 result.pages[Page::Details as usize].push(playback);
             }
@@ -173,7 +201,7 @@ impl<'a> Layout<'a> {
                 } else if basic {
                     let target = &mut result.pages[Page::Common as usize];
                     let idx = *common.entry(key).or_insert_with(|| {
-                        target.push(Section::new(key, title));
+                        target.push(Section::new(key, title).with_english(entity_en));
                         target.len() - 1
                     });
                     target[idx].controls.push(c);
@@ -238,6 +266,7 @@ impl<'a> Layout<'a> {
                 let width = (ui.available_width() - 30.).max(60.);
                 let r = ui.add(
                     egui::TextEdit::singleline(input)
+                        .layouter(&mut action75_manager::i18n::editable)
                         .id_salt("parameter-query")
                         .hint_text("搜索所有参数")
                         .desired_width(width)
@@ -261,7 +290,17 @@ impl<'a> Layout<'a> {
                         continue;
                     }
                     let active = state.page == page;
-                    let text = RichText::new(label).size(14.);
+                    let text = if action75_manager::i18n::english() {
+                        let short = match page {
+                            Page::Common => "Main",
+                            Page::Background if width < 64. => "Base",
+                            Page::Background => "Backdrop",
+                            Page::Details => "Details",
+                        };
+                        RichText::new(short).size(if width < 60. { 11. } else { 13. })
+                    } else {
+                        RichText::new(label).size(14.)
+                    };
                     let r = ui.add_sized(
                         [width, 29.],
                         egui::Button::new(if active { text.strong() } else { text.weak() })
@@ -354,7 +393,12 @@ impl<'a> Layout<'a> {
                         s.key.is_empty() && page == Page::Background,
                     );
                 };
-                let heading = RichText::new(s.title).size(15.).strong();
+                let title = if action75_manager::i18n::english() {
+                    s.title_en.unwrap_or(s.title)
+                } else {
+                    s.title
+                };
+                let heading = RichText::new(title).size(15.).strong();
                 if long && self.view.search.is_none() && !s.key.is_empty() && !all {
                     egui::CollapsingHeader::new(heading)
                         .id_salt(("section", page, s.key, s.title))
@@ -385,7 +429,10 @@ fn master_rank(c: &Value) -> Option<u8> {
     (c["appearance"] == "brightness" && c["advanced"] != true).then_some(1)
 }
 
-pub(super) fn master_label(c: &Value) -> &'static str {
+pub(super) fn master_label(c: &Value) -> &str {
+    if action75_manager::i18n::english() && let Some(label) = name(c, "labelEn") {
+        return label;
+    }
     if c["id"] == "backgroundOpacity" {
         "背景不透明度"
     } else {

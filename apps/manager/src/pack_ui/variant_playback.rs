@@ -109,7 +109,7 @@ pub(super) fn show(
         };
         variants.push(Variant {
             id,
-            label: option["label"].as_str().ok_or("播放选项缺少名称")?,
+            label: action75_manager::i18n::display(option, "label", "labelEn").ok_or("播放选项缺少名称")?,
             value,
             checked,
         });
@@ -151,7 +151,7 @@ pub(super) fn show(
 
     let group_id = group["id"].as_str().unwrap_or(selection_id);
     ui.push_id(("variant-playback", group_id, selection_id), |ui| {
-        ui.label(RichText::new(group["label"].as_str().unwrap_or("播放选项")).strong());
+        ui.label(RichText::new(action75_manager::i18n::display(group, "label", "labelEn").unwrap_or("播放选项")).strong());
         let warning_id = ui.id().with("last-variant");
         let mut blocked = ui.data(|data| data.get_temp::<bool>(warning_id).unwrap_or(false));
         let was_blocked = blocked;
@@ -212,7 +212,7 @@ pub(super) fn show(
         }
         if count_checked > 1 {
             let mut enabled = values.get(randomize_id).unwrap_or(&randomize["default"]) == true;
-            let label = randomize["label"].as_str().unwrap_or("随机播放");
+            let label = action75_manager::i18n::display(randomize, "label", "labelEn").unwrap_or("随机播放");
             let response = ui
                 .push_id(randomize_id, |ui| ui.checkbox(&mut enabled, label))
                 .inner;
@@ -228,8 +228,7 @@ pub(super) fn show(
         let hint = if legacy {
             "达到次数时，从当次按键的位置放一发烟火"
         } else {
-            interval["label"]
-                .as_str()
+            action75_manager::i18n::display(interval, "label", "labelEn")
                 .unwrap_or("达到设定次数时触发效果")
         };
         let response = ui

@@ -1,6 +1,8 @@
 #include "PlayerConfig.h"
+#include "GameInputPreference.h"
 #include "RawKeyboard.h"
 #include "MonitorSelection.h"
+#include "preview_mirror_test.h"
 
 #include <cmath>
 #include <filesystem>
@@ -34,6 +36,20 @@ bool close(float actual, double expected) {
 }
 
 void configTests(const std::filesystem::path& root) {
+    action75::GameInputPreference game;
+    require(!game.takeRestore(true), "Legacy settings default to normal input");
+    game.manualRequest();
+    require(!game.enabled, "Cancelled first request must not opt in");
+    require(game.set(true) && !game.set(true), "Ready saves once");
+    game.load(game.enabled);
+    require(!game.takeRestore(false) && game.takeRestore(true), "Wait for eligible hardware");
+    require(!game.takeRestore(true) && game.enabled, "No automatic retry after UAC cancellation");
+    game.load(true);
+    game.manualRequest();
+    require(!game.takeRestore(true), "Manual request supersedes delayed restore");
+    game.set(false);
+    game.load(game.enabled);
+    require(!game.takeRestore(true), "Disable survives restart");
     const auto base = read(root / "existing-resources" / "finalmouse" / "action75-ue-keymap.json");
     const auto calibration = read(root / "assets" / "defaults" / "fm-calibration.json");
     const auto config = action75::PlayerConfig::fromDocuments(base, calibration);
@@ -313,6 +329,9 @@ void monitorRecoveryTests() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--mirror-test")
+            return mirror_test::child(std::stoul(argv[2]));
+        mirror_test::run();
         const auto root = argc > 1 ? std::filesystem::u8path(argv[1]) :
             std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
         configTests(root);

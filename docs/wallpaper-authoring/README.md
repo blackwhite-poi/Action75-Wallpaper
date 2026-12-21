@@ -23,6 +23,8 @@ flowchart LR
 
 ## Agent 工作顺序
 
+新壁纸随包提供中英文名称和面板文字。按[双语字段表](parameter-contract.md#新壁纸自带英文)填写，交付前用 `--require-english` 检查最终目录。可参考[潮汐信标](../../examples/native-wallpapers/tidal-signal/pack/settings.json)。
+
 1. **把想法写成可以验收的场景。** 写清待机画面、按下一次会发生什么、松开或连按怎么处理、动效怎么结束、要开放哪些参数。把「点击水面」落实成实体键在校准中心激起波纹。用户指定鼠标拖拽或交互时，另外检查副屏窗口和独占模式。
 2. **选能复用的实现。** 改背景、图集、已实现的配色或参数，做独立壁纸包。需要自定义物理、全屏折射、角色或游戏输入时，使用[原生插件接口](../../skills/action75-wallpaper-author/references/native.md)。可直接参考[独立键盘小游戏](../../examples/native-wallpapers/key-game/README.md)。[实现路线与文件地图](implementation.md)
    参数可以用 JSON 模板组合并展开为独立的 `settings.json`。已有 14 款壁纸的对照配方可选。[参数模板与校验](templates/README.md) · [参数规范、旧包兼容与批量检查](parameter-contract.md)

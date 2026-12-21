@@ -58,7 +58,7 @@ pub fn report(controller_renderer: &str, status: &Value, error: &str) -> String 
     if !error.is_empty() {
         let _ = write!(report, "\n最近错误 {error}");
     }
-    report
+    action75_manager::i18n::tr(&report)
 }
 
 pub fn working_set_bytes(process: HANDLE) -> Option<u64> {

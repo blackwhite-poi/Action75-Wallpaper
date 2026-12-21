@@ -1,6 +1,8 @@
 """Real DX11/12 frames from a private manager stream. Never inject desktop input."""
 
+import ctypes as c
 import hashlib
+import os
 import json
 from pathlib import Path
 import shutil
@@ -18,13 +20,33 @@ def check(value, detail):
         raise AssertionError(detail)
 
 
-def exercise(binary, root, pack, backend, hardware):
+def preview_gesture(pid, down):
+    # Only the test child's private message-only preview, never desktop input.
+    user = c.windll.user32
+    find = user.FindWindowExW
+    find.restype = c.c_void_p
+    find.argtypes = [c.c_void_p, c.c_void_p, c.c_wchar_p, c.c_wchar_p]
+    window = None
+    while window := find(-3, window, "Action75NativeWindow", None):
+        owner = c.c_ulong()
+        user.GetWindowThreadProcessId(c.c_void_p(window), c.byref(owner))
+        if owner.value == pid:
+            ok = user.PostMessageW(c.c_void_p(window), 0x8000 + 92, 4 | (int(down) << 16),
+                                   16384 | (32768 << 16))
+            check(ok, "Could not post the test gesture")
+            return
+    raise AssertionError("Missing private preview window")
+
+
+def exercise(binary, root, pack, backend, hardware, follow=False):
     name = "Action75PreviewTest-" + uuid.uuid4().hex
     pipe = Path(r"\\.\pipe") / name
-    state = root / ("preview-" + pack)
+    state = root / ("preview-" + pack + ("-follow" if follow else ""))
     state.mkdir()
     args = [binary, "--headless-test", "--pipe", name, "--root", root,
             "--state-dir", state, "--preview-stream"]
+    if follow:
+        args.extend(["--preview-follow", str(os.getpid())])
     if hardware:
         args.append("--headless-hardware")
     with subprocess.Popen(args, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as player:
@@ -84,6 +106,14 @@ def exercise(binary, root, pack, backend, hardware):
             time.sleep(.18)
             check(len(frames) == 1, "Idle frame was redrawn")
             call("previewKey", ok=False, x=1.1, y=0, down=True)
+            if follow:
+                check(not status["rawInputRegistered"], "Preview installed a second input sink")
+                preview_gesture(player.pid, True)
+                wait_for(lambda: len(set(frames)) > 1, "Physical gesture did not change preview pixels")
+                held = call("status")
+                check(held["previewDownEvents"] == 1 and not held["previewUpEvents"], held)
+                preview_gesture(player.pid, False)
+                wait_for(lambda: call("status")["previewUpEvents"] == 1, "Release was lost")
             point = call("previewKey", x=.4, y=.6, down=True)
             check(point["accepted"] and point["code"] and abs(point["x"] - .4) < .001, point)
             wait_for(lambda: len(set(frames)) > 1, "Gesture did not affect pixels")
@@ -93,6 +123,10 @@ def exercise(binary, root, pack, backend, hardware):
             call("previewKey", code="KeyA", down=False)
             call("previewKey", reset=True)
             call("pause")
+            if follow:
+                preview_gesture(player.pid, True)
+                time.sleep(.05)
+                check(call("status")["previewDownEvents"] == 1, "Paused gesture should be ignored")
             count = call("status")["framesRendered"]
             time.sleep(.2)
             check(count == call("status")["framesRendered"], "Paused preview still rendering")
@@ -129,4 +163,5 @@ if __name__ == "__main__":
         shutil.copytree(source / "examples/native-wallpapers/tidal-signal/pack", library / "tidal-signal")
         for pack, backend in [("afterimage", "D3D11"), ("tidal-signal", "D3D12")]:
             exercise(binary, root, pack, backend, "--hardware" in sys.argv)
+            exercise(binary, root, pack, backend, "--hardware" in sys.argv, follow=True)
         check(not (root / "logs").exists(), "Preview touched the installation logs")
