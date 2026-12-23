@@ -1,5 +1,7 @@
 # Action75 Wallpaper
 
+**简体中文** · [English](README.en.md)
+
 让 Action75 键盘的每一次敲击都落在画面里。按下一个键，在对应的位置点亮恒星、敲碎玻璃，或溅开一滴水彩。
 
 **[下载 Windows 版](https://github.com/blackwhite-poi/Action75-Wallpaper/releases/latest)**　·　[浏览在线壁纸](https://github.com/blackwhite-poi/Action75-Wallpaper-Library)　·　[首次连接](#首次连接)　·　[常见问题](#常见问题)　·　[制作壁纸](#制作并接入自己的壁纸)
