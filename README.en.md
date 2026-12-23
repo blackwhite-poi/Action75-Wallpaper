@@ -10,17 +10,18 @@ Bring every keystroke to life on your Action75 keyboard display. Press a key to 
 
 **The complete edition includes 52 interactive wallpapers.** It adds 31 designs to the original 21 and updates Water Ripples. The [four Christmas wallpapers](CHRISTMAS-LICENSE.txt) and [32 wallpapers in this collection](BUNDLE-LICENSE.txt) are distributed as closed-source packages, free for personal, non-commercial use. Commercial use requires prior written permission from the rights holder. Actual contents vary by installer version.
 
-Select Black Hole, choose a different accretion disk color scheme in the **General** on the right, and press a few keys to see the stars light up. The live preview updates as you adjust the settings. Select **Hide preview** to make more room for browsing wallpapers.
+Select Black Hole, choose a different accretion disk color scheme in the **General** section on the right, and press a few keys to see the stars light up. The live preview updates as you adjust the settings. Select **Hide preview** to make more room for browsing wallpapers.
 
 ## Getting started
 
 **System requirements:** 64-bit Windows 10 (version 2004 or later) or Windows 11. Download the installer from **Assets** on the [Releases page](https://github.com/blackwhite-poi/Action75-Wallpaper/releases/latest), run it, and connect your keyboard.
 
-The application supports English. To switch languages, open **Settings → Language** and select **English**. The interface screenshots were captured using the Chinese language setting.
+On a fresh installation, the connection screen may open in Chinese. Use the setup screenshot below as a visual reference, then switch to English after completing the initial connection.
 
 1. Press **Win + P** and select **Extend** to use the keyboard display as a separate monitor.
 2. Launch the application. On the Connect Action75 screen, select the display on your keyboard. Its resolution is **1920 × 720**. Matching secondary displays are marked **Candidate**. If the list is empty, check the Windows projection mode and cable connection, then click **Refresh**.
-3. Under Keyboard input, select **Action75** and click Get started. Open **Library**, choose a wallpaper, and press a few keys to try it.
+3. Under Keyboard input, select **Action75** and click **Get started** (the button at the bottom of the connection screen).
+4. After connecting, open **Settings → Language** and select **English**. Open **Library**, choose a wallpaper, and press a few keys to try it.
 
 <details>
 <summary>View the initial connection screen</summary>
