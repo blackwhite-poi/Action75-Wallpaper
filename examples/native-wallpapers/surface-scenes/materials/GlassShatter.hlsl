@@ -74,7 +74,11 @@ float4 backdropVS(uint vertex : SV_VertexID) : SV_Position {
 float4 backdropPS(float4 position : SV_Position) : SV_Target {
     float grain = frac(52.9829189 * frac(dot(floor(position.xy), float2(.06711056, .00583715)))) - .5;
     float3 color = glassBackdrop(position.xy / screen.xy) + grain * (.007 * saturate(reflection.a)) * (screen.w != 3);
+#ifdef A75_OPAQUE_OUTPUT
+    return float4(color, 1);
+#else
     return float4(saturate(color) * baseShadow.a, baseShadow.a);
+#endif
 }
 
 struct CrackVertex {
@@ -231,12 +235,11 @@ float2 paneContourPoint(float2 start, float2 end, float2 variation, uint node, f
     return lerp(start, end, along) + outward * (flex * bend);
 }
 
-PaneVertex attachedPaneVS(uint vertex, Impact impact) {
-    PaneVertex result = (PaneVertex)0;
-    if (geometry.w <= 0) {
-        result.position = float4(-3, -3, 0, 1);
-        return result;
-    }
+void attachedPaneVS(uint vertex, Impact impact, out PaneVertex result) {
+    result = (PaneVertex)0;
+    result.position = float4(-3, -3, 0, 1);
+    if (geometry.w <= 0)
+        return;
     // Principal rays are stored in length order. This is their order around the impact.
     static const uint rayOrder[] = {0, 3, 1, 4, 2};
     // Neighboring pieces end at different points along a shared ray, creating T-junctions.
@@ -256,10 +259,8 @@ PaneVertex attachedPaneVS(uint vertex, Impact impact) {
     float2 size = radius * lengths[shape] * (.93 + .15 * variation);
     RayPortion a = tracePaneEdge(impact, leftRay, size.x);
     RayPortion b = tracePaneEdge(impact, rightRay, size.y);
-    if (dot(a.tip, a.tip) == 0 || dot(b.tip, b.tip) == 0) {
-        result.position = float4(-3, -3, 0, 1);
-        return result;
-    }
+    if (dot(a.tip, a.tip) == 0 || dot(b.tip, b.tip) == 0)
+        return;
     uint edge = (vertex % verticesPerAttachedPane) / 3;
     uint corner = vertex % 3;
     bool contour = edge >= 2 * rayEdges;
@@ -289,16 +290,18 @@ PaneVertex attachedPaneVS(uint vertex, Impact impact) {
     result.face.y = angle;
     result.optical = lerp(shadow.rgb * (.48 + .38 * tint), reflection.rgb * .91,
                           (.27 + .42 * tint) * angle);
-    return result;
 }
 
 PaneVertex paneVS(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {
     Impact impact = impacts[instance];
-    if (vertex < attachedVertices)
-        return attachedPaneVS(vertex, impact);
+    PaneVertex result;
+    if (vertex < attachedVertices) {
+        attachedPaneVS(vertex, impact, result);
+        return result;
+    }
     vertex -= attachedVertices;
     Pane pane = panes[uint(impact.motion.w) * uint(geometry.y) + vertex / 6];
-    PaneVertex result = (PaneVertex)0;
+    result = (PaneVertex)0;
     uint index = vertex % 6;
     static const uint corners[] = {0, 1, 2, 0, 2, 3};
     float2 pieceCorner = pane.corners[corners[index]];

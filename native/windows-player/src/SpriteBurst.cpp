@@ -35,13 +35,6 @@ std::string failure(const char *where, HRESULT hr) {
 }
 }
 
-bool SpriteBurst::valid(const Params &p) noexcept {
-  return p.columns >= 1 && p.columns <= 12 && p.rows >= 1 && p.rows <= 12 &&
-         p.columns * p.rows >= 2 && p.columns * p.rows <= 96 &&
-         std::isfinite(p.duration) && p.duration >= .12f && p.duration <= 3.0f &&
-         std::isfinite(p.diameter) && p.diameter >= 48 && p.diameter <= 440;
-}
-
 bool SpriteBurst::load(ID3D11Device *device, const std::filesystem::path &file,
                        Params params, std::string &error, bool forceAtlas2D) {
 #ifdef ACTION75_PACKED_ATLAS

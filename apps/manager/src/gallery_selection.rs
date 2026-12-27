@@ -43,7 +43,8 @@ impl SelectionFrame {
     }
 
     fn follow(&mut self, ctx: &egui::Context, cell: Vec2, columns: usize) -> Vec2 {
-        let duration = ui_style::motion_duration(ctx, ui_style::PANEL);
+        // Tile selection is quicker than revealing the entire preview.
+        let duration = ui_style::motion_duration(ctx, 0.22);
         if self.columns != columns || duration == 0. {
             self.slide = None;
             self.columns = columns;
@@ -91,7 +92,7 @@ impl SelectionFrame {
         let tint = colors.bg_fill.gamma_multiply(0.22);
         let rim = Stroke::new(1_f32, colors.stroke.color.gamma_multiply(0.05));
         let mut shapes = vec![Shape::from(
-            RectShape::new(rect, 9, tint, rim, StrokeKind::Inside).with_round_to_pixels(false),
+            RectShape::new(rect, 14, tint, rim, StrokeKind::Inside).with_round_to_pixels(false),
         )];
         if let Some(mask) = tile.frost {
             // Only the selected card displays this mask. Keep one texture for it.
@@ -116,7 +117,7 @@ impl SelectionFrame {
                 *previous = mask;
             }
             shapes.push(Shape::from(
-                RectShape::filled(rect.shrink(1.), 8, Color32::WHITE.gamma_multiply(0.22))
+                RectShape::filled(rect.shrink(1.), 13, Color32::WHITE.gamma_multiply(0.22))
                     .with_round_to_pixels(false)
                     .with_texture(texture.id(), Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))),
             ));
@@ -132,6 +133,85 @@ mod tests {
     use super::*;
     use egui::{RawInput, ViewportId, vec2};
     use std::time::Duration;
+
+    #[test]
+    fn library_tools_wrap_without_clipping_and_caption_favorite_does_not_select_a_card() {
+        use crate::{InterfaceEdit, Job, Manager};
+        use std::sync::mpsc;
+
+        let root = tempfile::tempdir().unwrap();
+        let (tx, jobs) = mpsc::channel();
+        let (_events, rx) = mpsc::channel();
+        let mut manager = Manager::with_channels(root.path().into(), tx, rx);
+        manager.packs = vec![serde_json::json!({"id":"card","name":"Wallpaper"})].into();
+        manager.status = serde_json::json!({"running":true,"packId":"other"});
+        manager.filter_wallpapers();
+        let ctx = egui::Context::default();
+        ui_style::install_fonts(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut frame = |width, events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 540.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| manager.gallery(ui));
+                },
+            )
+        };
+        for (width, inline) in [(416., false), (560., false), (840., true), (1060., true)] {
+            let output = frame(width, vec![]);
+            let bounds = |label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        let r = t.visual_bounding_rect();
+                        assert!(shape.clip_rect.contains_rect(r), "{width}: {label} clipped");
+                        Some(r)
+                    }
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing {label} at {width}"))
+            };
+            let tabs = ["全部", "互动壁纸", "图片", "视频", "喜欢"].map(bounds);
+            let tools = ["在线壁纸", "导入", "收起预览"].map(bounds);
+            assert_eq!(tools[0].top() < tabs[0].bottom(), inline);
+            let globe = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Circle(c) if (c.radius - 7.).abs() < 0.1 && c.center.x < tools[0].left()
+                    && tools[0].left() - c.center.x < 24. => Some(c.center),
+                _ => None,
+            }).expect("online globe");
+            assert!((globe.y - tools[0].center().y).abs() < 1., "online label off axis");
+            assert!(tabs.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+            assert!(tools.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+            if inline {
+                assert!(tabs[4].right() < tools[0].left());
+            }
+        }
+        let output = frame(1060., vec![]);
+        let cover = output.shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Rect(r) if r.rect.width() > 200.
+                && (r.rect.width() * 0.375 - r.rect.height()).abs() < 1. => Some(r.rect),
+            _ => None,
+        }).unwrap();
+        let heart_visible = |output: &egui::FullOutput| {
+            output.shapes.iter().any(|s| matches!(&s.shape,
+                Shape::Path(path) if path.closed && path.points.len() == 48))
+        };
+        let move_to = |pos| vec![egui::Event::PointerMoved(pos)];
+        assert!(heart_visible(&output));
+        let caption = crate::gallery_card::caption(cover).center();
+        assert!(heart_visible(&frame(1060., move_to(caption))));
+        assert!(heart_visible(&frame(1060., move_to(cover.center()))));
+        let heart = crate::gallery_card::caption(cover).right_center() - vec2(56., 0.);
+        crate::click_at(&mut |events| frame(1060., events), heart);
+        assert!(matches!(
+            jobs.try_recv(),
+            Ok(Job::SaveInterface(InterfaceEdit::Favorite { id, liked: true })) if id == "card"
+        ));
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(manager.status["packId"], "other");
+    }
 
     #[test]
     fn selection_mask_reuses_one_texture_and_releases_it_when_hidden() {

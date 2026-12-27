@@ -1,0 +1,265 @@
+{
+  "lean": "Lean (version 4.8.0, x86_64-w64-windows-gnu, commit df668f00e6c0, Release)",
+  "compiler": "11.2.0",
+  "files_sha256": {
+    "FrameCommit.h": "e82b267284131901afda42b096674023c538cb553aee776243f4b403843b855a",
+    "frame_probe.cpp": "270e11942c396119b25973f3818a279b0270a8a6b8ed63f8a949c459b638b497",
+    "Slot.lean": "9df61ab1f16100ef52a000ac330e0e82c83b9f35828716a943aa3a250c0768ce",
+    "Redraw.lean": "ed16decb0ecc073614fe69836f5f1f090f3481320bdcfd28465f0837c2636101",
+    "PresentationSlot.h": "88b457420c3faf1c8a59e73f4ca205184985039ec58c6e28571e786fa1e9d8d1",
+    "slot_probe.cpp": "161554ef15143bf9b97c0cb1725f471185eb081b1de86fada451843df48c2965",
+    "slot_paths.lean": "b524966da229ab161c333b8f47709dc053cb676092e92404d9ebb1793cae2f1e",
+    "SelectionCommit.h": "3f0e825de0990e8a52bc7a58b91a8f70348fc645469ed60e722b40139fc87384",
+    "selection_probe.cpp": "74858f51b0687bf7807dcc4b48ea3e8c5da29d19d305c26e919ad76447887608",
+    "Selection.lean": "9e119808ea99409ff92bad54ce99c4617711c4b977507c96393a2305dd64f4a4",
+    "ProfileRevision.h": "9e3e1ac514bb25e50c83b98fea233a2cb53dc645a58cda6d9be31f2578f7e528",
+    "profile_probe.cpp": "244cfb0ba7b7dc9fa65f46e601429b3ee2193b70b669c0ff120018d6cbe23951",
+    "ProfileRevision.lean": "5100d22e5cb5edf4f1500c53bbedeca2bac897bddfa56bab8ad55545986d45f5"
+  },
+  "theorem_dependencies": {
+    "ADR5.Negative.same_pack_counterexample": [],
+    "ADR5.Negative.timeout_counterexample": [],
+    "ADR5.Negative.stale_completion_counterexample": [],
+    "ADR5.Negative.premature_cancel_counterexample": [],
+    "ADR5.send_iff": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.can_begin": [
+      "propext"
+    ],
+    "ADR5.stale_complete": [
+      "propext"
+    ],
+    "ADR5.winner_settling": [
+      "propext"
+    ],
+    "ADR5.timeout_pins": [
+      "propext"
+    ],
+    "ADR5.wf_step": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.retired_step": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.retired_run": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.no_resend": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.cancel_retires": [
+      "propext"
+    ],
+    "ADR5.wf_run": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.monotone_step": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.monotone_run": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.new_request_fresh": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.serial_fresh": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.no_old_epoch": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.settled_retires": [
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.retired_no_second_terminal": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.pinned_step": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.pinned_run": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.no_overlap": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.accepted_records": [
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.record_requires_acceptance": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.busy_never_submits": [
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.retriable_exactly_when": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.unknown_no_retry": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.superseded_retires": [],
+    "ADR5.rejected_late_completion": [
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.cancel_in_flight_no_retry": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.old_attempt_stays_out": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.no_duplicate_resolution": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ADR5.queue_progress": [
+      "Quot.sound",
+      "propext"
+    ],
+    "Redraw.accepted_iff": [],
+    "Redraw.revoke_sticky": [
+      "propext"
+    ],
+    "Redraw.keep_redraw": [
+      "propext"
+    ],
+    "Redraw.retry_after_rejection": [
+      "propext"
+    ],
+    "Redraw.wake_lost": [],
+    "Redraw.overlap_is_outside_contract": [],
+    "Selection.wf_step": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.wf_run": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.failed_preserves_active": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.issue_preserves_active": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.late_accept_ignored": [
+      "propext"
+    ],
+    "Selection.accepted_once": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.retired_step": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.never_revives": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.replaced_stays_inactive": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.cleared_stays_inactive": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.rejected_stays_inactive": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.zero_never_accepted": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "Selection.exhausted": [
+      "propext"
+    ],
+    "Selection.failed_replacement_witness": [],
+    "ProfileRevision.survives_iff": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ProfileRevision.retired_forever": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ProfileRevision.exhausted_stays_closed": [],
+    "ProfileRevision.no_wrap": [
+      "Classical.choice",
+      "Quot.sound",
+      "propext"
+    ],
+    "ProfileRevision.last_token_available": []
+  },
+  "cpp_rows": 32,
+  "profile_cases": 343,
+  "selection_traces": 299593,
+  "slot_challenges": 188,
+  "slot_traces": 597870,
+  "slot_paths_sha256": "cccb8c33bec686d4231f0c8e41e86471d469772b8380f3969d483956c37b6d76",
+  "slot_fixtures": 9,
+  "slot_steps": 61
+}

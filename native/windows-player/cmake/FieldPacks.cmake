@@ -1,5 +1,5 @@
-# The player and legacy render probes still compile their own field shaders.
-set(field_native "${CMAKE_CURRENT_LIST_DIR}/..")
+# Compile the player's opaque variants from the standalone wallpaper sources.
+set(field_sources "${ACTION75_ROOT}/examples/native-wallpapers/field-keycap/shaders")
 include("${CMAKE_CURRENT_LIST_DIR}/FieldShaders.cmake")
 
 # The shipped DLLs build against the standalone author project and public ABI.

@@ -1,40 +1,14 @@
-use serde::{Deserialize, Serialize};
+use crate::playback_state::{Playback, Selection};
 use serde_json::Value;
 use std::{
     fs::File,
     io::Read,
     path::Path,
     process::Child,
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Playback {
-    pack: String,
-    revision: Option<String>,
-    paused: Option<bool>,
-    visible: Option<bool>,
-    output_ready: bool,
-    monitor: Option<String>,
-}
-
 impl Playback {
-    pub(super) fn capture(status: &Value) -> Option<Self> {
-        let mut pack = status["packId"].as_str()?;
-        if pack.is_empty() {
-            pack = status["deferredWallpaperId"].as_str().unwrap_or("");
-        }
-        Some(Self {
-            pack: pack.to_owned(),
-            revision: status["importedRevision"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
-            paused: status["paused"].as_bool(),
-            visible: status["visible"].as_bool(),
-            output_ready: status["outputReady"] == true,
-            monitor: status["monitorDevice"].as_str().filter(|id| !id.is_empty()).map(str::to_owned),
-        })
-    }
-
     pub(super) fn legacy(directory: &Path, headless: bool) -> Option<Self> {
         let mut bytes = Vec::new();
         File::open(directory.join("native-player.json")).ok()?
@@ -43,7 +17,7 @@ impl Playback {
             return None;
         }
         let saved: Value = serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).ok()?;
-        let mut expected = Self::capture(&saved)?;
+        let mut expected = Self::for_update(&saved)?;
         expected.output_ready = !headless && !expected.pack.is_empty() && expected.visible != Some(false);
         Some(expected)
     }
@@ -60,26 +34,21 @@ pub(super) fn check_playback(expected: Option<&Playback>, status: &Value) -> Res
         }
         return Ok(());
     };
-    if expected.paused.is_some_and(|v| status["paused"] != v)
-        || expected.visible.is_some_and(|v| status["visible"] != v)
-    {
+    let observed = expected.compare(status);
+    if !observed.controls_match {
         return Err("更新后播放暂停或显示状态与原会话不一致".into());
     }
-    let deferred = !expected.pack.is_empty()
-        && status["monitorConnected"] == false
-        && status["deferredWallpaperId"] == expected.pack;
-    if deferred && !expected.output_ready && status["packId"] == "" {
-        return Ok(()); // The original session was already waiting for this screen.
+    if matches!(observed.selection, Selection::Deferred { .. }) && !expected.output_ready {
+        // No active revision is available until the original screen returns.
+        return Ok(());
     }
-    if expected.output_ready && !expected.pack.is_empty() && (status["outputReady"] != true
-        || expected.monitor.as_ref().is_some_and(|m| status["monitorDevice"] != m.as_str()))
+    if expected.output_ready && !expected.pack.is_empty()
+        && (observed.ready != Some(true) || !observed.monitor_matches)
     {
         return Err(format!("更新后未恢复原键盘屏输出，{}",
             status["monitorError"].as_str().unwrap_or("请检查设备连接")));
     }
-    if status["packId"] != expected.pack
-        || expected.revision.as_ref().is_some_and(|r| status["importedRevision"] != r.as_str())
-    {
+    if observed.selection != Selection::Same {
         return Err(format!("更新后未恢复原壁纸 {}，{}", expected.pack,
             status["error"].as_str().unwrap_or("壁纸或导入版本发生变化")));
     }
@@ -91,68 +60,28 @@ pub(super) fn confirm(
     timeout: Duration,
     mut status: impl FnMut(Duration) -> Result<Option<u32>, String>,
 ) -> Result<(), String> {
-    let mut pending = PendingRestore {
-        child,
-        confirmed: false,
-    };
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(result) = pending.child.try_wait().map_err(|e| e.to_string())? {
-            return Err(format!("恢复播放器失败（{result}）"));
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("恢复播放器超时".into());
-        }
-        let observed = status(remaining)?;
-        if Instant::now() >= deadline {
-            return Err("恢复播放器超时".into());
-        }
-        if let Some(pid) = observed {
-            if pid == pending.child.id() {
-                if let Some(result) = pending.child.try_wait().map_err(|e| e.to_string())? {
-                    return Err(format!("恢复播放器失败（{result}）"));
-                }
-                pending.confirmed = true;
-                return Ok(());
-            }
-            return Err("恢复期间播放器实例已发生变化".into());
-        }
-        thread::sleep(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100)),
-        );
-    }
-}
-
-// A failed restore must not leave an unconfirmed player behind. The stored
-// Child handle identifies only the process created by this restoration attempt.
-struct PendingRestore<'a> {
-    child: &'a mut Child,
-    confirmed: bool,
-}
-
-impl Drop for PendingRestore<'_> {
-    fn drop(&mut self) {
-        if !self.confirmed && self.child.try_wait().ok().flatten().is_none() {
-            if self.child.kill().is_ok() {
-                let _ = self.child.wait();
-            }
-        }
-    }
+    crate::player_start::ChildProbe::Restore(&mut status).confirm(child, timeout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player_start::tests::Fixture;
     use serde_json::json;
+    use std::{thread, time::Instant};
+
+    #[test]
+    fn update_session_matches_the_saved_playback() {
+        crate::playback_state::tests::check_sessions(|before, after| {
+            check_playback(Playback::for_update(before).as_ref(), after).is_ok()
+        });
+    }
 
     #[test]
     fn update_checks_actual_wallpaper_not_just_the_ready_process() {
         let status = json!({"running":true,"packId":"paint","importedRevision":"a",
             "visible":true,"paused":true,"outputReady":true,"monitorDevice":"SCREEN2"});
-        let expected = Playback::capture(&status).unwrap();
+        let expected = Playback::for_update(&status).unwrap();
         assert!(check_playback(Some(&expected), &status).is_ok());
         for (key, value) in [
             ("running", json!(false)), ("paused", json!(false)), ("visible", json!(false)),
@@ -166,9 +95,51 @@ mod tests {
         let detached = json!({"running":true,"paused":true,"visible":true,"monitorConnected":false,
             "deferredWallpaperId":"paint","packId":"","outputReady":false});
         assert!(check_playback(Some(&expected), &detached).is_err());
-        assert!(check_playback(Playback::capture(&detached).as_ref(), &detached).is_ok());
+        assert!(check_playback(Playback::for_update(&detached).as_ref(), &detached).is_ok());
         let stopped = json!({"running":true,"paused":false,"visible":false,"packId":"","outputReady":false});
-        assert!(check_playback(Playback::capture(&stopped).as_ref(), &stopped).is_ok());
+        assert!(check_playback(Playback::for_update(&stopped).as_ref(), &stopped).is_ok());
+    }
+
+    #[test]
+    fn detached_managed_pack_can_wait_for_its_revision_but_cannot_change_it() {
+        let mut actual = json!({"running":true, "paused":false, "visible":true,
+            "packId":"sky", "importedRevision":"r2", "monitorDevice":"",
+            "outputReady":false, "monitorConnected":false});
+        let saved = Playback::for_update(&actual).unwrap();
+        actual["packId"] = json!("");
+        actual["importedRevision"] = json!("");
+        actual["deferredWallpaperId"] = json!("sky");
+        assert!(check_playback(Some(&saved), &actual).is_ok());
+        actual["deferredWallpaperId"] = json!("other");
+        assert!(check_playback(Some(&saved), &actual).is_err());
+        actual["deferredWallpaperId"] = json!("sky");
+        actual["importedRevision"] = json!("r1");
+        assert!(check_playback(Some(&saved), &actual).is_err());
+        actual["packId"] = json!("sky");
+        actual["deferredWallpaperId"] = json!("");
+        assert!(check_playback(Some(&saved), &actual).is_err());
+        actual["importedRevision"] = json!("r2");
+        assert!(check_playback(Some(&saved), &actual).is_ok());
+    }
+
+    #[test]
+    fn update_playback_keeps_the_053_wire_format_and_deferred_identity() {
+        let before = json!({"packId":"", "deferredWallpaperId":"sky", "importedRevision":"",
+            "paused":true, "visible":true, "outputReady":false, "monitorDevice":""});
+        let recorded = serde_json::to_value(Playback::for_update(&before)).unwrap();
+        assert_eq!(recorded, json!({"pack":"sky","revision":null,"paused":true,
+            "visible":true,"output_ready":false,"monitor":null}));
+        let saved: Playback = serde_json::from_value(recorded).unwrap();
+        let mut after = before;
+        after["running"] = json!(true);
+        after["monitorConnected"] = json!(false);
+        assert!(check_playback(Some(&saved), &after).is_ok());
+        after["monitorConnected"] = json!(true);
+        assert!(check_playback(Some(&saved), &after).is_err());
+        after["packId"] = json!("sky");
+        after["deferredWallpaperId"] = json!("");
+        after["outputReady"] = json!(true);
+        assert!(check_playback(Some(&saved), &after).is_ok());
     }
 
     #[test]
@@ -186,36 +157,6 @@ mod tests {
         assert!(check_playback(Playback::legacy(tmp.path(), false).as_ref(), &status).is_err());
         assert!(check_playback(Playback::legacy(tmp.path(), true).as_ref(),
             &json!({"running":true,"packId":"","error":"not found","paused":true})).is_err());
-    }
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    struct Fixture(Child);
-    impl Fixture {
-        fn start() -> Self {
-            let mut command = Command::new(std::env::current_exe().unwrap());
-            command
-                .args(["--ignored", "--nocapture", "restore_child_fixture"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            #[cfg(windows)]
-            command.creation_flags(0x08000000);
-            Self(command.spawn().unwrap())
-        }
-    }
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    #[test]
-    #[ignore = "child-process fixture; started only by restore tests"]
-    fn restore_child_fixture() {
-        thread::sleep(Duration::from_secs(30));
     }
 
     #[test]
@@ -239,14 +180,18 @@ mod tests {
     fn unready_or_replaced_restore_reaps_its_child() {
         for replaced in [false, true] {
             let mut fixture = Fixture::start();
-            let other = fixture.0.id().wrapping_add(1);
-            assert!(
-                confirm(&mut fixture.0, Duration::from_millis(20), |_| {
-                    Ok(replaced.then_some(other))
-                })
-                .is_err()
-            );
+            let mut unrelated = Fixture::start();
+            let result = confirm(&mut fixture.0, Duration::from_millis(100), |_| {
+                Ok(replaced.then_some(unrelated.0.id()))
+            });
+            let expected = if replaced {
+                "恢复期间播放器实例已发生变化"
+            } else {
+                "恢复播放器超时"
+            };
+            assert_eq!(result.unwrap_err(), expected);
             assert!(fixture.0.try_wait().unwrap().is_some());
+            assert!(unrelated.0.try_wait().unwrap().is_none());
         }
     }
 
@@ -280,6 +225,17 @@ mod tests {
             .is_err()
         );
         assert!(fixture.0.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn restore_preserves_a_probe_error_even_after_its_deadline() {
+        let mut child = Fixture::start();
+        let result = confirm(&mut child.0, Duration::from_millis(30), |remaining| {
+            thread::sleep(remaining + Duration::from_millis(5));
+            Err("读取超时".into())
+        });
+        assert_eq!(result.unwrap_err(), "读取超时");
+        assert!(child.0.try_wait().unwrap().is_some());
     }
 
     #[test]

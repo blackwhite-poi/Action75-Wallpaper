@@ -9,23 +9,24 @@ void PixelFluid::step(const std::vector<FluidParticle*>& bodies,float dt,const P
  const unsigned n=static_cast<unsigned>(std::min(bodies.size(),size_t(capacity)));particleCount_=n;pairs_.clear();if(!n)return;
  float maxSpacing=1;for(unsigned i=0;i<n;++i)maxSpacing=std::max(maxSpacing,bodies[i]->spacing);
  const float cell=std::max(6.f,maxSpacing*2.65f);const unsigned cols=unsigned(std::ceil(settings.width/cell))+1,rows=unsigned(std::ceil(settings.height/cell))+1;
- offsets_.assign(cols*rows+1,0);order_.resize(n);pairs_.reserve(capacity*48);
+ offsets_.assign(cols*rows+1,0);order_.resize(n);buckets_.resize(n);pairs_.reserve(capacity*48);
  const auto bucket=[&](const FluidParticle& p){unsigned x=unsigned(std::clamp(int(p.x/cell),0,int(cols)-1)),y=unsigned(std::clamp(int(p.y/cell),0,int(rows)-1));return y*cols+x;};
  const float drag=std::exp(-settings.drag*dt);
  for(unsigned i=0;i<n;++i){auto& p=*bodies[i];p.previousX=p.x;p.previousY=p.y;
   p.vx*=drag;p.vy=(p.vy+settings.gravity*dt)*drag;float limit=std::clamp(p.spacing*70,120.f,720.f),gain=clampLength(p.vx,p.vy,limit);p.vx*=gain;p.vy*=gain;
   p.x+=p.vx*dt;p.y+=p.vy*dt;
-  ++offsets_[bucket(p)+1];
+  ++offsets_[(buckets_[i]=bucket(p))+1];
  }
  for(size_t i=1;i<offsets_.size();++i)offsets_[i]+=offsets_[i-1];cursor_=offsets_;
- for(unsigned i=0;i<n;++i)order_[cursor_[bucket(*bodies[i])]++]=i;
+ for(unsigned i=0;i<n;++i)order_[cursor_[buckets_[i]]++]=i;
  // Dense storms use a deterministic, rotating sample of each populated cell.
  // This bounds neighbour work without an O(n^2) all-pairs fallback.
- for(unsigned i=0;i<n;++i){const auto& a=*bodies[i];unsigned b=bucket(a),cx=b%cols,cy=b/cols,accepted=0;
+ for(unsigned i=0;i<n;++i){const auto& a=*bodies[i];unsigned b=buckets_[i],cx=b%cols,cy=b/cols,accepted=0;
   for(int oy=-1;oy<=1&&accepted<48;++oy)for(int ox=-1;ox<=1&&accepted<48;++ox){int x=int(cx)+ox,y=int(cy)+oy;if(x<0||y<0||x>=int(cols)||y>=int(rows))continue;
    unsigned id=unsigned(y)*cols+unsigned(x),begin=offsets_[id],count=offsets_[id+1]-begin;if(!count)continue;
    unsigned samples=std::min(count,24u),start=count>24?hash(i*37+id*101+serial_*13)%count:0;
-   for(unsigned k=0;k<samples&&accepted<48;++k){unsigned j=order_[begin+(start+k)%count];if(j<=i)continue;const auto& other=*bodies[j];float dx=a.x-other.x,dy=a.y-other.y,h=std::max(a.spacing,other.spacing)*2.4f;
+   // Traverse the identical circular sample without dividing for every neighbour.
+   for(unsigned k=0,next=start;k<samples&&accepted<48;++k){unsigned j=order_[begin+next];if(++next==count)next=0;if(j<=i)continue;const auto& other=*bodies[j];float dx=a.x-other.x,dy=a.y-other.y,h=std::max(a.spacing,other.spacing)*2.4f;
     if(dx*dx+dy*dy<h*h*1.12f){pairs_.push_back({i,j,h,(a.spacing+other.spacing)*.5f,other.mass/(a.mass+other.mass),std::clamp(other.mass/(a.spacing*a.spacing),.2f,4.f),std::clamp(a.mass/(other.spacing*other.spacing),.2f,4.f)});++accepted;}
    }
   }

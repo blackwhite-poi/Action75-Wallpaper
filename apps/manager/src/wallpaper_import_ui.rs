@@ -21,6 +21,7 @@ enum Outcome {
     Cancelled,
     Skipped,
     Confirm(Box<PreparedImport>),
+    Policy(Box<PreparedImport>, action75_manager::execution_policy::Descriptor),
 }
 
 #[derive(Default)]
@@ -34,6 +35,7 @@ enum Phase {
     ),
     Working(mpsc::Receiver<Result<Outcome, String>>),
     Confirm(Box<PreparedImport>),
+    Policy(Box<PreparedImport>, action75_manager::execution_policy::Descriptor),
 }
 
 #[derive(Default)]
@@ -62,6 +64,7 @@ pub struct ImportFlow {
     batch: Option<Batch>,
     report: Option<Report>,
     notice: Option<Result<String, String>>,
+    policy_announced: bool,
     pub reveal: Option<String>,
 }
 
@@ -130,6 +133,7 @@ impl ImportFlow {
         }
         match preparation? {
             Preparation::Installed(receipt) => Ok(Outcome::AlreadyInstalled(receipt)),
+            Preparation::PolicyRequired(pack, policy) => Ok(Outcome::Policy(pack, policy)),
             Preparation::Ready(pack) if pack.update_names().is_some() => match decision {
                 None => Ok(Outcome::Confirm(pack)),
                 Some(Decision::Update) => pack.publish().map(Outcome::Published),
@@ -167,10 +171,7 @@ impl ImportFlow {
                 .line_segment([c + egui::vec2(dx, -1.5), c + egui::vec2(0., 1.5)], stroke);
         }
         if available {
-            let frame = egui::Frame::popup(ui.style())
-                .inner_margin(6)
-                .corner_radius(8);
-            egui::Popup::menu(&interactive).frame(frame).show(|ui| {
+            egui::Popup::menu(&interactive).show(|ui| action75_manager::popup_style::menu(ui, |ui| {
                 ui.set_width(184.);
                 ui.spacing_mut().item_spacing.y = 2.;
                 ui.spacing_mut().button_padding.x = 10.;
@@ -190,7 +191,7 @@ impl ImportFlow {
                     }
                     let row = egui::Button::new(label)
                         .frame_when_inactive(false)
-                        .min_size(egui::vec2(ui.available_width(), 30.));
+                        .min_size(egui::vec2(ui.available_width(), 34.));
                     if ui
                         .add(row)
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -200,7 +201,7 @@ impl ImportFlow {
                         ui.close();
                     }
                 }
-            });
+            }));
         }
     }
 
@@ -291,6 +292,15 @@ impl ImportFlow {
                 };
                 self.phase = Phase::Idle;
                 self.progress = None;
+                if let Ok(Outcome::Policy(pack, policy)) = result {
+                    if self.batch.as_ref().is_some_and(|batch| batch.stopping) {
+                        self.discard(ctx, pack, Outcome::Cancelled);
+                        return vec![];
+                    }
+                    self.policy_announced = false;
+                    self.phase = Phase::Policy(pack, policy);
+                    return vec![];
+                }
                 if let Ok(Outcome::Confirm(pack)) = result {
                     if self.batch.as_ref().is_some_and(|batch| batch.stopping) {
                         self.discard(ctx, pack, Outcome::Cancelled);
@@ -324,7 +334,7 @@ impl ImportFlow {
                     Ok(Outcome::Cancelled | Outcome::Skipped) => {
                         self.notice = Some(Ok("已取消导入".into()))
                     }
-                    Ok(Outcome::Confirm(_)) => unreachable!(),
+                    Ok(Outcome::Confirm(_) | Outcome::Policy(_, _)) => unreachable!(),
                     Err(error) => self.failed(error),
                 }
             }
@@ -438,7 +448,36 @@ impl ImportFlow {
         }
     }
 
-    pub fn confirm(&mut self, ctx: &egui::Context) {
+    pub(crate) fn execution_choice_visible(&self) -> bool {
+        matches!(self.phase, Phase::Policy(_, _)) && self.policy_announced
+    }
+
+    pub fn confirm(&mut self, root: &Path, ctx: &egui::Context, capture_geometry: bool) {
+        use action75_manager::execution_policy::{self, ModalChoice};
+        if let Phase::Policy(_, policy) = &self.phase {
+            let stop = self.batch.as_ref().is_some_and(|batch| batch.stopping);
+            let choice = if stop { Some(ModalChoice::Cancel) }
+                else {
+                    let (choice, geometry) = execution_policy::modal_geometry(ctx, "import-execution-policy", policy);
+                    if capture_geometry {
+                        let scale = geometry.pixels_per_point;
+                        action75_manager::storage::log(root, "INFO", &format!(
+                            "execution-choice screenshot geometry sandbox_x_px={} sandbox_y_px={} ordinary_x_px={} ordinary_y_px={} pixels_per_point={scale:.3}",
+                            (geometry.sandbox.x*scale).round() as i32, (geometry.sandbox.y*scale).round() as i32,
+                            (geometry.ordinary.x*scale).round() as i32, (geometry.ordinary.y*scale).round() as i32,
+                        ));
+                    }
+                    if !self.policy_announced {
+                        self.policy_announced = true;
+                        // QA can wait on an actual rendered modal without storing the
+                        // user's package path, ID, hash, or execution choice.
+                        action75_manager::storage::log(root, "INFO", "external execution choice modal shown source=import");
+                    }
+                    choice
+                };
+            if let Some(choice) = choice { self.resolve_policy(ctx, choice); }
+            return;
+        }
         if let Some(report) = &mut self.report {
             report.details(ctx);
             return;
@@ -449,7 +488,7 @@ impl ImportFlow {
         let Some((installed, proposed)) = pack.update_names() else {
             return;
         };
-        let modal = egui::Modal::new(egui::Id::new("wallpaper-import-update")).show(ctx, |ui| {
+        let modal = action75_manager::popup_style::show(ctx, egui::Id::new("wallpaper-import-update"), |ui| {
             ui.set_width(380.);
             ui.heading("更新壁纸？");
             ui.add_space(8.);
@@ -466,7 +505,7 @@ impl ImportFlow {
                 && batch.has_more()
             {
                 ui.add_space(8.);
-                ui.checkbox(&mut batch.remember, "对本批后续的更新使用相同选择");
+                ui.add(crate::frost::toggle(&mut batch.remember, "对本批后续的更新使用相同选择", true));
             }
             ui.add_space(12.);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -493,6 +532,26 @@ impl ImportFlow {
                 None
             };
             self.resolve_update(ctx, decision);
+        }
+    }
+
+    fn resolve_policy(&mut self, ctx: &egui::Context, choice: action75_manager::execution_policy::ModalChoice) {
+        use action75_manager::execution_policy::ModalChoice;
+        let Phase::Policy(pack, policy) = std::mem::take(&mut self.phase) else { return; };
+        match choice {
+            ModalChoice::Cancel => {
+                if let Some(batch) = &mut self.batch { batch.stopping = true; }
+                self.discard(ctx, pack, Outcome::Cancelled);
+            }
+            ModalChoice::Choose(mode) => {
+                let decision = self.batch.as_ref().and_then(|batch| batch.decision);
+                let progress = Arc::new(ImportProgress::default());
+                self.progress = Some(progress.clone());
+                self.run(ctx, move || {
+                    let result = pack.approve_and_trial(policy, mode, Some(&progress.cancelled));
+                    Self::finish_preparation(result, &progress, decision)
+                });
+            }
         }
     }
 

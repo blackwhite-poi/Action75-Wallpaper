@@ -290,7 +290,7 @@ struct Scene {
     }
 
     bool init_pipeline() {
-        if (FAILED(device->CreateVertexShader(g_vs, sizeof(g_vs), nullptr, &vs))) return false;
+        if (FAILED(device->CreateVertexShader(g_vs_main, sizeof(g_vs_main), nullptr, &vs))) return false;
         if (FAILED(device->CreatePixelShader(g_ps_sim, sizeof(g_ps_sim), nullptr, &psSim))) return false;
         if (FAILED(device->CreatePixelShader(g_ps_display, sizeof(g_ps_display), nullptr, &psDisplay))) return false;
         D3D11_BUFFER_DESC b{};

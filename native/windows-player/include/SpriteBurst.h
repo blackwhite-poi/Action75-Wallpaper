@@ -15,7 +15,12 @@ public:
     float duration = 0, diameter = 0; // Seconds; pixels at 720 pixels of display height.
     bool multiply = false;
   };
-  static bool valid(const Params &p) noexcept;
+  static bool valid(const Params &p) noexcept {
+    return p.columns >= 1 && p.columns <= 12 && p.rows >= 1 && p.rows <= 12 &&
+           p.columns * p.rows >= 2 && p.columns * p.rows <= 96 &&
+           std::isfinite(p.duration) && p.duration >= .12f && p.duration <= 3.0f &&
+           std::isfinite(p.diameter) && p.diameter >= 48 && p.diameter <= 440;
+  }
   // The caller loads into a fresh instance and swaps only after all assets succeed.
   bool load(ID3D11Device *device, const std::filesystem::path &file,
             Params params, std::string &error, bool forceAtlas2D=false);

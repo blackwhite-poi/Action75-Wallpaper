@@ -184,14 +184,26 @@ fn screen(ui: &egui::Ui, rect: Rect, m: &Value, index: usize, compact: bool) -> 
 
 fn paint_grid(ui: &egui::Ui, area: Rect) {
     let v = ui.visuals();
+    let base = if v.dark_mode {
+        egui::Color32::from_black_alpha(98)
+    } else {
+        egui::Color32::from_white_alpha(151)
+    };
+    ui.painter().rect(
+        area,
+        16,
+        base,
+        Stroke::new(1_f32, v.weak_text_color().gamma_multiply(0.15)),
+        StrokeKind::Inside,
+    );
 
     // Batch the quiet alignment dots into one mesh, drawn only while visible.
     let mut mesh = egui::Mesh::default();
     let dot = v.weak_text_color().gamma_multiply(0.30);
-    for y in (8..area.height() as usize).step_by(18) {
-        for x in (8..area.width() as usize).step_by(18) {
+    for y in (10..(area.height() - 8.) as usize).step_by(20) {
+        for x in (10..(area.width() - 8.) as usize).step_by(20) {
             let pt = area.min + vec2(x as f32, y as f32);
-            mesh.add_colored_rect(Rect::from_center_size(pt, vec2(1., 1.)), dot);
+            mesh.add_colored_rect(Rect::from_center_size(pt, vec2(1.4, 1.4)), dot);
         }
     }
     ui.painter().add(mesh);
@@ -204,9 +216,11 @@ pub fn topology(ui: &mut egui::Ui, monitors: &[Value], layout: layout::Layout) -
         ui.weak("暂无显示器信息");
         return None;
     }
-    let height = (ui.ctx().content_rect().height() * 0.46).clamp(202., 475.0);
+    let height = (ui.ctx().content_rect().height() - 416.)
+        .min(ui.available_width() * 0.62)
+        .clamp(202., 460.);
     let size = vec2(ui.available_width(), height);
-    let viewport = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(14.);
+    let viewport = Rect::from_min_size(egui::Pos2::ZERO, size).shrink(20.);
     if layout == layout::Layout::Overlap && guide::conflict_map(ui, monitors, size) {
         // Only rows may be clicked when two hit regions intersect.
         if monitors

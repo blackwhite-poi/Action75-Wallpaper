@@ -1,5 +1,6 @@
 #include "PlayerConfig.h"
 #include "GameInputPreference.h"
+#include "InputRelay.h"
 #include "RawKeyboard.h"
 #include "MonitorSelection.h"
 #include "preview_mirror_test.h"
@@ -53,7 +54,7 @@ void configTests(const std::filesystem::path& root) {
     const auto base = read(root / "existing-resources" / "finalmouse" / "action75-ue-keymap.json");
     const auto calibration = read(root / "assets" / "defaults" / "fm-calibration.json");
     const auto config = action75::PlayerConfig::fromDocuments(base, calibration);
-    require(config.keys.size() == 83, "Actual Action75 mapping must contain all 83 hardware keys");
+    require(config.keys().size() == 83, "Actual Action75 mapping must contain all 83 hardware keys");
     require(config.deviceGroup == "VID_1CA6&PID_1A0B", "Default device must select Action75 USB group");
     require(config.revision == calibration.value("revision", std::string{}), "Preserve calibration revision");
     for (const auto& key : base["keys"]) {
@@ -79,7 +80,7 @@ void configTests(const std::filesystem::path& root) {
     const auto withFn = action75::PlayerConfig::fromDocuments(base, partial);
     const auto fn = withFn.fnKey();
     require(fn && fn->code == "Fn" && fn->usage == 0 && close(fn->x, 0.70) && close(fn->y, 0.91) &&
-            withFn.keys.size() == config.keys.size(), "Place Fn between its calibrated neighbors");
+            withFn.keys().size() == config.keys().size(), "Place Fn between its calibrated neighbors");
     auto invalid = partial;
     invalid["points"]["UnknownKey"] = {{"x",0.5},{"y",0.5}};
     rejects([&] { action75::PlayerConfig::fromDocuments(base, invalid); }, "Reject unknown calibration key");
@@ -102,12 +103,12 @@ void configTests(const std::filesystem::path& root) {
     auto retained = config;
     std::string error;
     require(!retained.tryReload(root / "__missing_native_core_test_root__", error), "Reload failure must be reported");
-    require(!error.empty() && retained.keys.size() == config.keys.size() &&
+    require(!error.empty() && retained.keys().size() == config.keys().size() &&
             retained.findCode("KeyA")->x == config.findCode("KeyA")->x &&
             retained.revision == config.revision, "Invalid reload must preserve last valid mapping");
 
     // Every real mapped key must have a matching Windows scan translation.
-    for (const auto& key : config.keys) {
+    for (const auto& key : config.keys()) {
         bool found = false;
         for (std::uint16_t scan = 1; scan < 128; ++scan) for (const bool ext : {false,true}) {
             const auto translated = action75::translateScan(scan, ext, false, 0);
@@ -145,7 +146,7 @@ void calibrationRecoveryTests(const std::filesystem::path& root) {
     const auto user = fixture / "data" / "fm-calibration.json";
     const auto preset = action75::PlayerConfig::load(fixture);
     const auto expected = read(fixture / relativePreset);
-    require(preset.calibrationError.empty() && preset.revision.empty() && preset.keys.size() == 83 &&
+    require(preset.calibrationError.empty() && preset.revision.empty() && preset.keys().size() == 83 &&
             close(preset.findCode("Escape")->x, expected["points"]["Escape"]["x"].get<double>()),
             "Missing user calibration should use the packaged preset");
 
@@ -159,7 +160,7 @@ void calibrationRecoveryTests(const std::filesystem::path& root) {
         std::ofstream(user, std::ios::binary) << invalid;
         const auto fallback = action75::PlayerConfig::load(fixture);
         require(!fallback.calibrationError.empty() && fallback.revision.empty() &&
-                fallback.keys.size() == preset.keys.size() &&
+                fallback.keys().size() == preset.keys().size() &&
                 fallback.findCode("Escape")->x == preset.findCode("Escape")->x,
                 "Damaged user calibration must fall back as a whole");
         std::string error;
@@ -286,10 +287,123 @@ void inputTests() {
         require(!held.heldWithout(ShortcutSource, usage), "A hook-only modifier cannot prove device ownership");
         require(!held.transition(1, usage, true) && held.heldWithout(ShortcutSource, usage),
                 "Raw Input confirms a modifier even when it arrived through the hook first");
+        require(!held.sharedHold(usage), "Shortcut hook is not a second hardware keyboard");
         require(!held.transition(1, usage, false) && !held.heldWithout(ShortcutSource, usage),
                 "The hook cannot keep a physically released modifier eligible for matching");
         held.clear();
     }
+}
+
+// Compare two independent Raw Input receivers to the physical union. A new
+// helper starts empty, even if one or both keyboards have never released A.
+void inputHandoffSequences() {
+    using Source = action75::InputRoute::Source;
+    constexpr unsigned steps = 6, sequences = 1u << (3 * steps);
+    for (bool helperFirst : {false, true}) {
+        for (unsigned sequence = 0; sequence < sequences; ++sequence) {
+            action75::KeyboardState local, helper;
+            action75::InputRoute route;
+            bool pressed[2]{}, paired = false;
+            for (unsigned i = 0; i < steps; ++i) {
+                // A down/up on either device, unplug either, switch, display reset.
+                const unsigned event = (sequence >> (3 * i)) & 7u;
+                const DWORD time = 10 * (i + 1);
+                if (event >= 6) {
+                    const bool handoff = event == 6;
+                    if (handoff) helper.clear();
+                    const bool game = route.game() != handoff;
+                    route.reset(game ? Source::Game : Source::Local, time);
+                    paired = false;
+                    continue;
+                }
+                const bool remove = event >= 4, down = event == 0 || event == 2;
+                const unsigned device = remove ? event - 4 : event / 2;
+                const bool before = pressed[0] || pressed[1];
+                pressed[device] = down;
+                const bool changed = before != (pressed[0] || pressed[1]);
+                const bool expected = changed && (down || paired);
+                if (expected) paired = down;
+                unsigned delivered = 0;
+                auto feed = [&](action75::KeyboardState &state, Source source) {
+                    const bool edge = remove ? !state.removeDevice(device + 1).empty()
+                                             : state.transition(device + 1, 4, down);
+                    if (edge && route.accept(source, 4, down, time, time + 1, local.sharedHold(4)))
+                        ++delivered;
+                };
+                if (route.game() && helperFirst) feed(helper, Source::Game);
+                feed(local, Source::Local);
+                if (route.game() && !helperFirst) feed(helper, Source::Game);
+                if (delivered != unsigned(expected))
+                    throw std::runtime_error("Input union mismatch, sequence=" + std::to_string(sequence) +
+                        " step=" + std::to_string(i) + " helperFirst=" + std::to_string(helperFirst));
+            }
+        }
+    }
+    std::cout << "PASS: " << 2 * sequences << " dual-keyboard, display reset and helper sequences\n";
+}
+
+action75::DisplayIdentity testDisplay(DWORD pid) {
+    return {L"test-port-" + std::to_wstring(pid), L"test-unit-" + std::to_wstring(pid)};
+}
+
+int claimFromOtherInstallation(DWORD owner) {
+    action75::DisplayClaims claims;
+    auto screen = testDisplay(owner);
+    screen.path[0] = L'T';
+    if (claims.acquire({screen.path, {}})) return 1;
+    screen.path += L"-changed";
+    if (claims.acquire(screen)) return 2;
+    screen.serial += L"-other";
+    if (!claims.acquire(screen)) return 3;
+    // Simulate an older installation's hidden control window on a private,
+    // synthetic rectangle. Never show it or acquire input.
+    WNDCLASSW wc{};
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.lpszClassName = L"Action75NativeWindow";
+    if (!RegisterClassW(&wc)) return 4;
+    auto host = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, -12000, -9000,
+                                500, 200, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!host) return 5;
+    action75::DisplayClaims peer;
+    // Only foreign windows should be considered. The parent owns our test surface.
+    if (peer.legacyConflict({-12000, -9000, -11500, -8800})) return 7;
+    if (!peer.legacyConflict({-11000, -8000, -10500, -7800})) return 6;
+    DestroyWindow(host);
+    return 0;
+}
+
+void monitorOwnershipTests() {
+    const auto id = testDisplay(GetCurrentProcessId());
+    {
+        action75::DisplayClaims owner;
+        require(!owner.acquire({}), "Cannot lock an unidentified device");
+        require(owner.acquire(id) && owner.acquire(id), "A topology recheck lost its own binding");
+        WNDCLASSW wc{};
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.lpszClassName = L"Action75NativeWindow";
+        require(RegisterClassW(&wc) != 0, "Cannot register legacy test class");
+        auto host = CreateWindowExW(0, wc.lpszClassName, L"", WS_POPUP, -11000, -8000,
+                                    500, 200, nullptr, nullptr, wc.hInstance, nullptr);
+        require(host != nullptr, "Cannot create hidden legacy probe");
+        std::wstring exe(32768, 0);
+        exe.resize(GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size())));
+        auto cmd = L"\"" + exe + L"\" --claim-test " + std::to_wstring(GetCurrentProcessId());
+        STARTUPINFOW si{sizeof(si)};
+        PROCESS_INFORMATION child{};
+        require(CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                               nullptr, nullptr, &si, &child) != FALSE, "Cannot start second player probe");
+        CloseHandle(child.hThread);
+        DWORD code = 1;
+        WaitForSingleObject(child.hProcess, 5000);
+        GetExitCodeProcess(child.hProcess, &code);
+        CloseHandle(child.hProcess);
+        DestroyWindow(host);
+        require(code == 0, "Another process stole the display, leaked a port or missed a legacy conflict");
+    }
+    action75::DisplayClaims successor;
+    require(successor.acquire(id), "Destroying the owner must release both keys");
 }
 
 void monitorRecoveryTests() {
@@ -307,7 +421,29 @@ void monitorRecoveryTests() {
     current.push_back(reconnected);
     require(resolveMonitor(current, keyboard) == &current.back(),
             "The same target must resolve after a GDI name change");
+    current[1].device = reconnected.device;
+    require(!resolveMonitor(current, keyboard), "A GDI source must map to exactly one display");
+    current[1].device = unrelated.device;
+    auto damagedPath = keyboard.path;
+    damagedPath.push_back(0);
+    damagedPath += L"stale-suffix";
+    require(!resolveMonitor(current, {damagedPath, {}}), "An embedded NUL must not match a path prefix");
+    current.back().identity.serial.clear();
+    require(!resolveMonitor(current, keyboard), "A recorded serial cannot silently disappear");
+    current.back().identity = keyboard;
+    current[1].identity.path = L"ORIGINAL-TARGET-INTERFACE";
+    require(!resolveMonitor(current, keyboard), "A duplicate interface cannot be disambiguated by serial");
+    current[1].identity = unrelated.identity;
+    current[1].identity.serial = keyboard.serial;
+    require(!resolveMonitor(current, keyboard), "A matching port cannot rescue an ambiguous serial");
+    current[1].identity = unrelated.identity;
+    require(action75::matchesOutput(current, keyboard, reconnected.device, reconnected.bounds),
+            "The confirmed output must allow pointer protection");
+    require(!action75::matchesOutput(current, keyboard, reconnected.device, unrelated.bounds),
+            "A stale HWND rectangle must release pointer protection");
     current.back().identity.path = L"new-port-interface";
+    require(!action75::matchesOutput(current, keyboard, reconnected.device, reconnected.bounds),
+            "Serial remapping requires player revalidation before the guard can clip again");
     require(resolveMonitor(current, keyboard) == &current.back(),
             "An unambiguous hardware serial must survive a port change");
     require(!resolveMonitor(current, {keyboard.path, {}}),
@@ -318,11 +454,11 @@ void monitorRecoveryTests() {
     current.back().primary = true;
     require(!resolveMonitor(current, keyboard), "Reconnection cannot cover a new primary display");
     current.back().primary = false;
-    require(!resolveMonitor(current, {}), "A saved legacy display name cannot establish identity");
-    require(resolveMonitor(current, {}, true) == &current.back(), "Find a unique new keyboard display");
+    require(!resolveMonitor(current, {{}, keyboard.serial}), "A damaged binding lacks a target path");
+    require(!resolveMonitor(current, {}), "A unique 1920x720 display is not an explicit binding");
     reconnected.identity.path = L"another-keyboard";
     current.push_back(reconnected);
-    require(!resolveMonitor(current, {}, true), "Several 1920x720 displays require explicit selection");
+    require(!resolveMonitor(current, {}), "Several 1920x720 displays require explicit selection");
 }
 
 } // namespace
@@ -331,12 +467,16 @@ int main(int argc, char** argv) {
     try {
         if (argc == 3 && std::string(argv[1]) == "--mirror-test")
             return mirror_test::child(std::stoul(argv[2]));
+        if (argc == 3 && std::string(argv[1]) == "--claim-test")
+            return claimFromOtherInstallation(std::stoul(argv[2]));
+        monitorOwnershipTests();
         mirror_test::run();
         const auto root = argc > 1 ? std::filesystem::u8path(argv[1]) :
             std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().parent_path();
         configTests(root);
         calibrationRecoveryTests(root);
         inputTests();
+        inputHandoffSequences();
         monitorRecoveryTests();
         std::cout << "PASS: calibration, scan translation, device filtering, key state and display identity recovery\n";
         return 0;

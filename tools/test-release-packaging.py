@@ -17,8 +17,8 @@ from zipfile import ZipFile
 
 from release_build import OUTPUTS, build_inputs, build_release, validate_receipt
 from release_payload import (
-    GAME_INPUT, ROOT, WORKER, digest, external_wallpaper_assets, inventory, release_files, stage_assets,
-    wallpaper_abi, write_pack_entries,
+    DATA_WORKER, GAME_INPUT, ROOT, WORKER, digest, external_wallpaper_assets, inventory, release_files, stage_assets,
+    installer_name, wallpaper_abi, write_pack_entries,
 )
 from release_qa_binaries import snapshot, verify_binaries, verify_input_status
 
@@ -26,6 +26,18 @@ from release_qa_binaries import snapshot, verify_binaries, verify_input_status
 SOURCE = runpy.run_path(str(ROOT / "tools/package-source.py"))
 RESTORE = runpy.run_path(str(ROOT / "tools/restore-wallpaper-assets.py"))
 LIBRARY = runpy.run_path(str(ROOT / "tools/package-wallpaper-library.py"))
+
+
+class InstallerLabelTests(unittest.TestCase):
+    def test_beta_preserves_version_and_qa_identity(self):
+        for qa, beta, expected in (
+            (False, False, "Action75-Wallpaper-Setup-0.5.3-x64.exe"),
+            (False, True, "Action75-Wallpaper-Setup-0.5.3-beta-x64.exe"),
+            (True, False, "Action75-Wallpaper-QA-Setup-0.5.3-x64.exe"),
+            (True, True, "Action75-Wallpaper-QA-Setup-0.5.3-beta-x64.exe"),
+        ):
+            with self.subTest(qa=qa, beta=beta):
+                self.assertEqual(installer_name("0.5.3", qa=qa, beta=beta), expected)
 
 
 class InstalledUpdate(unittest.TestCase):
@@ -46,6 +58,20 @@ class InstalledUpdate(unittest.TestCase):
         (self.app / GAME_INPUT).write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "Action75GameInput"):
             verify_binaries(self.app, self.receipt)
+
+    def test_legacy_rollback_detects_leftover_data_worker(self):
+        data = self.app / DATA_WORKER
+        data.unlink()
+        with self.assertRaises(FileNotFoundError):
+            snapshot(self.app, legacy=True)
+        original = snapshot(self.app, allow_missing_data_worker=True)
+        self.assertNotIn(DATA_WORKER.as_posix(), original)
+        verify_binaries(self.app, original, allow_missing_data_worker=True)
+        with self.assertRaises(FileNotFoundError):
+            verify_binaries(self.app, self.receipt)
+        data.write_bytes(b"candidate")
+        with self.assertRaisesRegex(RuntimeError, "Action75DataWorker"):
+            verify_binaries(self.app, original, allow_missing_data_worker=True)
 
     def test_legacy_rollback_detects_leftover_helper(self):
         helper = self.app / GAME_INPUT
@@ -97,6 +123,7 @@ class ReleasePackaging(unittest.TestCase):
         self.write("tools/release-assets.json", json.dumps(manifest))
         for file in manifest["files"]:
             self.write(file, "release asset")
+        self.write("EULA.txt", "\ufeffAction75 软件许可协议")
         for pack_id, files in manifest["wallpapers"].items():
             for file in files:
                 contents = json.dumps({"id": pack_id}) if file == "manifest.json" else "wallpaper asset"
@@ -141,8 +168,12 @@ class ReleasePackaging(unittest.TestCase):
         write_pack_entries(self.root, entries, wallpapers=payload / "wallpapers-native")
         text = entries.read_text("ascii")
         self.assertEqual(len(text.splitlines()), 52)
-        self.assertEqual(text.count("CanInstallPack('stillwater',"), 1)
-        self.assertEqual(text.count(digest(payload / "BUNDLE-LICENSE.txt")), 32)
+        self.assertEqual(text.count("CanInstallPack('stillwater')"), 1)
+        fingerprints = Path(str(entries) + ".stock.iss").read_text("ascii")
+        self.assertIn(digest(payload / "wallpapers-native/cw-snow/wallpaper.dll"), fingerprints)
+        self.assertIn(digest(ROOT / "wallpapers-native/stillwater/wallpaper.dll"), fingerprints)
+        self.assertIn(digest(ROOT / "wallpapers-native/afterimage/wallpaper.dll"), fingerprints)
+        self.assertIn(digest(payload / "wallpapers-native/afterimage/wallpaper.dll"), fingerprints)
         guards = Path(str(entries) + ".protect.iss").read_text("ascii").splitlines()
         self.assertEqual(guards, [
             "  ProtectImportedPack(" + line.split("CanInstallPack(", 1)[1] + ";"
@@ -155,6 +186,57 @@ class ReleasePackaging(unittest.TestCase):
         assets = inventory(self.root, wallpapers=library)
         self.assertEqual(len(assets["wallpapers"]), 21)
         self.assertEqual(wallpaper_abi(assets, "stillwater"), 2)
+
+    def test_uninstall_retains_guards_when_a_smaller_edition_reuses_the_install(self):
+        for count, library in [(17, None), (21, self.staged_collection(extended=False))]:
+            entries = self.root / f"{count}.iss"
+            write_pack_entries(self.root, entries, wallpapers=library)
+            self.assertEqual(len(entries.read_text("ascii").splitlines()), count)
+            guards = Path(str(entries) + ".protect.iss").read_text("ascii").splitlines()
+            self.assertEqual(len(guards), 52)
+            for name in ("gd-reeds", "cw-snow", "fir-bells"):
+                self.assertIn(f"  ProtectImportedPack('{name}');", guards)
+            records = Path(str(entries) + ".stock.iss").read_text("ascii")
+            old = inventory()["bundleFingerprints"]["gd-reeds"][0]
+            self.assertIn(old["wallpaper.dll"][0], records)
+
+    def test_paintball_material_revisions_are_indivisible(self):
+        assets = inventory()
+        records = assets["bundleFingerprints"]["paintball-native"]
+        baked = set(assets["generatedWallpaperFiles"]["paintball-native"])
+        self.assertTrue(baked)
+        previous = [r for r in records if baked.isdisjoint(r)]
+        self.assertEqual(len(previous), 2)
+        optimized, = [r for r in records if not baked.isdisjoint(r)]
+        self.assertEqual(set(optimized), set(previous[0]) | baked)
+        materials = [name for name in previous[0] if name.endswith(".efkmatd")]
+        self.assertTrue(materials)
+        for name in materials:
+            self.assertTrue(all(len(r[name]) == 1 for r in records))
+            self.assertNotEqual(previous[0][name], previous[1][name])
+            self.assertEqual(optimized[name], previous[0][name])
+        for name in ("scene.json", "wallpaper.dll"):
+            self.assertTrue(all(optimized[name][0] not in r[name] for r in previous))
+
+    def test_optimized_upgrade_guards_preserve_whole_release_trees(self):
+        assets = inventory()
+        registry = json.loads((ROOT / "tools/official-wallpaper-trust.json").read_bytes())
+        for pack_id in ["paintball-native", *assets["christmasPacks"]]:
+            with self.subTest(pack=pack_id):
+                records = assets["bundleFingerprints"][pack_id]
+                releases = [r for r in registry["records"] if r["id"] == pack_id]
+                self.assertGreaterEqual(len(releases), 2)
+                for release in releases:
+                    # Each official tree must match exactly one complete upgrade
+                    # record. Legacy JSON line endings can have alternatives.
+                    files = release["files"]
+                    matches = [r for r in records if r.keys() == files.keys()
+                               and all(value in r[name] for name, value in files.items())]
+                    self.assertEqual(len(matches), 1)
+                    self.assertEqual(matches[0]["wallpaper.dll"], [files["wallpaper.dll"]])
+                    if release["provenance"] != "published-v0.5.3-exact":
+                        # New guards must not authorize hybrids of old and new files.
+                        self.assertEqual(matches[0], {name: [h] for name, h in files.items()})
 
     def test_public_zip_never_takes_licensed_water_from_full_staging(self):
         library = self.staged_collection()
@@ -193,8 +275,8 @@ class ReleasePackaging(unittest.TestCase):
             inventory(self.root, wallpapers=library)
 
     def test_upgrade_recognizes_public_water_files_in_both_line_endings(self):
-        setup = (ROOT / "tools/setup.iss").read_text("utf-8-sig")
-        guard = setup.split("function PublicWater(", 1)[1].split("function CanInstallPack(", 1)[0]
+        records = inventory()["bundleFingerprints"]["stillwater"]
+        guard, = [record for record in records if "LICENSE.txt" not in record]
         for name in inventory()["wallpapers"]["stillwater"]:
             data = (ROOT / "wallpapers-native/stillwater" / name).read_bytes()
             variants = [data]
@@ -203,7 +285,7 @@ class ReleasePackaging(unittest.TestCase):
                 variants = [lf, lf.replace(b"\n", b"\r\n")]
             for value in variants:
                 fingerprint = hashlib.sha256(value).hexdigest()
-                self.assertIn(f"MatchesFile(Dir + '{name}', '{fingerprint}')", guard)
+                self.assertIn(fingerprint, guard[name])
 
     def test_library_catalog_urls_match_manager_and_legacy_staging(self):
         manager = (ROOT / "apps/manager/src/online_wallpapers.rs").read_text("utf-8")
@@ -248,6 +330,53 @@ class ReleasePackaging(unittest.TestCase):
         for name in ("folder%2Fsample.zip", "folder%5Csample.zip", "样" * 43 + ".zip"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 LIBRARY["archive_name"]("packs/" + name)
+
+    def test_explicit_inventory_cannot_ship_or_replace_user_state(self):
+        for name in ("data/app-settings.json", "Data/execution-policy.v1.dat"):
+            with self.subTest(name=name):
+                assets = inventory()
+                assets["files"].append(name)
+                self.write("tools/release-assets.json", json.dumps(assets))
+                self.write(name, "private state")
+                destination = self.root / ("payload-" + Path(name).stem)
+                with self.assertRaisesRegex(ValueError, "user state"):
+                    stage_assets(self.root, destination)
+                self.assertFalse(destination.exists())
+                with self.assertRaisesRegex(ValueError, "user state"):
+                    SOURCE["write_archive"](self.root, self.root / "release")
+
+    def test_installer_and_source_ship_the_same_license_documents(self):
+        documents = ("EULA.txt", "LICENSE", "LICENSING.md", "Licenses/Apache-2.0.txt",
+                     "BUNDLE-LICENSE.txt", "CHRISTMAS-LICENSE.txt")
+        for name in documents:
+            shutil.copyfile(ROOT / name, self.root / name)
+        # Preserve v0.5.3's Apache text across LF and CRLF checkouts.
+        original = (self.root / "Licenses/Apache-2.0.txt").read_bytes().replace(b"\r\n", b"\n")
+        self.assertEqual(hashlib.sha256(original).hexdigest(),
+                         "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30")
+        self.assertNotEqual((self.root / "LICENSE").read_bytes().replace(b"\r\n", b"\n"), original)
+        payload = self.root / "payload"
+        stage_assets(self.root, payload)
+        with ZipFile(SOURCE["write_archive"](self.root, self.root / "release")) as archive:
+            for name in documents:
+                expected = (ROOT / name).read_bytes()
+                self.assertEqual((payload / name).read_bytes(), expected)
+                self.assertEqual(archive.read("ACTION75-0.3.1/" + name), expected)
+
+    def test_license_omissions_or_unreadable_eula_fail_before_packaging(self):
+        for omitted in ("EULA.txt", "LICENSE", "LICENSING.md", "Licenses/Apache-2.0.txt"):
+            assets = inventory()
+            assets["files"].remove(omitted)
+            self.write("tools/release-assets.json", json.dumps(assets))
+            for external in (False, True):
+                with self.subTest(omitted=omitted, external=external), self.assertRaisesRegex(ValueError, "license"):
+                    release_files(self.root, include_external=external)
+        self.write("tools/release-assets.json", json.dumps(inventory()))
+        for content in (b"missing BOM", b"\xef\xbb\xbf  ", b"\xef\xbb\xbf\xff", b"\xef\xbb\xbfa\x00b"):
+            (self.root / "EULA.txt").write_bytes(content)
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                stage_assets(self.root, self.root / "payload")
+            self.assertFalse((self.root / "payload").exists())
 
     def test_shared_inventory_excludes_personal_files_and_old_payload(self):
         self.write("wallpapers-native/personal-import/manifest.json", '{"id": "personal-import"}')
@@ -388,6 +517,15 @@ class ReleasePackaging(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Action75WallpaperWorker"):
                 validate_receipt(self.root, receipt)
             worker.write_bytes(original)
+            data_worker = receipt.parent / OUTPUTS[DATA_WORKER]
+            original_data = data_worker.read_bytes()
+            data_worker.unlink()
+            with self.assertRaisesRegex(ValueError, "Action75DataWorker"):
+                validate_receipt(self.root, receipt)
+            data_worker.write_bytes(b"data worker copied from another build")
+            with self.assertRaisesRegex(ValueError, "Action75DataWorker"):
+                validate_receipt(self.root, receipt)
+            data_worker.write_bytes(original_data)
         with patch("release_build.file_version", return_value="0.3.0"):
             with self.assertRaisesRegex(ValueError, "Wrong executable version"):
                 validate_receipt(self.root, receipt)
@@ -405,7 +543,9 @@ class ReleasePackaging(unittest.TestCase):
             self.write("apps/manager/target/debug/tmp.txt", "generated")
             validate_receipt(self.root, receipt)
             for file in ("apps/manager/src/main.rs", "native/windows-player/src/main.cpp",
-                         "native/windows-player/include/NewHeader.h", "native/windows-player/materials/light.hlsl"):
+                         "native/windows-player/include/NewHeader.h", "native/windows-player/materials/light.hlsl",
+                         "examples/native-wallpapers/field-keycap/shaders/Field.hlsl",
+                         "examples/native-wallpapers/surface-scenes/materials/LayerColor.hlsli", "tools/official-wallpaper-trust.json"):
                 self.write(file, "changed")
                 with self.assertRaisesRegex(ValueError, "source"):
                     validate_receipt(self.root, receipt)

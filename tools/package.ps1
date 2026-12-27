@@ -1,7 +1,8 @@
-param([string]$Compiler, [string]$BuildReceipt, [string]$OutputDirectory, [string]$Wallpapers)
+param([string]$Compiler, [string]$BuildReceipt, [string]$OutputDirectory, [string]$Wallpapers, [switch]$Beta)
 
 $ErrorActionPreference = 'Stop'
 $arguments = @()
+if ($Beta) { $arguments += '--beta' }
 if ($Compiler) { $arguments += @('--compiler', $Compiler) }
 if ($BuildReceipt) { $arguments += @('--receipt', $BuildReceipt) }
 if ($Wallpapers) { $arguments += @('--wallpapers', $Wallpapers) }

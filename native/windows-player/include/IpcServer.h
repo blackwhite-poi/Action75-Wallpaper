@@ -9,7 +9,7 @@
 namespace action75 {
 class IpcServer {
 public:
-  using Handler = std::function<nlohmann::json(const nlohmann::json &)>;
+  using Handler = std::function<nlohmann::json(const nlohmann::json &, ULONGLONG deadline)>;
   bool start(const std::wstring &name, Handler handler);
   void requestStop();
   void stopAfterReply() noexcept { stopAfterReply_.store(true); }

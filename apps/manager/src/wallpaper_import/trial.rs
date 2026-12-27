@@ -63,6 +63,7 @@ impl Kind {
 const INTEGRITY_GROUP: u32 = 0x20;
 const MEDIUM_INTEGRITY: u32 = 0x2000;
 const WORKER: &str = "Action75WallpaperWorker.exe";
+const DATA_WORKER: &str = "Action75DataWorker.exe";
 
 struct Handle(HANDLE);
 
@@ -200,29 +201,41 @@ pub(super) struct Exit {
     pub processes: u32,
 }
 
+fn require_worker(executable: &Path, worker: &str) -> bool {
+    fs::symlink_metadata(executable.with_file_name(worker))
+        .is_ok_and(|metadata| metadata.is_file() && !super::is_reparse(&metadata))
+}
+pub(super) fn require_native_worker(executable: &Path) -> Result<(), String> {
+    require_worker(executable, WORKER).then_some(())
+        .ok_or_else(|| format!("原生壁纸需要播放器同目录的 {WORKER}"))
+}
+pub(super) fn require_data_worker(executable: &Path) -> Result<(), String> {
+    require_worker(executable, DATA_WORKER).then_some(())
+        .ok_or_else(|| format!("普通壁纸需要播放器同目录的 {DATA_WORKER}"))
+}
+
 pub(super) fn run(
     executable: &Path,
     stage: &Path,
+    policy_root: &Path,
     nonce: &str,
     kind: Kind,
     integrated: bool,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Exit, String> {
     if kind != Kind::Other {
-        let worker = executable.with_file_name(WORKER);
-        if !fs::symlink_metadata(&worker)
-            .is_ok_and(|metadata| metadata.is_file() && !super::is_reparse(&metadata))
-        {
-            return Err(format!("原生壁纸需要播放器同目录的 {WORKER}"));
-        }
+        require_native_worker(executable)?;
+    } else {
+        require_data_worker(executable)?;
     }
-    run_process(executable, stage, nonce, kind, integrated, cancel)
+    run_process(executable, stage, policy_root, nonce, kind, integrated, cancel)
         .map_err(|e| format!("无法运行隔离试播，{e}"))
 }
 
 fn run_process(
     exe: &Path,
     stage: &Path,
+    policy_root: &Path,
     nonce: &str,
     kind: Kind,
     integrated: bool,
@@ -235,7 +248,9 @@ fn run_process(
     command.push(exe);
     command.push("\" --root \"");
     command.push(stage);
-    command.push("\" --import-trial");
+    command.push("\" --import-trial --execution-policy-root \"");
+    command.push(policy_root);
+    command.push("\"");
     if integrated {
         command.push(" --integrated-gpu");
     }
@@ -252,7 +267,7 @@ fn run_process(
     unsafe {
         // The player opens the event read-only using the unique staging revision.
         // No extra handles are inherited by either process.
-        let cancellation = if cancel.is_some() && kind != Kind::Other {
+        let cancellation = if cancel.is_some() {
             let name = wide(format!("Local\\Action75.ImportCancel.{nonce}"));
             Some(Handle(CreateEventW(None, true, false, PCWSTR(name.as_ptr()))?))
         } else {
@@ -275,8 +290,9 @@ fn run_process(
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // For a native import the player owns a child with its own single-process job.
-        limits.BasicLimitInformation.ActiveProcessLimit = if kind == Kind::Other { 1 } else { 2 };
+        // Both data and executable trials own exactly one renderer child in its
+        // own single-process job. The outer job also cleans either child.
+        limits.BasicLimitInformation.ActiveProcessLimit = 2;
         limits.ProcessMemoryLimit = 768 * 1024 * 1024;
         SetInformationJobObject(
             job.0,

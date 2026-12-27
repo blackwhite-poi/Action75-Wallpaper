@@ -31,7 +31,7 @@
 
 ### 玻璃碎裂
 
-让主裂纹从受力点向外生长，把短分叉集中在击点附近。沿主裂纹划出大小不一的透明玻璃片，错开相邻片的接缝端点，让反光只在少数断面出现。「碎光玻璃」每次触发随机取样力度，同键连按沿用已有裂纹图样。中心破碎范围控制玻璃片的大小，裂纹范围控制向外延伸的主裂纹。用固定种子、位置和力度分别渲染三档大小，并在极夜蓝、琥珀暮光和银雾下检查轮廓。 [碎光玻璃着色器](../../native/windows-player/materials/GlassShatter.hlsl) · [玻璃探针](../../native/windows-player/tests/glass_shatter_tests.cpp)
+让主裂纹从受力点向外生长，把短分叉集中在击点附近。沿主裂纹划出大小不一的透明玻璃片，错开相邻片的接缝端点，让反光只在少数断面出现。「碎光玻璃」每次触发随机取样力度，同键连按沿用已有裂纹图样。中心破碎范围控制玻璃片的大小，裂纹范围控制向外延伸的主裂纹。用固定种子、位置和力度分别渲染三档大小，并在极夜蓝、琥珀暮光和银雾下检查轮廓。 [碎光玻璃着色器](../../examples/native-wallpapers/surface-scenes/materials/GlassShatter.hlsl) · [玻璃探针](../../native/windows-player/tests/glass_shatter_tests.cpp)
 
 ## 聊天记录与当前源码的对照
 
@@ -39,7 +39,7 @@
 
 | 会话 | 写进指南的经验 |
 | --- | --- |
-| 制作真实流畅的液体壁纸 | 用户要接触真实水面的感觉。当前「水波」在共享 GPU 波面上传播涟漪，触发力度从设定区间随机取样，背景影响水色、纹理和光纹。 [水波清单](../../wallpapers-native/stillwater/manifest.json) · [水面着色器](../../native/windows-player/materials/WaterSurface.hlsl) |
+| 制作真实流畅的液体壁纸 | 用户要接触真实水面的感觉。当前「水波」在共享 GPU 波面上传播涟漪，触发力度从设定区间随机取样，背景影响水色、纹理和光纹。 [水波清单](../../wallpapers-native/stillwater/manifest.json) · [水面着色器](../../examples/native-wallpapers/surface-scenes/materials/WaterSurface.hlsl) |
 | 制作黑洞主题键盘壁纸 | 从视觉参考到实渲染，检查阴影静默、半幅构图及可拖动、可调大小。星芒的主要问题出现在起亮与同键重复，适合用连续热脉冲和盘面流动处理。 [黑洞场景](../../examples/native-wallpapers/black-hole/src/BlackHoleScene.cpp) · [黑洞场景测试](../../native/windows-player/tests/black_hole_scene_tests.cpp) |
 | 优化键位校准可视化与拟合 | 区分实物键帽、屏幕黑边、有效显示范围和实时校准点。拟合从当前校准开始，先预览，允许撤销，保存才应用。 [校准页](../../apps/manager/src/calibration_ui.rs) · [拟合](../../apps/manager/src/calibration_fit.rs) |
 | 分析键盘壁纸项目开源重构 | 采用 Rust/egui 与 C++/D3D11，60 FPS，schema 驱动调参。切换失败保留原壁纸。性能报告分别看首帧、持续画面和待机。用户已从发布库移除像素水彩、雪线和霜花标本，默认水彩喷溅保留。 [产品约定](../product-decisions.md) · [架构基线](../architecture-baseline.md) |

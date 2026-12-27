@@ -1,8 +1,8 @@
 [package]
 name = "action75-manager"
-version = "0.5.3"
+version = "0.6.0"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "../../LICENSE"
 rust-version = "1.88"
 
 [[bin]]

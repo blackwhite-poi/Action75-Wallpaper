@@ -11,6 +11,11 @@
 #include <wrl/client.h>
 
 namespace action75 {
+// The host supplies one submission path for main and background windows.
+using SubmitFrame = std::function<HRESULT(IDXGISwapChain *)>;
+inline HRESULT submitFrameNow(IDXGISwapChain *chain) {
+  return chain->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+}
 // Pixels are valid only during the callback. The row pitch may include GPU padding.
 using FrameReader = std::function<bool(UINT rowPitch, BYTE *pixels)>;
 bool saveRgbaFrame(const std::filesystem::path &file,unsigned width,unsigned height,UINT rowPitch,BYTE *pixels,std::string &error);
@@ -41,7 +46,8 @@ public:
   bool setPluginTarget(ID3D11RenderTargetView *target);
   bool initialize(HWND window, unsigned width, unsigned height, bool offscreen,
                   std::string &error, bool hardwareOffscreen = false,
-                  GpuPreference preference = GpuPreference::Discrete);
+                  GpuPreference preference = GpuPreference::Discrete,
+                  ID3D11Device *preparedDevice = nullptr);
   void releaseResources() noexcept;
   bool resize(unsigned width, unsigned height, std::string &error);
   bool loadBackground(const std::filesystem::path &file, std::string &error,
@@ -57,9 +63,13 @@ public:
   // Draw on this device at the current output size and wait for GPU completion.
   // The display buffer is left intact even if preparation fails.
   bool validateFrame(const std::function<bool()> &draw, std::string &error);
+  // Only for a dedicated, unpublished offscreen candidate. Its existing
+  // target is disposable, so validation may overwrite it even on failure.
+  bool validateDetachedFrame(const std::function<bool()> &draw, std::string &error);
   bool usingBackdropCopy() const noexcept { return lastBackdropCopy_; }
   void allowBackdropCopy(bool allow) noexcept { allowBackdropCopy_=allow; }
-  bool present(std::string &error);
+  bool present(std::string &error, const SubmitFrame &submit);
+  bool hasWindowPresentation() const noexcept { return swapChain_ != nullptr; }
   bool presentPending() const noexcept { return presentPending_; }
   std::uint64_t presentsCompleted() const noexcept { return presentsCompleted_; }
   std::uint64_t presentsBusy() const noexcept { return presentsBusy_; }
@@ -82,6 +92,7 @@ public:
   bool isAnimated() const;
   void setBackgroundPaused(bool paused);
   std::string backgroundError() const;
+  bool waitForBackgroundFrame(std::string &error);
   HANDLE frameReady() const { return frameReady_; }
   ID3D11Texture2D *outputTexture() const { return target_.Get(); }
   bool hasRenderTarget() const { return targetView_.Get() != nullptr; }
@@ -90,9 +101,12 @@ public:
   ~NativeRenderer();
 
 private:
+  bool validateFrameImpl(const std::function<bool()> &draw, std::string &error, bool detached);
+  bool configureTarget(unsigned width, unsigned height, std::string &error, bool resizeBuffers);
   bool initializeBackgroundPipeline(std::string &error);
   bool initializeResources(HWND window, unsigned width, unsigned height, bool offscreen,
-                           std::string &error, bool hardwareOffscreen, GpuPreference preference);
+                           std::string &error, bool hardwareOffscreen, GpuPreference preference,
+                           ID3D11Device *preparedDevice);
   using ComDevice = Microsoft::WRL::ComPtr<ID3D11Device>;
   ComDevice device_;
   uint64_t adapterLuid_ = 0;

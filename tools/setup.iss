@@ -14,10 +14,20 @@
   #define InstallFolder "ACTION75"
   #define InstallerName "Action75-Wallpaper-Setup"
 #endif
+#ifdef BetaBuild
+  #define BuildSuffix "-beta"
+  #define DisplayLabel AppName + " " + AppVersion + " Beta"
+#else
+  #define BuildSuffix ""
+  #define DisplayLabel AppName
+#endif
 [Setup]
 AppId={#InstallId}
 AppName={#AppName}
 AppVersion={#AppVersion}
+#ifdef BetaBuild
+AppVerName={#DisplayLabel}
+#endif
 DefaultDirName={localappdata}\Programs\{#InstallFolder}
 DefaultGroupName={#AppName}
 UsePreviousGroup=no
@@ -27,10 +37,11 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
 DisableDirPage=no
 DisableProgramGroupPage=yes
+LicenseFile={#PayloadDir}\EULA.txt
 OutputDir=..\release
-OutputBaseFilename={#InstallerName}-{#AppVersion}-x64
+OutputBaseFilename={#InstallerName}-{#AppVersion}{#BuildSuffix}-x64
 SetupIconFile={#PayloadDir}\assets\app.ico
-VersionInfoDescription={#AppName}
+VersionInfoDescription={#DisplayLabel}
 VersionInfoProductName={#AppName}
 VersionInfoVersion={#AppVersion}
 UninstallDisplayName={#AppName}
@@ -48,6 +59,18 @@ RestartApplications=no
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[CustomMessages]
+english.UpdateAgreement=Action75 Wallpaper - License Agreement
+chinesesimp.UpdateAgreement=Action75 Wallpaper - 软件许可协议
+english.AcceptAgreement=I accept the agreement
+chinesesimp.AcceptAgreement=我同意本协议
+english.ContinueUpdate=Continue update
+chinesesimp.ContinueUpdate=继续更新
+english.CancelUpdate=Cancel update
+chinesesimp.CancelUpdate=取消更新
+english.AgreementRequired=You must accept the license agreement to install this version.
+chinesesimp.AgreementRequired=请先同意软件许可协议，再安装此版本。
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "\wallpapers-native\*"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -85,7 +108,8 @@ end;
 var
   UpdateParent: Integer;
   UpdateToken, UpdateDir, UpdateManager, PreservedPacks: String;
-  ResumePanel, Installed: Boolean;
+  ResumePanel, Installed, UpdateDeclined, PromptForUpdateAgreement: Boolean;
+  ContinueUpdateButton: TNewButton;
   PreviousVersion, AllowedPacks: String;
   ShelteredPacks: TArrayOfString;
 
@@ -100,22 +124,90 @@ begin
   end;
 end;
 
-function PublicWater(Dir: String): Boolean;
+{ FindNext in Pascal Script does not expose the Win32 error that ended the
+  enumeration. Use the native calls to distinguish EOF from a read error. }
+type
+  TPackEntry = record
+    Attributes: Cardinal;
+    Times: array[0..5] of Cardinal;
+    SizeHigh, SizeLow, Reserved0, Reserved1: Cardinal;
+    Name: array[0..259] of Char;
+    ShortName: array[0..13] of Char;
+  end;
+
+function FirstPackEntry(Path: String; var Item: TPackEntry): THandle;
+  external 'FindFirstFileW@kernel32.dll stdcall';
+function NextPackEntry(Search: THandle; var Item: TPackEntry): Boolean;
+  external 'FindNextFileW@kernel32.dll stdcall';
+function ClosePackSearch(Search: THandle): Boolean;
+  external 'FindClose@kernel32.dll stdcall';
+
+{ Count every entry, including empty directories. All expected files must
+  also match their SHA-256 record. Never descend through a junction or link. }
+function CountEntries(Dir: String; Depth: Integer; var Entries: Integer; var HasFiles: Boolean): Boolean;
+var
+  Item: TPackEntry;
+  Search: THandle;
+  I: Integer;
+  Name: String;
 begin
-  { Public 1.1.0, both published settings revisions (0.4.1 and later),
-    CRLF and LF checkouts. User profiles live outside this directory. }
-  Result :=
-    (MatchesFile(Dir + 'manifest.json', '8ffa6d9c24b65643f9a7b93c671e3f16b3edeb08575a620eb312404d524021f4') or
-     MatchesFile(Dir + 'manifest.json', '3a2709728c2f221849b2f461dc94a471c87ada8a915da81ec27afc32f577fa0d')) and
-    MatchesFile(Dir + 'preview.png', 'c4a5efedced5a073724e82be514d2f4ad3c1370bdcac3a0f29baccfb2f5c76cb') and
-    (MatchesFile(Dir + 'settings.json', '386f80cf6723c17de949f950ebcb57720667df3a72f150db70329720b5231bad') or
-     MatchesFile(Dir + 'settings.json', '670176bede7fe6b38becbd5a21e7e6a987140d3ff7ee68ef5f3afa6c28f8af79') or
-     MatchesFile(Dir + 'settings.json', '3361e7c565b2801755639a5944e73ed21f64049db8fdacc3502a352114275f50') or
-     MatchesFile(Dir + 'settings.json', 'b80cd25463a287fd04fe8d12efa3028789953b929892b26f933a54307e8fe6f9')) and
-    MatchesFile(Dir + 'wallpaper.dll', 'b8723f537e76c780c29b121ec64956210ef1fcaf8bdfd3327a0e55155414ca8d');
+  Result := False;
+  if Depth > 8 then exit;
+  Search := FirstPackEntry(Dir + '*', Item);
+  if Search = THandle(-1) then exit;
+  try
+    repeat
+      Name := '';
+      for I := 0 to 259 do begin
+        if Item.Name[I] = #0 then break;
+        Name := Name + Item.Name[I];
+      end;
+      if (Name <> '.') and (Name <> '..') then begin
+        Entries := Entries + 1;
+        if (Entries > 512) or ((Item.Attributes and $400) <> 0) then exit;
+        if (Item.Attributes and $10) <> 0 then begin
+          if CompareText(Name, '.action75-versions') = 0 then exit;
+          if not CountEntries(Dir + Name + '\', Depth + 1, Entries, HasFiles) then exit;
+        end else begin
+          if (Item.SizeHigh <> 0) or (Item.SizeLow > 16 * 1024 * 1024) then exit;
+          HasFiles := True;
+        end;
+      end;
+    until not NextPackEntry(Search, Item);
+    Result := DLLGetLastError = 18; { ERROR_NO_MORE_FILES }
+  finally
+    ClosePackSearch(Search);
+  end;
 end;
 
-function CanInstallPack(Id, LicenseHash: String): Boolean;
+function GetPackAttributes(Path: String): Cardinal;
+  external 'GetFileAttributesW@kernel32.dll stdcall';
+
+function CanReplaceFlatPack(Id, Dir: String): Boolean;
+var
+  Entries: Integer;
+  Attributes: Cardinal;
+  HasFiles: Boolean;
+begin
+  Result := False;
+  Attributes := GetPackAttributes(RemoveBackslashUnlessRoot(Dir));
+  if Attributes = $FFFFFFFF then begin
+    Result := (DLLGetLastError = 2) or (DLLGetLastError = 3);
+    exit;
+  end;
+  if (Attributes and $410) <> $10 then exit;
+  Entries := 0;
+  HasFiles := False;
+  if not CountEntries(Dir, 0, Entries, HasFiles) then exit;
+  { Old uninstall logs may leave a nested, entirely empty directory tree. }
+  if not HasFiles then begin
+    Result := True;
+    exit;
+  end;
+#include PackEntries + ".stock.iss"
+end;
+
+function CanInstallPack(Id: String): Boolean;
 var
   PackDir, Token: String;
 begin
@@ -125,10 +217,7 @@ begin
   Result := Pos(Token, AllowedPacks) > 0;
   if Result or (Pos(Token, PreservedPacks) > 0) then exit;
   PackDir := ExpandConstant('{app}\wallpapers-native\') + Id + '\';
-  Result := not DirExists(PackDir + '.action75-versions');
-  if Result and (LicenseHash <> '') and FileExists(PackDir + 'manifest.json') then
-    Result := ((Id = 'stillwater') and PublicWater(PackDir)) or
-              MatchesFile(PackDir + 'LICENSE.txt', LicenseHash);
+  Result := CanReplaceFlatPack(Id, PackDir);
   if Result then
     AllowedPacks := AllowedPacks + Token
   else begin
@@ -161,12 +250,12 @@ begin
   end;
 end;
 
-procedure ProtectImportedPack(Id, LicenseHash: String);
+procedure ProtectImportedPack(Id: String);
 var
   Dir: String;
   I: Integer;
 begin
-  if CanInstallPack(Id, LicenseHash) then exit;
+  if CanInstallPack(Id) then exit;
   Dir := ExpandConstant('{app}\wallpapers-native\') + Id;
   I := GetArrayLength(ShelteredPacks);
   SetArrayLength(ShelteredPacks, I + 1);
@@ -239,15 +328,90 @@ begin
                         RemoveBackslashUnlessRoot(ExpandFileName(B))) = 0;
 end;
 
+procedure AgreementClick(Sender: TObject);
+begin
+  ContinueUpdateButton.Enabled := TNewCheckBox(Sender).Checked;
+end;
+
+{ Older controllers always use /VERYSILENT and allow just 45 seconds for
+  handoff. Ask after handoff so the reader has unlimited time, while the
+  original player is still running. Use the embedded license, not a file
+  from the previous installation or a second copy of the agreement. }
+function ConfirmUpdateAgreement: Boolean;
+var
+  Dialog: TSetupForm;
+  Body: TNewMemo;
+  Accept: TNewCheckBox;
+  Cancel: TNewButton;
+  Margin, ButtonWidth, ButtonTop: Integer;
+begin
+  Result := False;
+#if VER >= EncodeVer(6,6,0)
+  Dialog := CreateCustomForm(560, 366, True, True);
+#else
+  Dialog := CreateCustomForm;
+  Dialog.ClientWidth := ScaleX(560);
+  Dialog.ClientHeight := ScaleY(366);
+#endif
+  try
+    Dialog.Caption := CustomMessage('UpdateAgreement');
+    Margin := ScaleX(16);
+    ButtonWidth := ScaleX(112);
+    ButtonTop := Dialog.ClientHeight - ScaleY(42);
+
+    Body := TNewMemo.Create(Dialog);
+    Body.Parent := Dialog;
+    Body.SetBounds(Margin, ScaleY(16), Dialog.ClientWidth - 2 * Margin, ButtonTop - ScaleY(28));
+    Body.ReadOnly := True;
+    Body.ScrollBars := ssVertical;
+    Body.WordWrap := True;
+    Body.Text := WizardForm.LicenseMemo.Text;
+    if Trim(Body.Text) = '' then exit;
+
+    Accept := TNewCheckBox.Create(Dialog);
+    Accept.Parent := Dialog;
+    Accept.SetBounds(Margin, ButtonTop, Dialog.ClientWidth - 3 * Margin - 2 * ButtonWidth - ScaleX(8), ScaleY(26));
+    Accept.Caption := CustomMessage('AcceptAgreement');
+    Accept.Checked := False;
+
+    ContinueUpdateButton := TNewButton.Create(Dialog);
+    ContinueUpdateButton.Parent := Dialog;
+    ContinueUpdateButton.SetBounds(Dialog.ClientWidth - Margin - 2 * ButtonWidth - ScaleX(8),
+                                   ButtonTop, ButtonWidth, ScaleY(26));
+    ContinueUpdateButton.Caption := CustomMessage('ContinueUpdate');
+    ContinueUpdateButton.Enabled := False;
+    ContinueUpdateButton.ModalResult := mrOk;
+    Accept.OnClick := @AgreementClick;
+
+    Cancel := TNewButton.Create(Dialog);
+    Cancel.Parent := Dialog;
+    Cancel.SetBounds(Dialog.ClientWidth - Margin - ButtonWidth, ButtonTop, ButtonWidth, ScaleY(26));
+    Cancel.Caption := CustomMessage('CancelUpdate');
+    Cancel.Cancel := True;
+    Cancel.ModalResult := mrCancel;
+    Result := (Dialog.ShowModal = mrOk) and Accept.Checked;
+  finally
+    Dialog.Free;
+    ContinueUpdateButton := nil;
+  end;
+end;
+
 function InitializeSetup: Boolean;
 var
   Pid, I: Integer;
   Count, OldMS, OldLS, NewMS, NewLS: Cardinal;
   ImagePath: String;
 begin
-  Result := True;
-  if ExpandConstant('{param:A75UPDATE|}') = '' then exit;
   Result := False;
+  { Inno skips wpLicense in both silent modes. Never infer acceptance
+    from /SUPPRESSMSGBOXES, a previous installation or an update token. }
+  PromptForUpdateAgreement := WizardSilent and (ExpandConstant('{param:ACCEPTEULA|}') <> '1');
+  if ExpandConstant('{param:A75UPDATE|}') = '' then begin
+    Result := not PromptForUpdateAgreement;
+    if not Result then Log('Action75 EULA acceptance required');
+    exit;
+  end;
+  if ExpandConstant('{param:A75UPDATE|}') <> '1' then exit;
   UpdateToken := ExpandConstant('{param:A75READY|}');
   if Length(UpdateToken) <> 32 then exit;
   for I := 1 to Length(UpdateToken) do
@@ -277,6 +441,10 @@ var
   OldDir: String;
 begin
   Result := '';
+  if not WizardSilent and not WizardForm.LicenseAcceptedRadio.Checked then begin
+    Result := CustomMessage('AgreementRequired');
+    exit;
+  end;
   { Record the previous registered installation, including manual upgrades.
     A fresh install must not inherit a notice from leftover user data. }
   PreviousVersion := '';
@@ -310,6 +478,12 @@ begin
     exit;
   end;
   ResumePanel := True;
+  if PromptForUpdateAgreement and not ConfirmUpdateAgreement then begin
+    UpdateDeclined := True;
+    Log('Action75 EULA declined');
+    Result := CustomMessage('AgreementRequired');
+    exit;
+  end;
   if not Exec(UpdateManager, '--update-stop ' + UpdateToken, UpdateDir, SW_HIDE,
               ewWaitUntilTerminated, Code) or (Code <> 0) then
     Result := 'The installed player could not be stopped safely.';
@@ -348,7 +522,7 @@ begin
   if UpdateParent <> 0 then CloseHandle(UpdateParent);
   if ResumePanel then begin
     Args := '--update-restore ' + UpdateToken;
-    if not Installed then Args := Args + ' --update-failed';
+    if not Installed and not UpdateDeclined then Args := Args + ' --update-failed';
     if not Exec(UpdateManager, Args, UpdateDir, SW_HIDE,
                 ewWaitUntilTerminated, Code) or (Code <> 0) then begin
       Log('The update could not restore the original session.');

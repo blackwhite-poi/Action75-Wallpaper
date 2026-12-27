@@ -115,7 +115,7 @@ fn switch_and_persist() {
         assert!(labels(&out).any(|(s, _)| s == heading));
         let pack = json!({"id":"custom", "name":"手作云岛", "nameEn":"Cloud Isle",
                           "description":"云岛飘浮", "descriptionEn":"A floating island."});
-        m.packs = vec![pack.clone()];
+        m.packs = vec![pack.clone()].into();
         m.favorites_only = false;
         for query in ["手作云岛", "cloud isle", "custom"] {
             m.search = query.into();
@@ -124,14 +124,49 @@ fn switch_and_persist() {
         }
         m.search.clear();
         check_authored_fields(language, &pack);
+        let previous = std::mem::replace(&mut m.status, json!({
+            "running":true,"packId":"in-flight","presentation":"unknown","outputReady":false,
+            "settling":true,"presentAttempt":7,"lastConfirmedPackId":"custom","lastConfirmedAgeMs":4205
+        }));
+        m.error = "test-error".into();
+        out = settle(&mut m, &mut draw);
+        let expected = if language == Language::English {
+            "Display submission unconfirmed · Last confirmed “Cloud Isle” · 4 s ago"
+        } else {
+            "画面提交结果未知 · 上次确认「手作云岛」 · 4 秒前"
+        };
+        let shown = labels(&out).map(|(s, _)| s).collect::<Vec<_>>();
+        assert!(shown.contains(&expected) && shown.contains(&"test-error"), "{shown:?}");
+        m.status["lastConfirmedAgeMs"] = json!(42);
+        let report = diagnostics::report("OpenGL", &m.status, "");
+        let diagnostic = if language == Language::English {
+            "Display submission unconfirmed · Last confirmed “custom” · 42 ms ago · Submission number 7"
+        } else {
+            "画面提交结果未知 · 上次确认「custom」 · 42 毫秒前 · 提交序号 7"
+        };
+        assert!(report.contains(diagnostic) && !report.contains("in-flight"), "{report}");
+        m.status = previous;
+        m.error.clear();
+        out = settle(&mut m, &mut draw);
+        assert!(!labels(&out).any(|(s, _)| s == expected));
         if language == Language::English {
+            let diagnostics = diagnostics::report("OpenGL", &json!({
+                "running":true, "monitorConnected":true, "outputReady":false,
+                "rawInputRegistered":true, "selectedKeyboardDevices":1,
+                "keyDownEvents":23, "keyUpEvents":21, "rawInputReadErrors":2,
+                "rawInputPackets":60, "framesRendered":51,
+                "presentsCompleted":47, "presentsBusy":3, "desktopLayerPending":true,
+                "desktopLayerIssue":"access-blocked", "keyboardTaskbarFailed":true,
+            }), "");
+            assert!(diagnostics.contains("Successful presents 47 · Input packets 60 · Rendered frames 51"), "{diagnostics}");
+            assert!(!diagnostics.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)), "{diagnostics}");
             assert_eq!(i18n::tr("删除「水波」？"), "Delete Water Ripples?");
             assert_eq!(
                 i18n::tr("无法选择文件夹，D:/用户文档"),
                 "Cannot select folder. D:/用户文档"
             );
             assert_eq!(i18n::tr("下载 0.5.3"), "Download 0.5.3");
-            m.packs = vec![json!({"id":"kg-eclipse","name":"阈环 · Phase Gate"})];
+            m.packs = vec![json!({"id":"kg-eclipse","name":"阈环 · Phase Gate"})].into();
             m.favorites_only = true;
             for query in ["阈环", "phase gate", "kg-eclipse"] {
                 m.search = query.into();

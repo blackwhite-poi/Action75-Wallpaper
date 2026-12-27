@@ -1,1 +1,6 @@
 vendor-source/windows-native/nlohmann/json.hpp -text
+
+# Preserve exact reviewed bytes when the Windows wallpaper packs are checked out.
+wallpapers-native/**/*.json text eol=crlf
+wallpapers-native/**/*.txt text eol=crlf
+wallpapers-native/**/*.md text eol=crlf

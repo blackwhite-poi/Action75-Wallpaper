@@ -78,6 +78,7 @@ public:
   HWND get() const { return window_; }
   const char *mode() const { return desktop_order::name(ownSurface() ? mode_ : Mode::None); }
   bool accessBlocked() const { return accessBlocked_; }
+  bool bindingFailed() const { return bindFailed_; }
   bool fallback() const { return ownSurface() && !GetParent(window_); }
   bool ownSurface() const {
     return window_ && shellWindowPid(window_) == GetCurrentProcessId() &&
@@ -95,7 +96,7 @@ public:
     RECT current{};
     if (!GetWindowRect(window_, &current) || !EqualRect(&current, &wanted))
       return "misaligned";
-    if (fallback() ? !desktop_order::safe(window_, parent_, owner_, wanted)
+    if (fallback() ? !popupFits({window_, parent_, owner_, wanted})
                    : GetWindow(window_, GW_HWNDPREV) != after_)
       return "order-changed";
     return nullptr;
@@ -215,6 +216,68 @@ public:
   }
 
 private:
+  // Only the shell's own secondary taskbar can carve out an edge. SubtractRect
+  // returns a bounding box, so recheck the remaining rectangle against *all*
+  // intervening windows. A floating or full-screen obstruction must still yield.
+  static bool popupArea(const desktop_order::Popup &popup, RECT &area, HWND *obstruction = nullptr) {
+    const auto &[target, shell, controller, wanted] = popup;
+    area = wanted;
+    HWND blocked = nullptr;
+    if (desktop_order::safe(target, shell, controller, wanted, &blocked))
+      return true;
+    if (obstruction)
+      *obstruction = blocked;
+    RECT bar{};
+    if (!blocked || !shellClass(blocked, L"Shell_SecondaryTrayWnd") ||
+        shellWindowPid(blocked) != shellWindowPid(shell) || !GetWindowRect(blocked, &bar) ||
+        !SubtractRect(&area, &wanted, &bar) || EqualRect(&area, &wanted))
+      return false;
+    return desktop_order::safe(target, shell, controller, area);
+  }
+
+  // Keep the composition target at its native resolution and origin. Clip
+  // only our popup, so that keyboard calibration and the other displays stay put.
+  struct PopupRegion {
+    RECT local{};
+    bool clipped = false;
+  };
+  static bool popupRegion(const desktop_order::Popup &popup, PopupRegion &region) {
+    if (!popupArea(popup, region.local))
+      return false;
+    region.clipped = !EqualRect(&region.local, &popup.wanted);
+    return OffsetRect(&region.local, -popup.wanted.left, -popup.wanted.top) != FALSE;
+  }
+  bool regionMatches(const PopupRegion &region) const {
+    if (!region.clipped)
+      return !clipped_;
+    RECT actual{};
+    return clipped_ && GetWindowRgnBox(window_, &actual) == SIMPLEREGION && EqualRect(&actual, &region.local);
+  }
+  bool popupFits(const desktop_order::Popup &popup) const {
+    PopupRegion region;
+    return popupRegion(popup, region) && regionMatches(region);
+  }
+
+  bool fitPopup() {
+    const desktop_order::Popup popup{window_, parent_, owner_, wanted_};
+    PopupRegion wanted;
+    if (!popupRegion(popup, wanted))
+      return false;
+    if (regionMatches(wanted))
+      return true;
+    const auto region = wanted.clipped ? CreateRectRgnIndirect(&wanted.local) : nullptr;
+    if (wanted.clipped && !region)
+      return false;
+    // Windows takes ownership of the region only on success.
+    if (!SetWindowRgn(window_, region, TRUE)) {
+      if (region)
+        DeleteObject(region);
+      return false;
+    }
+    clipped_ = wanted.clipped;
+    return popupFits(popup);
+  }
+
   void describeAccess(HWND controller, HWND shell, const RECT &wanted) {
     if (windowDetails_.empty())
       windowDetails_ = " controller=" + desktop_order::describe(controller, wanted) +
@@ -271,9 +334,10 @@ private:
     // Do not guess the position of the desktop with HWND_BOTTOM. Use
     // the existing position only after proving it safe on this monitor.
     HWND obstruction = nullptr;
-    if (safe(target, shell, controller, wanted, &obstruction)) {
+    RECT area{};
+    if (popupArea(popup, area, &obstruction)) {
       code = popup.position(nullptr, true);
-      if (code == ERROR_SUCCESS && safe(target, shell, controller, wanted, &obstruction)) {
+      if (code == ERROR_SUCCESS && popupArea(popup, area, &obstruction)) {
         mode = Mode::Independent;
         return true;
       }
@@ -406,7 +470,7 @@ public:
     // A new application can enter the output between selection, binding
     // and showing. Recheck both sides of SWP_SHOWWINDOW.
     const auto blocked = [&]() {
-      if (!visible || !fallback() || desktop_order::safe(window_, parent_, owner_, wanted_))
+      if (!visible || !fallback() || fitPopup())
         return false;
       if (IsWindowVisible(window_))
         ShowWindow(window_, SW_HIDE);
@@ -444,6 +508,7 @@ public:
     changesHook_ = locationHook_ = nullptr;
     refreshPosted_ = false;
     mode_ = Mode::None;
+    clipped_ = false;
     if (reorderHook_)
       UnhookWinEvent(reorderHook_);
     if (destroyHook_)
@@ -460,6 +525,7 @@ public:
 
 private:
   Mode mode_ = Mode::None;
+  bool clipped_ = false;
   bool accessBlocked_ = false, bindFailed_ = false, refreshPosted_ = false, testDenied_ = false;
   RECT wanted_{};
   std::string windowDetails_;
@@ -486,7 +552,7 @@ private:
       // Ignore unrelated desktop activity. The maintenance timer is a
       // safety net if hooks are unavailable or our surface is hidden.
       if (!IsWindowVisible(self->window_) ||
-          desktop_order::safe(self->window_, self->parent_, self->owner_, self->wanted_))
+          self->popupFits({self->window_, self->parent_, self->owner_, self->wanted_}))
         return;
     }
     self->refreshPosted_ = PostMessageW(self->owner_, Refresh, 0, 0) != FALSE;

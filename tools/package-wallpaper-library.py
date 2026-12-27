@@ -40,6 +40,7 @@ def prepare(template, output, builtin_dir, ferrofluid, dumpbin, baseline=None, *
         raise ValueError("Library catalog must cover each built-in and the ferrofluid extension exactly once")
     assets = []
     used_names = set()
+    inspection_cache = {}
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".action75-library-", dir=output.parent) as temp:
         staged = Path(temp) / "library"
@@ -53,7 +54,7 @@ def prepare(template, output, builtin_dir, ferrofluid, dumpbin, baseline=None, *
                             if pack_id == EXTENSION else baseline / "wallpapers-native" / pack_id)
             declared = wallpaper_files(inventory_data, pack_id, pack) if pack_id in builtins else None
             evidence = CHECK["check_pack"](pack, wallpaper_abi(inventory_data, pack_id), dumpbin,
-                                            declared=declared, expected_id=pack_id, baseline=original)
+                                            declared=declared, expected_id=pack_id, baseline=original, inspection_cache=inspection_cache)
             pack_name = archive_name(item["download"])
             if pack_name.casefold() in used_names:
                 raise ValueError(f"Invalid or duplicate archive name: {pack_name}")

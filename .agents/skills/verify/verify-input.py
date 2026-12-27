@@ -48,17 +48,50 @@ def drive(args, evidence):
     trace = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(trace)
     args.output.mkdir(parents=True, exist_ok=False)
-    with trace.session(args.player, ROOT, args.pack, args.hardware, perf_stats=True) as (call, state, pack_id):
+    with trace.session(args.player, ROOT, args.pack, args.hardware, perf_stats=True,
+                       fixture_execution_mode=args.fixture_execution_mode,
+                       official_fixture=args.official_fixture, synthetic_keyboard=True) as (call, state, pack_id):
         status = call("status")
         if (status["packId"] != pack_id or status["paused"] or not status["visible"]
                 or status["headlessHardware"] != args.hardware or status["inputElevated"]):
             raise RuntimeError(f"Player is not ready: {status}")
-        call("testResize", width=1920, height=720)
-        call("setPackSettings", id=pack_id, values={"flowSpeed": 0})
+        # DX12 can acknowledge resize while it is still restoring the worker.
+        # Wait for this player's output before applying settings or sampling it.
+        pid = status["playerPid"]
+        # outputReady includes the display lease. A plain offscreen resize
+        # has no monitor on current players. Bind the same synthetic keyboard
+        # as the release sweep and retain the outputReady assertion below.
+        if status.get("presentation") == "offscreen" and not status["monitorConnected"]:
+            status = call("testMonitor", device="A", targetPath="A", targetSerial="test-keyboard",
+                          width=1920, height=720, primary=False)
+        else:
+            status = call("testResize", width=1920, height=720)
+        deadline = time.monotonic() + 42
+        while status.get("restoringWallpaper"):
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Wallpaper did not finish restoring after resize")
+            time.sleep(0.05)
+            status = call("status")
+        if (status["playerPid"] != pid or status["packId"] != pack_id or not status["outputReady"]
+                or (status["outputWidth"], status["outputHeight"]) != (1920, 720)):
+            raise RuntimeError("Offscreen output was not restored at the requested size")
+        profile = call("getPackSettings", id=pack_id)
+        call("setPackSettings", id=pack_id, expectedRevision=profile["revision"], values={"flowSpeed": 0})
+        effective = call("getPackSettings", id=pack_id)
+        if (effective["values"].get("flowSpeed") != 0 or
+                call("status")["packSettingsRevision"] != effective["revision"]):
+            raise AssertionError(f"Static profile not active: {effective}")
+        evidence["effectiveProfile"] = effective["values"]
+        evidence["effectiveProfileRevision"] = effective["revision"]
+        evidence["workload"] = "static flowSpeed=0"
         time.sleep(0.25)
         _, rest = capture(call, state)
+        idle_start = call("status")["framesRendered"]
         time.sleep(0.25)
         _, control = capture(call, state)
+        evidence["settledIdleFrames"] = call("status")["framesRendered"] - idle_start
+        if evidence["settledIdleFrames"] != 0:
+            raise AssertionError("Static profile kept rendering")
         if peak(rest, control) != 0:
             raise AssertionError("The untriggered wallpaper pixels are moving")
         rest.save(args.output / "idle.png")
@@ -119,6 +152,10 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--hardware", action="store_true")
+    parser.add_argument("--fixture-execution-mode", choices=("sandbox","ordinary"),
+                        help="Explicit approval for this disposable author fixture")
+    parser.add_argument("--official-fixture", action="store_true",
+                        help="Verify exact official release pack in canonical isolated layout")
     args = parser.parse_args()
     if args.mode == "first-frame" and (not args.output or not 1 <= args.samples <= 20):
         parser.error("first-frame requires a new --output directory and 1–20 samples per key")

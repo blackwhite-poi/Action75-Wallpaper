@@ -71,13 +71,22 @@ impl Drop for Instance {
     }
 }
 
-unsafe extern "system" fn activate_window(window: Handle, marker: isize) -> i32 {
+fn diagnostics_message() -> u32 {
+    unsafe { RegisterWindowMessageW(wide("Action75.OpenDiagnostics").as_ptr()) }
+}
+
+unsafe extern "system" fn activate_window(window: Handle, request: isize) -> i32 {
+    let (marker, diagnostics) = unsafe { *(request as *const (*const u16, bool)) };
     if unsafe { GetPropW(window, marker as *const u16) } == 0 {
         return 1;
     }
     unsafe {
         ShowWindowAsync(window, 9);
         SetForegroundWindow(window);
+        if diagnostics {
+            let message = diagnostics_message();
+            if message != 0 { PostMessageW(window, message, 0, 0); }
+        }
     }
     0
 }
@@ -110,7 +119,7 @@ pub fn panel_ready(pid: u32, marker: &[u16]) -> bool {
     search.found
 }
 
-pub fn acquire(root: &Path) -> Result<Option<Instance>, String> {
+pub fn acquire(root: &Path, diagnostics: bool) -> Result<Option<Instance>, String> {
     let endpoint = installation_endpoint(root)?;
     let name: Vec<u16> = format!("Local\\{endpoint}-Manager")
         .encode_utf16()
@@ -124,7 +133,8 @@ pub fn acquire(root: &Path) -> Result<Option<Instance>, String> {
     if unsafe { GetLastError() } == 183 {
         unsafe {
             CloseHandle(handle);
-            EnumWindows(activate_window, marker.as_ptr() as isize);
+            let request = (marker.as_ptr(), diagnostics);
+            EnumWindows(activate_window, &request as *const _ as isize);
         }
         return Ok(None);
     }
@@ -154,6 +164,8 @@ pub fn acquire(root: &Path) -> Result<Option<Instance>, String> {
 
 const EXIT_HOTKEY: i32 = 0x0A75;
 static FULL_EXIT: AtomicBool = AtomicBool::new(false);
+static DIAGNOSTICS: AtomicBool = AtomicBool::new(false);
+pub fn take_diagnostics_request() -> bool { DIAGNOSTICS.swap(false, Ordering::AcqRel) }
 static OWN_SHORTCUT: AtomicBool = AtomicBool::new(false);
 
 pub fn full_exit_requested() -> bool {
@@ -171,6 +183,7 @@ struct ExitShortcut {
     player_marker: Vec<u16>,
     quit: u32,
     claim: u32,
+    diagnostics: u32,
     ctx: eframe::egui::Context,
 }
 
@@ -180,6 +193,7 @@ impl ExitShortcut {
             player_marker,
             quit: unsafe { RegisterWindowMessageW(wide("Action75.QuitSession").as_ptr()) },
             claim: unsafe { RegisterWindowMessageW(wide("Action75.ClaimExitShortcut").as_ptr()) },
+            diagnostics: diagnostics_message(),
             ctx,
         });
         let data = Box::into_raw(state);
@@ -236,6 +250,11 @@ unsafe extern "system" fn exit_proc(
     data: usize,
 ) -> LRESULT {
     let state = unsafe { &*(data as *const ExitShortcut) };
+    if message != 0 && message == state.diagnostics {
+        DIAGNOSTICS.store(true, Ordering::Release);
+        state.ctx.request_repaint();
+        return LRESULT(0);
+    }
     if message == WM_HOTKEY && wparam.0 == EXIT_HOTKEY as usize
         || message != 0 && message == state.quit
     {

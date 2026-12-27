@@ -18,6 +18,7 @@ parent = win.api(win.USER,"GetParent",W.HWND,W.HWND)
 sibling = win.api(win.USER,"GetWindow",W.HWND,W.HWND,W.UINT)
 get_prop = win.api(win.USER,"GetPropW",W.HANDLE,W.HWND,W.LPCWSTR)
 bounds = win.api(win.USER,"GetWindowRect",W.BOOL,W.HWND,C.POINTER(W.RECT))
+region_box = win.api(win.USER,"GetWindowRgnBox",C.c_int,W.HWND,C.POINTER(W.RECT))
 show_window = win.api(win.USER,"ShowWindowAsync",W.BOOL,W.HWND,C.c_int)
 show_sync = win.api(win.USER,"ShowWindow",W.BOOL,W.HWND,C.c_int)
 iconic = win.api(win.USER,"IsIconic",W.BOOL,W.HWND)
@@ -33,7 +34,7 @@ def rect(h):
 def displayed(h,host):
     return win.visible(h) and not iconic(h) and rect(h)==rect(host)
 
-def check_denied_order(call, top, host, pack_id, control, opaque, worker, hide_bar, check_bars):
+def check_denied_order(call, top, host, pack_id, control, opaque, worker, hide_bar, check_bars, keyboard_bar):
     def monitor(**fields):
         call("testMonitor", device="A", width=640, height=360, **fields)
     def set_opacity(value):
@@ -63,7 +64,34 @@ def check_denied_order(call, top, host, pack_id, control, opaque, worker, hide_b
             check_mode(mode)
         if not all_denied:
             set_opacity(opaque)
-    # A real overlapping fixture window below the independent surface is unsafe.
+    # A shell taskbar owns only the edge, not the entire keyboard. Verify the
+    # actual visible region, not just a renderer reporting that it is ready.
+    def clipped_to(expected):
+        for surface in top("Action75DesktopSurface"):
+            box=W.RECT()
+            if (displayed(surface,host) and region_box(surface,C.byref(box))==2
+                and (box.left,box.top,box.right,box.bottom)==expected):
+                return surface
+    def move_bar(x,y,w,h):
+        assert move(keyboard_bar(),None,x,y,w,h,0x14)
+    hide_bar(False)
+    check_bars(False)
+    win.wait_for(lambda:clipped_to((0,0,640,330)),"yield only the bottom edge")
+    check_mode("independent")
+    before=call("status")["presentsCompleted"]
+    assert call("testTrigger",code="Space")["handle"]>=0
+    win.wait_for(lambda:call("status")["presentsCompleted"]>before,"new frame while clipped")
+    move_bar(0,0,40,360)
+    win.wait_for(lambda:clipped_to((40,0,640,360)),"taskbar moved to left edge")
+    hide_bar(True)
+    def full_area():
+        box=W.RECT()
+        return any(displayed(h,host) and region_box(h,C.byref(box))==0
+                   for h in top("Action75DesktopSurface"))
+    win.wait_for(full_area,"restore full output after taskbar disappears")
+    check_mode("independent")
+    assert saved()==0
+    move_bar(0,0,640,360)
     hide_bar(False)
     check_bars(False)
     win.wait_for(lambda:call("status")["desktopLayerPending"],"independent surface yields")
@@ -75,11 +103,33 @@ def check_denied_order(call, top, host, pack_id, control, opaque, worker, hide_b
     set_opacity(opaque/2)
     status=call("status")
     assert status["desktopLayerPending"] and not status["outputReady"] and status["error"],status
+    assert status["desktopLayerIssue"]=="access-blocked"
     assert not win.visible(host) and saved()==opaque/2
+    # A failed composition bind while retrying a blocked surface is not
+    # another access denial. Retain the setting and retry on the same worker.
+    monitor(failDesktopBindings=2)
+    status=call("status")
+    assert status["desktopLayerPending"] and status["desktopLayerIssue"]=="bind-failed",status["desktopLayerIssue"]
+    assert not status["outputReady"] and saved()==opaque/2
+    monitor(desktopAccessDenied=True,desktopAnchorsDenied=True)
+    assert call("status")["desktopLayerIssue"]=="access-blocked"
+    before=call("status")["presentsCompleted"]
     hide_bar(True)
     check_bars(True)
+    move_bar(0,330,640,30)
+    def confirming():
+        state=call("status")
+        if state["desktopLayerConfirming"]:
+            assert not state["desktopLayerActive"] and not state["outputReady"]
+            return True
+    win.wait_for(confirming,"verify placement before declaring recovery")
     win.wait_for(lambda:call("status")["desktopLayerActive"],"autonomous retry after overlap")
     check_mode("independent")
+    assert call("status")["presentsCompleted"]>before
+    # A successful placement while hidden must never be logged as recovery.
+    resumes=[line for line in (root/"logs/player.log").read_text(encoding="utf8").splitlines()
+             if "desktop-layer resumed" in line and f" pack={pack_id} " in line]
+    assert resumes and all(" visible=1 iconic=0 " in line for line in resumes),resumes[-1:]
     monitor()
     win.wait_for(lambda:call("status")["desktopLayerMode"]=="child","return to desktop")
     check_mode("child")
@@ -183,7 +233,11 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                         reply=json.loads(stream.readline())
                     assert reply["ok"]!=fail,reply
                     return reply.get("result",reply)
+                from execution_choices import choose_fixture_mode
                 call("testMonitor",device="A",width=640,height=360)
+                choose_fixture_mode(call, pack_id, expect_external=False)
+                if rollback_target:
+                    choose_fixture_mode(call, rollback_target, expect_external=False)
                 active=call("selectPack",id=pack_id)
                 worker=active["nativeWorkerPid"]
                 assert worker and not active["desktopLayerActive"],active
@@ -219,20 +273,41 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     surfaces=top("Action75DesktopSurface")+child(parent_window,"Action75DesktopSurface")
                     assert not win.visible(host) and not any(map(win.visible,surfaces)),surfaces
                 def check_session_lock(surface):
+                    if surface!=host:
+                        # The synchronous reply precedes any media poll that could mask
+                        # a missing background after revocation on the same HWND.
+                        before=call("status")
+                        rebound=call("testMonitor",device="A",width=640,height=360,topologyChanged=True)
+                        assert rebound["monitorGeneration"]>before["monitorGeneration"]
+                        assert rebound["outputReady"] and displayed(surface,host),rebound
+                        assert rebound["mediaBackgroundReady"] and rebound["mediaBackgroundId"]=="test-underlay",rebound
+                        assert rebound["mediaBackgroundLoadAttempts"]==before["mediaBackgroundLoadAttempts"]+1,rebound
                     win.post(host,0x02B1,7,0)  # WM_WTSSESSION_CHANGE / WTS_SESSION_LOCK
                     win.wait_for(lambda:not call("status")["outputReady"],"locked output")
                     assert not win.visible(host) and not win.visible(surface)
                     check_taskbars(False)
+                    # Even a same-path WM_DISPLAYCHANGE must revoke the previous generation.
+                    generation=call("status")["monitorGeneration"]
+                    win.post(host,0x007E,32,0)
+                    win.wait_for(lambda:call("status")["monitorGeneration"]>generation,
+                                 "topology invalidation while locked")
                     # Display changes while locked must not re-show either window.
                     locked=call("testMonitor",device="A",width=640,height=360,firstKey=True)
                     assert not locked["outputReady"] and locked["keyHandle"]<0
                     if surface!=host:
                         # A visibility repair tick must not expose a locked user's desktop.
                         time.sleep(.6)
+                        hidden=call("status")
+                        assert not hidden["mediaBackgroundReady"] and hidden["mediaBackgroundFrames"]==0, (
+                            hidden["mediaBackgroundId"], hidden["mediaBackgroundFrames"])
+                        assert not hidden["mediaBackgroundWorkerPid"] and not hidden["mediaBackgroundId"],hidden
                     assert_hidden()
                     win.post(host,0x02B1,8,0)  # WTS_SESSION_UNLOCK
                     ready=win.wait_for(lambda:win.visible(surface) and call("status"),"unlocked output")
                     assert ready["outputReady"] and ready["nativeWorkerPid"]==worker,ready
+                    if surface!=host:
+                        assert ready["mediaBackgroundReady"] and ready["mediaBackgroundFrames"]==1,ready
+                        assert ready["mediaBackgroundLoadAttempts"]==hidden["mediaBackgroundLoadAttempts"]+1,ready
                     check_taskbars(True)
                 def check_recovered_output():
                     # The DX11 switch and the immediate DX12 rollback both need
@@ -255,6 +330,18 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     assert not status["error"],status["error"]
                     assert call("getPackSettings",id=pack_id)["values"][control]==opaque/2
                 check_session_lock(host)
+                # Send the same resume notification Windows delivers to the player,
+                # without putting the machine to sleep or changing its real monitors.
+                log=root/"logs/player.log"
+                offset=log.stat().st_size
+                win.post(host,0x0218,0x12,0)  # WM_POWERBROADCAST / PBT_APMRESUMEAUTOMATIC
+                win.wait_for(lambda:b"power-resume topology-refreshed connected=1" in log.read_bytes()[offset:],
+                             "monitor refresh after resume",seconds=4)
+                resumed=call("status")
+                assert resumed["outputReady"] and resumed["nativeWorkerPid"]==worker,resumed
+                call("testTrigger",code="KeyF")
+                win.wait_for(lambda:call("status")["framesRendered"]>resumed["framesRendered"],
+                             "render after resume",seconds=4)
                 if rollback_target:
                     check_recovered_output()
                     call("stop")
@@ -267,7 +354,9 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                     assert win.visible(host) and call("status")["nativeWorkerPid"]==worker
                 else:
                     if layout == "modern":
-                        check_denied_order(call,top,host,pack_id,control,opaque,worker,hide_taskbar,check_taskbars)
+                        with win.per_monitor_coordinates():
+                            check_denied_order(call,top,host,pack_id,control,opaque,worker,
+                                               hide_taskbar,check_taskbars,keyboard_bar)
                         # Fail a child bind, then fail both routes. A failed
                         # preview/save cannot replace the worker or profile.
                         original=call("getPackSettings",id=pack_id)
@@ -335,6 +424,15 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                             restored = call("status")
                             assert restored["mediaBackgroundConfigReads"] == reads + 2, restored
                             assert not restored["mediaBackgroundError"] and restored["nativeWorkerPid"] == worker
+                            # A static frame loaded while hidden must wait for show,
+                            # then submit without another decode or a timer tick.
+                            call("hide")
+                            hidden=call("testMonitor",device="A",width=640,height=360,topologyChanged=True)
+                            assert_hidden()
+                            assert hidden["mediaBackgroundFrames"]==1 and not hidden["mediaBackgroundPresentAttempts"],hidden
+                            shown=call("show")
+                            assert shown["mediaBackgroundPresentAttempts"] and shown["mediaBackgroundFrames"]==1,shown
+                            assert shown["mediaBackgroundLoadAttempts"]==hidden["mediaBackgroundLoadAttempts"],shown
                     for value in (opaque/2,0,opaque,opaque*0.7):
                         opacity(value)
                         status=call("status")
@@ -436,7 +534,10 @@ def exercise(root, layout, presentation, pack_id="tidal-signal", control="deskto
                         win.post(host,0x001A,0,0)
                         parent_window=progman
                         win.wait_for(lambda:any(win.visible(h) for h in child(progman,"Action75DesktopSurface")),"restored shell layer")
-                        assert call("status")["nativeWorkerPid"]==restored["nativeWorkerPid"]
+                        rebuilt=call("status")
+                        assert rebuilt["nativeWorkerPid"]==restored["nativeWorkerPid"]
+                        assert rebuilt["mediaBackgroundReady"] and rebuilt["mediaBackgroundId"]=="test-underlay",rebuilt
+                        assert rebuilt["mediaBackgroundLoadAttempts"]>restored["mediaBackgroundLoadAttempts"],rebuilt
                         check_taskbars(True)
                 assert hide_taskbar(False)["hideKeyboardTaskbar"] is False
                 check_taskbars(False)

@@ -1,6 +1,7 @@
 #include "NativeRenderer.h"
 #include "EffekseerBackend.h"
 #include "VideoBackground.h"
+#include "OptionalGraphics.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -42,6 +43,18 @@ static std::string hrError(const char *operation, HRESULT hr) {
       << static_cast<unsigned long>(hr) << ")";
   return out.str();
 }
+static D3D11_TEXTURE2D_DESC rgbaTexture(UINT width, UINT height, D3D11_USAGE usage = D3D11_USAGE_DEFAULT) {
+  D3D11_TEXTURE2D_DESC description{};
+  description.Width = width;
+  description.Height = height;
+  description.MipLevels = description.ArraySize = description.SampleDesc.Count = 1;
+  description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  description.Usage = usage;
+  description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (usage == D3D11_USAGE_DEFAULT)
+    description.BindFlags |= D3D11_BIND_RENDER_TARGET;
+  return description;
+}
 NativeRenderer::~NativeRenderer() { releaseResources(); }
 
 void NativeRenderer::releaseResources() noexcept {
@@ -81,9 +94,9 @@ void NativeRenderer::releaseResources() noexcept {
 }
 bool NativeRenderer::initialize(HWND window, unsigned width, unsigned height,
                                 bool offscreen, std::string &error, bool hardwareOffscreen,
-                                GpuPreference preference) {
+                                GpuPreference preference, ID3D11Device *preparedDevice) {
   releaseResources();
-  if (!initializeResources(window, width, height, offscreen, error, hardwareOffscreen, preference)) {
+  if (!initializeResources(window, width, height, offscreen, error, hardwareOffscreen, preference, preparedDevice)) {
     releaseResources();
     return false;
   }
@@ -102,24 +115,25 @@ bool NativeRenderer::initialize(HWND window, unsigned width, unsigned height,
 
 bool NativeRenderer::initializeResources(HWND window, unsigned width, unsigned height,
                                          bool offscreen, std::string &error, bool hardwareOffscreen,
-                                         GpuPreference preference) {
+                                         GpuPreference preference, ID3D11Device *preparedDevice) {
   offscreen_ = offscreen;
   const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0};
   const bool warp = offscreen && !hardwareOffscreen;
-  constexpr UINT bgraSupport = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-  const UINT flags = bgraSupport | (warp ? 0u : D3D11_CREATE_DEVICE_VIDEO_SUPPORT);
   const auto createDevice = [&](IDXGIAdapter *adapter, D3D_DRIVER_TYPE type) {
-    const auto attempt = [&](UINT requestedFlags) {
+    return detail::createGraphicsDevice(warp, [&](UINT requestedFlags) {
       return D3D11CreateDevice(adapter, type, nullptr, requestedFlags, levels, 1, D3D11_SDK_VERSION,
                                &device_, nullptr, &context_);
-    };
-    const HRESULT result = attempt(flags);
-    // Allow older drivers to run hardware offscreen scenes without video.
-    return FAILED(result) && offscreen && hardwareOffscreen ? attempt(bgraSupport) : result;
+    });
   };
   HRESULT hr = E_FAIL;
   ComPtr<IDXGIFactory6> adapterFactory;
-  if (!warp && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&adapterFactory)))) {
+  if (preparedDevice) {
+    // A validated DX11 worker shares this exact device and immediate context.
+    // The preparation thread has already finished and released its target.
+    device_ = preparedDevice;
+    device_->GetImmediateContext(&context_);
+    hr = device_->GetDeviceRemovedReason();
+  } else if (!warp && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&adapterFactory)))) {
     const auto order = preference == GpuPreference::Integrated ? DXGI_GPU_PREFERENCE_MINIMUM_POWER
                                                                : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
     for (UINT index = 0; ; ++index) {
@@ -135,10 +149,10 @@ bool NativeRenderer::initializeResources(HWND window, unsigned width, unsigned h
       }
     }
   }
-  if (FAILED(hr))
+  if (!preparedDevice && FAILED(hr))
     hr = createDevice(nullptr, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE);
   if (FAILED(hr)) {
-    error = hrError("D3D11CreateDevice", hr);
+    error = hrError(preparedDevice ? "Prepared D3D11 device removed" : "D3D11CreateDevice", hr);
     return false;
   }
   ComPtr<IDXGIDevice> dxgiDevice;
@@ -179,7 +193,8 @@ bool NativeRenderer::initializeResources(HWND window, unsigned width, unsigned h
       frameReady_ = latencyChain->GetFrameLatencyWaitableObject();
     }
   }
-  return resize(width, height, error);
+  // CreateSwapChainForHwnd already allocated buffers at the requested size.
+  return configureTarget(width, height, error, false);
 }
 
 bool NativeRenderer::initializeForPlugin(ID3D11Device *device, ID3D11DeviceContext *context,
@@ -257,6 +272,10 @@ bool NativeRenderer::initializeBackgroundPipeline(std::string &error) {
 }
 bool NativeRenderer::resize(unsigned width, unsigned height,
                             std::string &error) {
+  return configureTarget(width, height, error, true);
+}
+bool NativeRenderer::configureTarget(unsigned width, unsigned height,
+                                     std::string &error, bool resizeBuffers) {
   if (!width || !height || width > 16384 || height > 16384) {
     error = "Invalid render size";
     return false;
@@ -267,23 +286,18 @@ bool NativeRenderer::resize(unsigned width, unsigned height,
   target_.Reset();
   HRESULT hr;
   if (swapChain_) {
-    hr = swapChain_->ResizeBuffers(
-        0, width, height, DXGI_FORMAT_UNKNOWN,
-        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
-    if (FAILED(hr)) {
-      error = hrError("ResizeBuffers", hr);
-      return false;
+    if (resizeBuffers) {
+      hr = swapChain_->ResizeBuffers(
+          0, width, height, DXGI_FORMAT_UNKNOWN,
+          DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);
+      if (FAILED(hr)) {
+        error = hrError("ResizeBuffers", hr);
+        return false;
+      }
     }
     hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(&target_));
   } else {
-    D3D11_TEXTURE2D_DESC description{};
-    description.Width = width;
-    description.Height = height;
-    description.MipLevels = description.ArraySize = 1;
-    description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    description.SampleDesc.Count = 1;
-    description.BindFlags =
-        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    const auto description = rgbaTexture(width, height);
     hr = device_->CreateTexture2D(&description, nullptr, &target_);
   }
   if (FAILED(hr)) {
@@ -352,14 +366,7 @@ bool NativeRenderer::loadBackground(const std::filesystem::path &file,
     error = hrError("Read background pixels", hr);
     return false;
   }
-  D3D11_TEXTURE2D_DESC description{};
-  description.Width = width;
-  description.Height = height;
-  description.MipLevels = description.ArraySize = 1;
-  description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  description.SampleDesc.Count = 1;
-  description.Usage = D3D11_USAGE_IMMUTABLE;
-  description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  const auto description = rgbaTexture(width, height, D3D11_USAGE_IMMUTABLE);
   D3D11_SUBRESOURCE_DATA data{};
   data.pSysMem = pixels.data();
   data.SysMemPitch = width * 4;
@@ -412,13 +419,7 @@ bool NativeRenderer::loadCanvasBackground(const std::filesystem::path &file,
     return false;
   }
 
-  D3D11_TEXTURE2D_DESC description{};
-  description.Width = width;
-  description.Height = height;
-  description.MipLevels = description.ArraySize = 1;
-  description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  description.SampleDesc.Count = 1;
-  description.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  const auto description = rgbaTexture(width, height);
   ComPtr<ID3D11Texture2D> texture;
   ComPtr<ID3D11RenderTargetView> target;
   ComPtr<ID3D11ShaderResourceView> view;
@@ -483,7 +484,9 @@ void NativeRenderer::clearBackground() {
   lastBackdropCopy_=false;
 }
 ID3D11ShaderResourceView* NativeRenderer::background() const {
-  if(video_ && video_->TextureView())return video_->TextureView();
+  if (video_) {
+    if (auto *view = video_->TextureView()) return view;
+  }
   return backgroundView_.Get();
 }
 void NativeRenderer::setBackgroundAppearance(float brightness,float saturation,float hueDegrees,
@@ -541,10 +544,26 @@ void NativeRenderer::beginFrame(bool opaqueScene) {
   ID3D11ShaderResourceView *nullView = nullptr;
   context_->PSSetShaderResources(0, 1, &nullView);
   ID3D11RenderTargetView *view = targetView_.Get();
+  const auto bindOutput = [&] {
+    context_->OMSetRenderTargets(1,&view,nullptr);
+    D3D11_VIEWPORT viewport{};
+    viewport.Width=static_cast<float>(width_);
+    viewport.Height=static_cast<float>(height_);
+    viewport.MaxDepth=1;
+    context_->RSSetViewports(1,&viewport);
+  };
+  if (opaqueScene) {
+    lastBackdropCopy_=false;
+    bindOutput();
+    return;
+  }
   std::array<float,4> uv{1.f,1.f,0.f,0.f};
-  const float aspect = video_ ? video_->AspectRatio() :
-      (backdropHeight_ ? float(backdropWidth_)/backdropHeight_ : 0.f);
-  if (media_ && aspect > 0.f && width_ && height_) {
+  float aspect = 0.f;
+  if (media_) {
+    aspect = video_ ? video_->AspectRatio() :
+        (backdropHeight_ ? float(backdropWidth_)/backdropHeight_ : 0.f);
+  }
+  if (aspect > 0.f && width_ && height_) {
     const float ratio = float(width_) / height_ / aspect;
     uv[0] = (mediaFit_ == 1 ? std::max(1.f,ratio) : std::min(1.f,ratio)) / mediaZoom_;
     uv[1] = uv[0] / ratio;
@@ -557,20 +576,15 @@ void NativeRenderer::beginFrame(bool opaqueScene) {
   }
   const bool solidBlack = backgroundAppearance_[0] == 0.0f ||
       (backgroundAppearance_[4] == 0.0f && backgroundAppearance_[5] == 0.0f && backgroundAppearance_[6] == 0.0f);
-  const bool direct=!opaqueScene && !solidBlack && backgroundAppearance_[7]==0.f && allowBackdropCopy_ && backgroundAppearance_[3]==0.0f && !video_ && opaqueBackdrop_ &&
+  const bool direct=!solidBlack && backgroundAppearance_[7]==0.f && allowBackdropCopy_ && backgroundAppearance_[3]==0.0f && !video_ && opaqueBackdrop_ &&
                     backdropWidth_==width_ && backdropHeight_==height_ && uv[0]==1 && uv[1]==1 && uv[2]==0 && uv[3]==0;
   if (direct) {
     context_->OMSetRenderTargets(0,nullptr,nullptr);
     context_->CopyResource(target_.Get(),opaqueBackdrop_.Get());
   }
   lastBackdropCopy_=direct;
-  context_->OMSetRenderTargets(1,&view,nullptr);
-  D3D11_VIEWPORT viewport{};
-  viewport.Width=static_cast<float>(width_);
-  viewport.Height=static_cast<float>(height_);
-  viewport.MaxDepth=1;
-  context_->RSSetViewports(1,&viewport);
-  if (direct || opaqueScene) return;
+  bindOutput();
+  if (direct) return;
   // The background shader yields opaque black independently of the source.
   // Preserve the source texture for effects which sample it.
   if (backgroundAppearance_[7]!=0.f) {
@@ -578,7 +592,8 @@ void NativeRenderer::beginFrame(bool opaqueScene) {
     context_->ClearRenderTargetView(view,fill.data());
     return;
   }
-  if (solidBlack || !background()) {
+  auto *source = solidBlack ? nullptr : background();
+  if (!source) {
     const float black[4]={0,0,0,1};
     context_->ClearRenderTargetView(view,black);
     return;
@@ -600,7 +615,6 @@ void NativeRenderer::beginFrame(bool opaqueScene) {
   }
   auto* constants=backgroundConstants_.Get();
   context_->PSSetConstantBuffers(0,1,&constants);
-  ID3D11ShaderResourceView *source = background();
   ID3D11SamplerState *sampler = sampler_.Get();
   context_->PSSetShaderResources(0, 1, &source);
   context_->PSSetSamplers(0, 1, &sampler);
@@ -609,11 +623,7 @@ void NativeRenderer::beginFrame(bool opaqueScene) {
   constants=nullptr;
   context_->PSSetConstantBuffers(0,1,&constants);
 }
-bool NativeRenderer::validateFrame(const std::function<bool()> &draw, std::string &error) {
-  if (!targetView_) {
-    error = "Graphics output is unavailable";
-    return false;
-  }
+bool NativeRenderer::waitForBackgroundFrame(std::string &error) {
   if (video_ && !video_->TextureView()) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     do {
@@ -634,17 +644,41 @@ bool NativeRenderer::validateFrame(const std::function<bool()> &draw, std::strin
       return false;
     }
   }
-  D3D11_TEXTURE2D_DESC desc{};
-  target_->GetDesc(&desc);
-  desc.BindFlags = D3D11_BIND_RENDER_TARGET;
-  desc.MiscFlags = 0;
+  return true;
+}
+
+bool NativeRenderer::validateFrame(const std::function<bool()> &draw, std::string &error) {
+  return validateFrameImpl(draw, error, false);
+}
+
+bool NativeRenderer::validateDetachedFrame(const std::function<bool()> &draw, std::string &error) {
+  if (!offscreen_ || swapChain_) {
+    error = "Detached validation requires an offscreen target";
+    return false;
+  }
+  return validateFrameImpl(draw, error, true);
+}
+
+bool NativeRenderer::validateFrameImpl(const std::function<bool()> &draw, std::string &error, bool detached) {
+  if (!targetView_) {
+    error = "Graphics output is unavailable";
+    return false;
+  }
+  if (!waitForBackgroundFrame(error)) return false;
   ComPtr<ID3D11Texture2D> target;
   ComPtr<ID3D11RenderTargetView> view;
   ComPtr<ID3D11Query> completion;
   const D3D11_QUERY_DESC query{D3D11_QUERY_EVENT, 0};
-  HRESULT hr = device_->CreateTexture2D(&desc, nullptr, &target);
-  if (SUCCEEDED(hr))
-    hr = device_->CreateRenderTargetView(target.Get(), nullptr, &view);
+  HRESULT hr = S_OK;
+  if (!detached) {
+    D3D11_TEXTURE2D_DESC desc{};
+    target_->GetDesc(&desc);
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    desc.MiscFlags = 0;
+    hr = device_->CreateTexture2D(&desc, nullptr, &target);
+    if (SUCCEEDED(hr))
+      hr = device_->CreateRenderTargetView(target.Get(), nullptr, &view);
+  }
   if (SUCCEEDED(hr))
     hr = device_->CreateQuery(&query, &completion);
   if (FAILED(hr)) {
@@ -652,13 +686,17 @@ bool NativeRenderer::validateFrame(const std::function<bool()> &draw, std::strin
     return false;
   }
 
-  target_.Swap(target);
-  targetView_.Swap(view);
+  const auto swapTarget = [&] {
+    if (!detached) {
+      target_.Swap(target);
+      targetView_.Swap(view);
+    }
+  };
+  swapTarget();
   const bool previousBackdropCopy = lastBackdropCopy_;
   const auto restoreTarget = [&] {
     context_->ClearState();
-    target_.Swap(target);
-    targetView_.Swap(view);
+    swapTarget();
     lastBackdropCopy_ = previousBackdropCopy;
   };
   bool drawn;
@@ -700,12 +738,12 @@ bool NativeRenderer::deviceLost() const noexcept {
                      FAILED(device_->GetDeviceRemovedReason()));
 }
 
-bool NativeRenderer::present(std::string &error) {
+bool NativeRenderer::present(std::string &error, const SubmitFrame &submit) {
   if (!swapChain_)
     return true;
   // A busy GPU or a foreground game's display-mode transition must not block
   // the same thread that receives Raw Input and local control messages.
-  HRESULT hr = swapChain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+  HRESULT hr = submit(swapChain_.Get());
   lastPresentResult_ = hr;
   presentPending_ = hr == DXGI_ERROR_WAS_STILL_DRAWING;
   if (presentPending_) {
@@ -726,29 +764,35 @@ bool NativeRenderer::saveFrame(const std::filesystem::path &file,
   }, error);
 }
 bool NativeRenderer::readFrame(const FrameReader &read, std::string &error) {
-  if (!readback_) {
+  // Window captures are one-shot. Keep staging reuse for the offscreen preview stream.
+  ComPtr<ID3D11Texture2D> capture;
+  auto &staging = swapChain_ ? capture : readback_;
+  if (!staging) {
     D3D11_TEXTURE2D_DESC desc{};
     target_->GetDesc(&desc);
     desc.Usage = D3D11_USAGE_STAGING;
     desc.BindFlags = 0;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     desc.MiscFlags = 0;
-    const auto hr = device_->CreateTexture2D(&desc, nullptr, &readback_);
+    const auto hr = device_->CreateTexture2D(&desc, nullptr, &staging);
     if (FAILED(hr)) {
       error = hrError("Create readback", hr);
       return false;
     }
   }
-  context_->CopyResource(readback_.Get(), target_.Get());
+  context_->CopyResource(staging.Get(), target_.Get());
   D3D11_MAPPED_SUBRESOURCE mapped{};
-  const auto hr = context_->Map(readback_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+  const auto hr = context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
   if (FAILED(hr)) {
     error = hrError("Read back render target", hr);
     return false;
   }
-  const bool saved = read(mapped.RowPitch, static_cast<BYTE *>(mapped.pData));
-  context_->Unmap(readback_.Get(), 0);
-  return saved;
+  struct UnmapOnExit {
+    ID3D11DeviceContext *context;
+    ID3D11Texture2D *texture;
+    ~UnmapOnExit() { context->Unmap(texture, 0); }
+  } unmap{context_.Get(), staging.Get()};
+  return read(mapped.RowPitch, static_cast<BYTE *>(mapped.pData));
 }
 bool saveRgbaFrame(const std::filesystem::path &file,unsigned width,unsigned height,UINT rowPitch,BYTE *pixels,std::string &error) {
   ComPtr<IWICImagingFactory> factory;

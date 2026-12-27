@@ -246,6 +246,21 @@ mod tests {
     }
 
     #[test]
+    fn an_installer_without_its_download_release_cannot_start() {
+        let root = tempfile::tempdir().unwrap();
+        let mut updates = Updates {
+            installed: true,
+            checked: Some(Instant::now()),
+            installer: Some(root.path().join("unbound.exe")),
+            ..Default::default()
+        };
+        assert!(!updates.poll(root.path(), &egui::Context::default(), true));
+        assert!(updates.failure.is_some());
+        assert!(updates.installer.is_none() && updates.job.is_none());
+        assert!(!updates.handing_off);
+    }
+
+    #[test]
     fn restored_controller_distinguishes_installation_from_playback_errors() {
         for failed in [false, true] {
             for restore_failed in [false, true] {
@@ -289,6 +304,9 @@ pub struct Updates {
     release: Option<Release>,
     job: Option<Receiver<Notice>>,
     transfer: Option<Transfer>,
+    // The sole download job owns this exact release snapshot until handoff
+    // succeeds, fails, or a fresh check deliberately discards the candidate.
+    download_release: Option<Release>,
     installer: Option<PathBuf>,
     retry_installer: Option<PathBuf>,
     restore_warning: Option<&'static str>,
@@ -351,6 +369,7 @@ impl Updates {
         self.release = None;
         // A fresh catalog lookup may point at an entirely different binary.
         self.retry_installer = None;
+        self.download_release = None;
         self.text = "正在检查更新…".into();
         let root = self.root.clone();
         self.run(ctx, move |_, _| {
@@ -381,6 +400,7 @@ impl Updates {
             return;
         }
         self.expected_version = Some(release.version.clone());
+        self.download_release = Some(release.clone());
         self.text = "正在下载更新…".into();
         let root = self.root.clone();
         self.run(ctx, move |tx, ctx| {
@@ -421,6 +441,7 @@ impl Updates {
                 Err(mpsc::TryRecvError::Empty) => return false,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.transfer = None;
+                    self.download_release = None;
                     self.handing_off = false;
                     self.fail("更新任务未完成，请重试".into());
                     self.job = None;
@@ -480,6 +501,7 @@ impl Updates {
                 }
                 Notice::Started(Ok(())) => {
                     self.job = None;
+                    self.download_release = None;
                     self.finished = true;
                     return true;
                 }
@@ -499,6 +521,7 @@ impl Updates {
                     } else {
                         e
                     };
+                    self.download_release = None;
                     self.fail(message);
                     self.handing_off = false;
                 }
@@ -511,15 +534,18 @@ impl Updates {
         }
         if can_install
             && self.blocked.is_none()
-            && let Some(release) = self.release.clone()
             && let Some(path) = self.installer.take()
         {
+            let Some(release) = self.download_release.clone() else {
+                self.fail("安装包缺少下载时的版本信息，请重新下载。".into());
+                return false;
+            };
             let root = root.to_owned();
             self.text = "正在安装…".into();
             self.handing_off = true;
             self.run(ctx, move |_, _| {
                 let started = match software_update::lock_verified(&path, &release) {
-                    Ok(_locked_file) => update_install::start(&root, &path),
+                    Ok(verified) => update_install::start(&root, verified),
                     Err(error) if error.starts_with(software_update::INSTALLER_BUSY) => {
                         return Notice::InstallerBusy(path, error);
                     }
@@ -542,6 +568,10 @@ impl Updates {
 
     pub fn has_update(&self) -> bool {
         self.release.is_some()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.finished
     }
 
     pub fn row(&mut self, ui: &mut egui::Ui, can_install: bool) {
@@ -592,7 +622,7 @@ impl Updates {
 
     pub fn show_failure(&mut self, ctx: &egui::Context) {
         if let Some(reason) = self.restore_warning {
-            let modal = egui::Modal::new("update-playback-warning".into()).show(ctx, |ui| {
+            let modal = action75_manager::popup_style::show(ctx, "update-playback-warning".into(), |ui| {
                 ui.set_width(380.);
                 ui.label(reason);
                 ui.button("知道了").clicked()
@@ -611,13 +641,9 @@ impl Updates {
             .map(|release| release.version.as_str())
             .or(self.expected_version.as_deref());
         let (gitee, github) = software_update::manual_links(version);
-        let modal = egui::Modal::new("update-manual-download".into())
-            .frame(egui::Frame::popup(&ctx.style()).inner_margin(20))
-            .show(ctx, |ui| {
+        let modal = action75_manager::popup_style::show(ctx, "update-manual-download".into(), |ui| {
                 ui.set_width(424.);
-                ui.label(
-                    egui::RichText::new("无法自动更新").font(crate::ui_style::display_font(22.)),
-                );
+                ui.heading("无法自动更新");
                 ui.add_space(5.);
                 ui.label(egui::RichText::new(reason).weak());
                 ui.add_space(8.);
@@ -653,7 +679,7 @@ impl Updates {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
-            egui::Modal::new("update_handoff".into()).show(ctx, |ui| {
+            action75_manager::popup_style::show(ctx, "update_handoff".into(), |ui| {
                 ui.label("正在安装…");
             });
         }

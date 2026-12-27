@@ -1,5 +1,5 @@
 use crate::{
-    performance::{PlayerProcesses, Reading, SAMPLE_INTERVAL, Sample, Session},
+    performance::{HISTORY, MAX_STEP, PlayerProcesses, SAMPLE_INTERVAL, Sample, Session},
     ui_style,
 };
 use action75_manager::graphics_adapters::AdapterModel;
@@ -7,12 +7,10 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui,
     pos2, vec2,
 };
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+#[cfg(test)]
+use std::time::Duration;
+use std::{collections::VecDeque, time::Instant};
 
-const HISTORY: Duration = Duration::from_secs(60);
 const GIB: f32 = 1024. * 1024. * 1024.;
 const MIB: f32 = 1024. * 1024.;
 
@@ -35,54 +33,76 @@ pub struct PerformancePage {
 }
 
 impl PerformancePage {
-    pub fn update(&mut self, ctx: &egui::Context, visible: bool, processes: PlayerProcesses) {
-        self.processes = processes;
-        if !visible {
-            self.session = None;
-            self.failed = false;
-            return;
-        }
-        if self.session.is_none() && !self.failed {
-            match Session::start(ctx, processes) {
-                Ok(worker) => self.session = Some(worker),
-                Err(_) => self.failed = true,
-            }
-        }
-        if let Some(session) = &self.session {
-            session.set_player(processes);
-            for reading in session.readings.try_iter() {
-                match reading {
-                    Reading::Hardware {
-                        processors,
-                        adapters,
-                    } => {
-                        self.processors = processors;
-                        self.adapters = adapters;
-                    }
-                    Reading::Sample(sample) => self.samples.push_back(sample),
-                }
-            }
-        }
-        let now = Instant::now();
-        while self
-            .samples
-            .front()
-            .is_some_and(|sample| now.duration_since(sample.at) > HISTORY)
-        {
-            self.samples.pop_front();
+    pub fn start(&mut self) {
+        if self.session.is_none() {
+            self.session = Session::start(self.processes).ok();
+            self.failed = self.session.is_none();
         }
     }
 
+    pub fn shutdown(&mut self) {
+        self.session = None;
+    }
+
+    pub fn update(&mut self, ctx: &egui::Context, visible: bool, processes: PlayerProcesses) {
+        let changed = self.processes != processes;
+        self.processes = processes;
+        let Some(session) = &self.session else {
+            return;
+        };
+        if changed {
+            session.set_player(processes);
+        }
+        if !visible {
+            session.park(&mut self.samples);
+            return;
+        }
+        if let Some(hardware) = session.refresh(&mut self.samples) {
+            self.processors = hardware.processors;
+            self.adapters = hardware.adapters;
+        }
+        // Only the visible chart owns a repaint timer. The sampler never
+        // wakes egui, including when no minimized frame reaches the manager.
+        ctx.request_repaint_after(SAMPLE_INTERVAL);
+    }
+
     pub fn show(&mut self, ui: &mut Ui, adapter_name: Option<&str>, adapter_luid: Option<u64>) {
-        ui.set_max_width(ui.available_width().min(1160.));
+        ui.set_max_width(ui.available_width().min(1240.));
         ui.horizontal_top(|ui| {
-            ui.label(RichText::new("性能监控").font(ui_style::display_font(32.)));
+            ui.label(RichText::new("性能监控").font(ui_style::display_font(25.)));
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 36.),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    ui.selectable_value(&mut self.scope, Scope::Player, "壁纸播放器");
-                    ui.selectable_value(&mut self.scope, Scope::System, "整机");
+                    for (scope, title) in [(Scope::System, "整机"), (Scope::Player, "壁纸播放器")]
+                    {
+                        let selected = self.scope == scope;
+                        let accent = crate::frost::accent(ui);
+                        let color = if selected {
+                            accent
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let response = ui.add(
+                            egui::Button::new(RichText::new(title).size(13.).color(color))
+                                .frame(false)
+                                .selected(selected),
+                        );
+                        if response.clicked() {
+                            self.scope = scope;
+                        }
+                        if selected || response.hovered() || response.has_focus() {
+                            let rect = response.rect.shrink2(vec2(8., 0.));
+                            ui.painter().hline(
+                                rect.x_range(),
+                                rect.bottom() - 1.,
+                                Stroke::new(
+                                    2_f32,
+                                    accent.gamma_multiply(if selected { 1. } else { 0.5 }),
+                                ),
+                            );
+                        }
+                    }
                 },
             );
         });
@@ -106,15 +126,22 @@ impl PerformancePage {
             } else {
                 "最近 60 秒  ·  每秒采样"
             })
+            .size(13.)
             .weak(),
         );
-        ui.add_space(18.);
+        ui.separator();
+        ui.add_space(if ui.ctx().content_rect().height() < 760. {
+            4.
+        } else {
+            12.
+        });
 
         let timeline = Timeline {
             samples: &self.samples,
             end: latest.map_or(now, |sample| sample.at),
+            scope: self.scope,
             height: if ui.ctx().content_rect().height() < 760. {
-                108.
+                100.
             } else {
                 126.
             },
@@ -153,7 +180,18 @@ impl PerformancePage {
             Some(if player { load.player } else { load.system })
         };
 
-        let [cpu_ink, memory_ink, gpu_ink] = series_colors(ui.visuals().dark_mode);
+        let [memory_ink, gpu_ink] = if ui.visuals().dark_mode {
+            [
+                Color32::from_rgb(131, 165, 222),
+                Color32::from_rgb(80, 192, 175),
+            ]
+        } else {
+            [
+                Color32::from_rgb(61, 99, 159),
+                Color32::from_rgb(21, 118, 109),
+            ]
+        };
+        let cpu_ink = crate::frost::accent(ui);
         let system_capacity = latest.and_then(|sample| sample.memory.map(|v| v.total as f32 / GIB));
         let system_memory =
             if let Some((total, used)) = system_capacity.zip(current.and_then(memory)) {
@@ -292,6 +330,152 @@ mod tests {
         }
     }
 
+    fn refresh_frame(ctx: &egui::Context, page: &mut PerformancePage, visible: bool) -> Duration {
+        let player = page.processes;
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            page.update(ctx, visible, player);
+        });
+        output.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn hidden_page_schedules_no_frames_and_first_visible_frame_reads_recent_history() {
+        let ctx = egui::Context::default();
+        let player = processes(12, 23);
+        let now = Instant::now();
+        let samples = (0..=125).rev().map(|age| Sample {
+            at: now - Duration::from_secs(age),
+            ..sample(player, None)
+        });
+        let mut page = PerformancePage {
+            session: Some(Session::replay(samples)),
+            processes: player,
+            ..Default::default()
+        };
+        // Let the initial egui frame settle, without relying on a Window.
+        for _ in 0..3 {
+            refresh_frame(&ctx, &mut page, false);
+        }
+        for _ in 0..3 {
+            assert_eq!(refresh_frame(&ctx, &mut page, false), Duration::MAX);
+        }
+        assert!(page.samples.is_empty());
+        let delay = refresh_frame(&ctx, &mut page, true);
+        assert!(delay > Duration::ZERO && delay <= SAMPLE_INTERVAL);
+        assert!(page.samples.len() >= 59);
+        assert_eq!(page.samples.back().unwrap().at, now);
+        for pair in page.samples.iter().zip(page.samples.iter().skip(1)) {
+            assert_eq!(pair.1.at - pair.0.at, SAMPLE_INTERVAL);
+        }
+        assert_eq!(refresh_frame(&ctx, &mut page, false), Duration::MAX);
+        assert!(page.samples.is_empty());
+        refresh_frame(&ctx, &mut page, true);
+        assert_eq!(page.samples.back().unwrap().at, now);
+    }
+
+    #[test]
+    fn process_changes_break_player_lines_only_and_missed_ticks_break_both() {
+        let player = processes(12, 23);
+        let first = sample(player, None);
+        let history = VecDeque::new();
+        let mut timeline = Timeline {
+            samples: &history,
+            end: first.at,
+            scope: Scope::Player,
+            height: 100.,
+        };
+        for new in [
+            player,
+            processes(13, 23),
+            processes(12, 24),
+            processes(12, 0),
+        ] {
+            let mut next = sample(new, None);
+            next.at = first.at + SAMPLE_INTERVAL;
+            timeline.scope = Scope::Player;
+            assert_eq!(timeline.continuous(&first, &next), new == player);
+            timeline.scope = Scope::System;
+            assert!(timeline.continuous(&first, &next));
+            next.at += SAMPLE_INTERVAL;
+            assert!(!timeline.continuous(&first, &next));
+            timeline.scope = Scope::Player;
+            assert!(!timeline.continuous(&first, &next));
+        }
+    }
+
+    #[test]
+    #[ignore = "collect Windows PDH readings for six seconds while no UI frames run"]
+    fn live_sampler_preserves_hidden_history() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::thread;
+
+        let ctx = egui::Context::default();
+        let mut page = PerformancePage {
+            processes: processes(std::process::id(), 0),
+            ..Default::default()
+        };
+        page.start();
+        assert!(!page.failed);
+        let started = Instant::now();
+        while page.samples.is_empty() {
+            assert!(
+                started.elapsed() < Duration::from_secs(15),
+                "sampler startup"
+            );
+            thread::sleep(Duration::from_millis(50));
+            refresh_frame(&ctx, &mut page, true);
+        }
+        assert!(page.processors > 0);
+        let first = page.samples.back().unwrap().at;
+        refresh_frame(&ctx, &mut page, false);
+        assert_eq!(refresh_frame(&ctx, &mut page, false), Duration::MAX);
+        let requests = Arc::new(AtomicUsize::new(0));
+        let observed = requests.clone();
+        ctx.set_request_repaint_callback(move |_| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        });
+        thread::sleep(Duration::from_millis(6250));
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        refresh_frame(&ctx, &mut page, true);
+        let count = page.samples.iter().filter(|s| s.at > first).count();
+        assert!(count >= 5, "only {count} new samples");
+        let last = page.samples.back().unwrap();
+        assert!(last.at - first >= Duration::from_secs(5));
+        assert!(last.at.elapsed() < SAMPLE_INTERVAL * 2);
+        assert!(last.memory.is_some() && last.player.is_some());
+        assert!(
+            page.samples
+                .iter()
+                .any(|s| s.player.and_then(|p| p.cpu).is_some())
+        );
+        page.shutdown();
+        assert!(page.session.is_none());
+    }
+
+    #[test]
+    fn chart_statistics_count_visible_samples_only_and_ignore_gaps() {
+        let processes = processes(11, 22);
+        let mut samples = VecDeque::new();
+        let end = Instant::now();
+        for (age, cpu) in [(61, Some(90.)), (60, Some(4.)), (2, None), (0, Some(0.))] {
+            let mut value = sample(processes, None);
+            value.at = end - Duration::from_secs(age);
+            value.cpu = cpu;
+            samples.push_back(value);
+        }
+        let timeline = Timeline {
+            samples: &samples,
+            end,
+            scope: Scope::System,
+            height: 100.,
+        };
+        assert_eq!(timeline.statistics(|sample| sample.cpu), Some([2., 4.]));
+        assert_eq!(timeline.statistics(|sample| sample.player?.cpu), None);
+    }
+
     #[test]
     fn total_working_set_and_scope_explanation_fit_the_minimum_window() {
         let ctx = egui::Context::default();
@@ -311,7 +495,16 @@ mod tests {
             ..Default::default()
         };
         let frame = draw(&ctx, &mut page, vec![]);
-        for label in ["内存", "112", "MiB", "播放器内存占用", "现在"] {
+        for label in [
+            "内存",
+            "112",
+            "MiB",
+            "播放器内存占用",
+            "平均",
+            "峰值",
+            "112 MiB",
+            "现在",
+        ] {
             assert!(
                 visible_text(&frame, label).is_some(),
                 "{label} must be visible"
@@ -320,7 +513,8 @@ mod tests {
         let position = visible_text(&frame, "播放器内存占用").unwrap().center();
         draw(&ctx, &mut page, vec![egui::Event::PointerMoved(position)]);
         let hovered = draw(&ctx, &mut page, vec![]);
-        let explanation = "统计壁纸播放器及其渲染进程当前占用的物理内存，不含控制台。共享内存可能重复计算。";
+        let explanation =
+            "统计壁纸播放器及其渲染进程当前占用的物理内存，不含控制台。共享内存可能重复计算。";
         assert!(hovered.shapes.iter().any(|shape| matches!(&shape.shape,
             Shape::Text(text) if text.galley.text() == explanation)));
     }
@@ -368,7 +562,7 @@ mod tests {
                 )]),
                 ..Default::default()
             };
-            page.update(&ctx, false, current); // Update identity without starting an OS sampler.
+            page.update(&ctx, false, current);
             let frame = draw(&ctx, &mut page, vec![]);
             assert!(visible_text(&frame, "112").is_none());
             assert!(visible_text(&frame, "MiB").is_none());
@@ -465,15 +659,6 @@ mod tests {
     }
 }
 
-fn series_colors(dark: bool) -> [Color32; 3] {
-    let [cpu, memory, gpu] = if dark {
-        [[132, 208, 211], [232, 188, 120], [193, 171, 236]]
-    } else {
-        [[39, 108, 118], [138, 93, 36], [108, 79, 153]]
-    };
-    [cpu, memory, gpu].map(|[r, g, b]| Color32::from_rgb(r, g, b))
-}
-
 #[derive(Clone, Copy)]
 enum Unit {
     Percent,
@@ -517,10 +702,29 @@ struct Metric {
 struct Timeline<'a> {
     samples: &'a VecDeque<Sample>,
     end: Instant,
+    scope: Scope,
     height: f32,
 }
 
 impl Timeline<'_> {
+    // Use only points visible in this chart. Missing samples are gaps, never zeroes.
+    fn statistics(&self, read: impl Fn(&Sample) -> Option<f32>) -> Option<[f32; 2]> {
+        let mut count = 0;
+        let mut total = 0.;
+        let mut peak = 0_f32;
+        for value in self
+            .samples
+            .iter()
+            .filter(|s| self.end.saturating_duration_since(s.at) <= HISTORY)
+            .filter_map(read)
+        {
+            count += 1;
+            total += value;
+            peak = peak.max(value);
+        }
+        (count > 0).then(|| [total / count as f32, peak])
+    }
+
     fn peak(&self, read: impl Fn(&Sample) -> Option<f32>) -> f32 {
         self.samples.iter().filter_map(read).fold(0., f32::max)
     }
@@ -544,53 +748,114 @@ impl Timeline<'_> {
         read: impl Fn(&Sample) -> Option<f32>,
         details: impl FnOnce(&mut Ui),
     ) -> Rect {
-        ui.horizontal_top(|ui| {
-            let label_width = 184.;
-            ui.allocate_ui_with_layout(
-                vec2(label_width, self.height),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    ui.set_width(label_width);
-                    ui.spacing_mut().item_spacing.y = 3.;
-                    ui.label(RichText::new(metric.title).size(16.).strong());
-                    ui.horizontal(|ui| {
-                        let number = metric
-                            .value
-                            .map_or_else(|| "—".to_owned(), |value| metric.unit.number(value));
-                        ui.label(RichText::new(number).monospace().size(28.));
-                        if metric.value.is_some() {
-                            ui.label(RichText::new(metric.unit.text()).size(13.).weak());
+        let width = ui.available_width();
+        let stacked = width < 640.;
+        let stats = self.statistics(&read);
+        let chart = ui
+            .horizontal_top(|ui| {
+                let label_width = (width * 0.14).clamp(126., 158.);
+                ui.allocate_ui_with_layout(
+                    vec2(label_width, self.height),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(label_width);
+                        ui.spacing_mut().item_spacing.y = 3.;
+                        ui.add_space(((self.height - 86.) * 0.5).max(0.));
+                        ui.label(RichText::new(metric.title).size(15.).strong());
+                        ui.horizontal(|ui| {
+                            let number = metric
+                                .value
+                                .map_or_else(|| "—".to_owned(), |value| metric.unit.number(value));
+                            ui.label(RichText::new(number).size(27.).strong());
+                            if metric.value.is_some() {
+                                ui.label(RichText::new(metric.unit.text()).size(13.).weak());
+                            }
+                        });
+                        details(ui);
+                    },
+                );
+                let stats_width = (width * 0.15).clamp(142., 176.);
+                let chart_width = if stacked {
+                    ui.available_width()
+                } else {
+                    ui.available_width() - stats_width - ui.spacing().item_spacing.x
+                };
+                let chart = self.plot(ui, &metric, read, chart_width);
+                if !stacked {
+                    let (bounds, _) =
+                        ui.allocate_exact_size(vec2(stats_width, self.height), Sense::hover());
+                    if let Some(values) = stats {
+                        let p = ui.painter();
+                        let cy = bounds.center().y;
+                        let muted = ui.visuals().weak_text_color();
+                        p.vline(
+                            bounds.left(),
+                            cy - 34. ..=cy + 34.,
+                            Stroke::new(1_f32, muted.gamma_multiply(0.19)),
+                        );
+                        for (label, value, y) in
+                            [("平均", values[0], cy - 16.), ("峰值", values[1], cy + 16.)]
+                        {
+                            p.text(
+                                pos2(bounds.left() + 14., y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.),
+                                muted,
+                            );
+                            p.text(
+                                pos2(bounds.right(), y),
+                                Align2::RIGHT_CENTER,
+                                format!("{} {}", metric.unit.number(value), metric.unit.text()),
+                                FontId::proportional(13.),
+                                ui.visuals().text_color(),
+                            );
                         }
-                    });
-                    details(ui);
-                },
-            );
-            ui.add_space(13.);
-            self.plot(ui, &metric, read)
-        })
-        .inner
+                    }
+                }
+                chart
+            })
+            .inner;
+        if stacked && let Some(values) = stats {
+            ui.horizontal_wrapped(|ui| {
+                for (label, value) in [("平均", values[0]), ("峰值", values[1])] {
+                    ui.weak(label);
+                    ui.label(format!(
+                        "{} {}",
+                        metric.unit.number(value),
+                        metric.unit.text()
+                    ));
+                }
+            });
+        }
+        chart
     }
 
     fn separator(&self, ui: &mut Ui) {
-        ui.add_space(6.);
+        ui.add_space(8.);
         ui.separator();
-        ui.add_space(6.);
+        ui.add_space(8.);
     }
 
-    fn plot(&self, ui: &mut Ui, metric: &Metric, read: impl Fn(&Sample) -> Option<f32>) -> Rect {
-        let (bounds, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), self.height), Sense::hover());
-        let rect = Rect::from_min_max(bounds.min + vec2(0., 6.), bounds.max - vec2(64., 5.));
+    fn plot(
+        &self,
+        ui: &mut Ui,
+        metric: &Metric,
+        read: impl Fn(&Sample) -> Option<f32>,
+        width: f32,
+    ) -> Rect {
+        let (bounds, response) = ui.allocate_exact_size(vec2(width, self.height), Sense::hover());
+        let rect = Rect::from_min_max(bounds.min + vec2(0., 7.), bounds.max - vec2(76., 7.));
+        if !ui.is_rect_visible(bounds.expand(2.)) {
+            return rect;
+        }
         let painter = ui.painter();
         let ink = ui.visuals().weak_text_color();
-        let grid = Stroke::new(1_f32, ink.gamma_multiply(0.17));
-        painter.rect_filled(rect, 2, ui.visuals().extreme_bg_color.gamma_multiply(0.20));
-        for index in 0..=6 {
-            let x = egui::lerp(rect.x_range(), index as f32 / 6.);
-            painter.vline(x, rect.y_range(), grid);
-        }
-        for index in 0..=4 {
-            let y = egui::lerp(rect.y_range(), index as f32 / 4.);
+        let top = metric.color.gamma_multiply(0.18);
+        let bottom = metric.color.gamma_multiply(0.015);
+        let grid = Stroke::new(1_f32, top);
+        for index in 0..=2 {
+            let y = egui::lerp(rect.y_range(), index as f32 / 2.);
             painter.hline(rect.x_range(), y, grid);
         }
         for (y, value) in [
@@ -610,6 +875,19 @@ impl Timeline<'_> {
         let stroke = Stroke::new(1.7_f32, metric.color);
         let draw = |points: &mut Vec<Pos2>| {
             if points.len() > 1 {
+                let mut fill = egui::Mesh::default();
+                fill.vertices.reserve(2 * points.len());
+                fill.indices.reserve(6 * (points.len() - 1));
+                for &point in points.iter() {
+                    let i = fill.vertices.len() as u32;
+                    fill.colored_vertex(point, top);
+                    fill.colored_vertex(pos2(point.x, rect.bottom()), bottom);
+                    if i > 0 {
+                        fill.add_triangle(i - 2, i - 1, i);
+                        fill.add_triangle(i - 1, i, i + 1);
+                    }
+                }
+                painter.add(fill);
                 painter.add(Shape::line(std::mem::take(points), stroke));
             } else if let Some(point) = points.pop() {
                 painter.circle_filled(point, 2., metric.color);
@@ -618,7 +896,7 @@ impl Timeline<'_> {
         let hover = response.hover_pos().filter(|&point| rect.contains(point));
         let mut closest = None;
         let mut points = Vec::new();
-        let mut previous = None;
+        let mut previous: Option<&Sample> = None;
         let mut endpoint = None;
         for sample in self.samples {
             let age = self.end.saturating_duration_since(sample.at);
@@ -627,7 +905,7 @@ impl Timeline<'_> {
                 previous = None;
                 continue;
             };
-            if previous.is_some_and(|at| sample.at.duration_since(at) > SAMPLE_INTERVAL * 2) {
+            if previous.is_some_and(|prev| !self.continuous(prev, sample)) {
                 draw(&mut points);
             }
             let x = rect.right() - rect.width() * (age.as_secs_f32() / HISTORY.as_secs_f32());
@@ -642,7 +920,7 @@ impl Timeline<'_> {
                 }
             }
             points.push(point);
-            previous = Some(sample.at);
+            previous = Some(sample);
             endpoint = Some(point);
         }
         draw(&mut points);
@@ -665,6 +943,11 @@ impl Timeline<'_> {
             ));
         }
         rect
+    }
+
+    fn continuous(&self, previous: &Sample, next: &Sample) -> bool {
+        next.at.saturating_duration_since(previous.at) <= MAX_STEP
+            && (self.scope == Scope::System || previous.processes == next.processes)
     }
 
     fn time_axis(&self, ui: &mut Ui, chart: Rect) {

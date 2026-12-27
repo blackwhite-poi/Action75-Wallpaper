@@ -30,7 +30,7 @@ from release_payload import (
 )
 from release_qa_binaries import snapshot, verify_binaries, verify_input_status
 from release_qa_gui import (
-    W, checked, client_rect, installer_on_desktop, manager_session, per_monitor_coordinates, post,
+    W, checked, choose_update_agreement, client_rect, installer_on_desktop, manager_session, per_monitor_coordinates, post,
     wait_for, wait_for_process, window_dpi,
 )
 
@@ -123,7 +123,10 @@ def prepare(work, cargo, previous, current, wallpapers=None):
         digest="sha256:"+qa.digest(replay/filename),browser_download_url=
         f"https://github.com/blackwhite-poi/Action75-Wallpaper/releases/download/v{current}/{filename}")])
     write(replay/"release.json",release)
-    write(work / "build.json", dict(qaId=token, packages=builds))
+    # Both installers use today's setup code even if the baseline carries
+    # a synthetic older version. Keep previously prepared replays usable.
+    shutil.copy2(ROOT / "EULA.txt", work / "EULA.txt")
+    write(work / "build.json", dict(qaId=token, packages=builds, eulaSha256=qa.digest(work / "EULA.txt")))
 
 def click(window,xy):
     with per_monitor_coordinates():
@@ -165,7 +168,7 @@ def portable_snapshot(portable):
                 Path("data/fm-calibration.json")) if (portable/rel).is_file()},
                 players=sorted(players))
 
-def exercise(work,position,portable,keep,importer,simulate_lock,playing):
+def exercise(work,position,portable,keep,importer,simulate_lock,playing,execution_click=None):
     config=read(work/"build.json");token=config["qaId"];packs=config["packages"]
     previous,current=packs
     upgrade_versions(previous,current)
@@ -183,7 +186,11 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
     pipe="Action75UpdateQA-"+uuid.uuid4().hex
     call=partial(qa.pipe_request,pipe)
     try:
-        subprocess.run([work/packs[previous]["installer"],*qa.SILENT,"/NOICONS",f"/DIR={app}",f"/LOG={run/'baseline-install.log'}"],
+        flags = qa.SILENT
+        if "eulaSha256" in config:
+            require(qa.digest(work / "EULA.txt") == config["eulaSha256"], "QA license changed")
+            flags = qa.QA_INSTALL
+        subprocess.run([work/packs[previous]["installer"],*flags,"/NOICONS",f"/DIR={app}",f"/LOG={run/'baseline-install.log'}"],
                        check=True,timeout=90,creationflags=qa.FLAGS)
         require(version(app/MANAGER)==previous and qa.registration(reg)["DisplayVersion"][0]==previous,"Wrong installed baseline")
         verify_binaries(app, packs[previous]["sha256"])
@@ -198,22 +205,26 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
         # Use a real versioned imported directory, not an asset that the new installer ships.
         src=qa.LEGACY_ABI1_PACK
         pack_id=read(src/"manifest.json")["id"];imported=app/"wallpapers-native"/pack_id
-        state=run/"player-data";state.mkdir()
-        shutil.copy2(data/"fm-calibration.json",state/"fm-calibration.json")
+        state=data
         flags=[app/PLAYER,"--root",app,"--headless-test","--state-dir",state,"--pipe",pipe]
         worker=subprocess.Popen(flags,creationflags=qa.FLAGS)
         status=call("status");require(status["playerPid"]==worker.pid and status["headless"],status)
         if importer:
             subprocess.run([importer,app,src],check=True,creationflags=qa.FLAGS)
         else:
-            qa.import_wallpaper(app/MANAGER,app,src,imported/"manifest.json",run/"import.png")
+            qa.import_wallpaper(app/MANAGER,app,src,imported/"manifest.json",run/"import.png",
+                                execution_mode="sandbox",consent_click=execution_click)
         call("listPacks")
-        call("selectPack",id=pack_id)
+        selected_policy=call("getPackExecutionPolicy",packId=pack_id)
+        require(selected_policy["capability"]=="externalExecutable" and selected_policy["decision"]=="sandbox",selected_policy)
+        selected=call("selectPack",id=pack_id)
+        require(selected["nativeExecutionMode"]=="sandbox",selected)
+        report["importExecutionPolicy"]=selected_policy
         call("setPackSettings",id=pack_id,values={"amber_lights":True,"runnerBrightness":.65})
         values=call("getPackSettings",id=pack_id)["values"]
         require(values.get("amber_lights") is True and abs(values.get("runnerBrightness",0)-.65)<1e-5, "Test parameter overrides were not applied")
         if not playing:call("pause")
-        preserved=[data/"fm-calibration.json",state/"fm-calibration.json",state/"wallpaper-settings"/(pack_id+".json"),*sorted(imported.rglob("*"))]
+        preserved=[data/"fm-calibration.json",state/"execution-policy.v1.dat",state/"wallpaper-settings"/(pack_id+".json"),*sorted(imported.rglob("*"))]
         before={str(p.relative_to(run)):qa.digest(p) for p in preserved if p.is_file()}
         capture=run/"old-client.png"
         with manager_session(app/MANAGER,app,"--screenshot-size","1380","880","--screenshot",str(capture)) as (old,windows):
@@ -256,6 +267,8 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
                     monitor_stop.wait(.04)
             monitor=Thread(target=sample,daemon=True);monitor.start()
             click(window,position)
+            if "eulaSha256" in config:
+                report["agreement"] = choose_update_agreement(old, work / "EULA.txt", accept=True)
             def upgraded():
                 # Inno replaces the uninstall key during handoff. Read one value;
                 # treat a removed key as an intermediate state on the next poll.
@@ -268,7 +281,7 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
                     raise
                 return registered==current and (app/MANAGER).is_file() and version(app/MANAGER)==current
             if not simulate_lock:
-                wait_for(upgraded,f"installed {current} after the one click",120)
+                wait_for(upgraded,f"installed {current} after accepting the update",120)
             wait_for(lambda:len(own_processes(app,MANAGER))==1 and own_processes(app,MANAGER)[0].pid!=old.pid,
                      "single restarted client",90)
             def restored():
@@ -277,6 +290,8 @@ def exercise(work,position,portable,keep,importer,simulate_lock,playing):
             wait_for(restored,"single restarted player",40)
             status=wait_for(lambda: qa.settled_playback(call), "saved wallpaper restore", 42)
             require(status["headless"] and status["paused"]==(not playing) and status["packId"]==pack_id and status["playerPid"]!=worker.pid,status)
+            require(status["nativeExecutionMode"]=="sandbox",status)
+            require(call("getPackExecutionPolicy",packId=pack_id)==selected_policy,"Exact execution choice changed")
             require(call("getPackSettings",id=pack_id)["values"]==values,"Parameter values changed")
             require(read(data/"app-settings.json").items()>=prefs.items(),"App preferences changed")
             require(all(qa.digest(run/k)==v for k,v in before.items()),"Calibration, package or user profile changed")
@@ -365,11 +380,14 @@ def download_published_baseline(work, candidate):
     return path, metadata
 
 
-def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollback, install_id):
+def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollback, install_id,
+                             *, imported_migration=False, paused=None, decline=False):
     import win32event
     import win32file
 
     run.mkdir()
+    if paused is None:
+        paused = rollback
     app = run / "installed"
     data = app / "data"
     uninstaller = app / "unins000.exe"
@@ -377,26 +395,55 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
     require(registered() is None, "The tested installation identity is already in use")
     report = {"baseline": metadata, "candidate": receipt, "rollback": rollback, "passed": False}
     try:
-        subprocess.run([baseline, *qa.SILENT, "/SP-", "/NOICONS", f"/DIR={app}",
-                        f"/LOG={run / 'baseline-install.log'}"], check=True, timeout=120, creationflags=qa.FLAGS)
         previous = metadata["version"]
+        baseline_args = qa.QA_INSTALL if tuple(map(int, previous.split("."))) >= (0, 6, 0) else qa.SILENT
+        subprocess.run([baseline, *baseline_args, "/SP-", "/NOICONS", f"/DIR={app}",
+                        f"/LOG={run / 'baseline-install.log'}"], check=True, timeout=120, creationflags=qa.FLAGS)
         registration = registered()
         require(registration["DisplayVersion"][0] == previous
                 and Path(registration["InstallLocation"][0]).resolve() == app.resolve()
                 and version(app / MANAGER) == previous, "Wrong real baseline installation")
         legacy = tuple(map(int, previous.split("."))) < (0, 4, 5)
-        originals = snapshot(app, legacy=legacy)
+        originals = snapshot(app, legacy=legacy, allow_missing_data_worker=True)
+        if "expectedBinaries" in metadata:
+            require(originals == metadata["expectedBinaries"], "Exact historical binaries differ")
+        old_without_data = qa.DATA_WORKER.as_posix() not in originals
         report["originalBinaries"] = originals
         data.mkdir(exist_ok=True)
         prefs = {"setupComplete": True, "panelOpen": False, "wallpaperDir": "", "logDir": ""}
+        if imported_migration:
+            # The 0.5.3 import helper locates the toolbar in the collapsed preview layout.
+            prefs["previewHidden"] = True
         write(data / "app-settings.json", prefs)
         calibration = data / "fm-calibration.json"
         shutil.copy2(app / "assets/defaults/fm-calibration.json", calibration)
         preserved = qa.digest(calibration)
-        with qa.headless_playback(run, app, "afterimage", paused=rollback,
-                                  expect_game_input=GAME_INPUT.as_posix() in originals) as (player, status):
+        pack_id = "afterimage"
+        if imported_migration:
+            require(old_without_data, "Imported migration requires a pre-policy baseline")
+        # First create our private headless Player and explicit pipe. Opening
+        # the old manager to import without that owner could launch a visible
+        # player for the real keyboard, outside the intended QA route.
+        with qa.headless_playback(run, app, pack_id, paused=paused,
+                                  expect_game_input=GAME_INPUT.as_posix() in originals,
+                                  expect_execution_policy=qa.DATA_WORKER.as_posix() in originals) as (player, status):
             pipe = status["playerExplicitPipe"]
             state = status["playerStateDirectory"]
+            old_values = None
+            old_profile = None
+            call = partial(qa.pipe_request, pipe)
+            if imported_migration:
+                pack_id = read(qa.LEGACY_ABI1_PACK / "manifest.json")["id"]
+                imported = app / "wallpapers-native" / pack_id / "manifest.json"
+                qa.import_wallpaper(app / MANAGER, app, qa.LEGACY_ABI1_PACK, imported, run / "old-import.png")
+                call("listPacks")
+                status = call("selectPack", id=pack_id)
+                require(status["headless"] and status["playerPid"] == player.pid and status["nativeWorkerPid"] > 0, status)
+                if status["paused"] != paused:
+                    status = call("pause" if paused else "resume")
+                call("setPackSettings", id=pack_id, values={"amber_lights": True, "runnerBrightness": .65})
+                old_values = call("getPackSettings", id=pack_id)["values"]
+                old_profile = qa.digest(Path(state) / "wallpaper-settings" / (pack_id + ".json"))
             token = uuid.uuid4().hex
             event = win32event.CreateEvent(None, True, False, f"Local\\Action75Update-{token}")
             resume = data / f"update-resume-{token}.json"
@@ -416,27 +463,57 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
                         require(win32event.WaitForSingleObject(event, 45000) == 0,
                                 "Candidate installer did not acknowledge the released controller")
                         checked(post(window, 0x0010, 0, 0))  # WM_CLOSE of the isolated test panel
+                        report["agreement"] = choose_update_agreement(panel, ROOT / "EULA.txt", accept=not decline)
                         upgrade_code = wait_for_process(installer, 180)
                     report["installerExitCode"] = upgrade_code
-                    require((upgrade_code != 0) == rollback, "Unexpected success or failure from the candidate installer")
-                    require(player.wait(timeout=10) == 0, "Original player did not exit normally")
-                    qa.assert_process_exited(status["nativeWorkerPid"])
+                    unchanged = rollback or decline
+                    require((upgrade_code != 0) == unchanged, "Unexpected success or failure from the candidate installer")
+                    if decline:
+                        require(b"Action75 EULA declined" in (run / "upgrade.log").read_bytes().replace(b"\0", b""),
+                                "Setup did not acknowledge license refusal")
+                        require(player.poll() is None, "Declined update interrupted playback")
+                    else:
+                        require(player.wait(timeout=10) == 0, "Original player did not exit normally")
+                        qa.assert_process_exited(status["nativeWorkerPid"])
                     panel_processes = wait_for(lambda: own_processes(app, MANAGER), "restored controller", 45)
                     restored = wait_for(lambda: qa.settled_playback(partial(qa.pipe_request, pipe)),
                                         "restored wallpaper after handoff", 42)
                     player_processes = own_processes(app, PLAYER)
                     require(len(panel_processes) == len(player_processes) == 1
                             and panel_processes[0].pid != panel.pid
-                            and restored["playerPid"] == player_processes[0].pid != player.pid,
-                            "Expected exactly one restored player and controller")
-                    require(restored["headless"] and restored["paused"] == rollback
-                            and restored["packId"] == status["packId"] and restored["nativeWorkerPid"] > 0,
+                            and restored["playerPid"] == player_processes[0].pid
+                            and (restored["playerPid"] == player.pid) == decline,
+                            "Unexpected controller or player after update prompt")
+                    if decline:
+                        require(restored["nativeWorkerPid"] == status["nativeWorkerPid"],
+                                "Declined update restarted the wallpaper")
+                    require(restored["headless"] and restored["paused"] == paused, "Headless/pause state was not restored")
+                    if imported_migration and not unchanged:
+                        require(not restored["nativeWorkerPid"] and not restored.get("dataRendererPid", 0),
+                                "Pre-policy executable silently ran after upgrade")
+                        policy = call("getPackExecutionPolicy", packId=pack_id)
+                        require(policy["capability"] == "externalExecutable" and policy["decision"] == "needsDecision",
+                                "Old import did not require fresh exact choice")
+                        require(qa.digest(Path(state) / "wallpaper-settings" / (pack_id + ".json")) == old_profile,
+                                "Old import profile changed before consent")
+                        qa.choose_release_mode(call, pack_id, external=True)
+                        restored = call("selectPack", id=pack_id)
+                        require(restored["nativeExecutionMode"] == "sandbox", restored)
+                        report["unconsentedMigrationBlocked"] = True
+                    require(restored["packId"] == status["packId"] and restored["nativeWorkerPid"] > 0,
                             "Playback session was not restored")
-                    expected = previous if rollback else receipt["version"]
+                    if imported_migration:
+                        require(call("getPackSettings", id=pack_id)["values"] == old_values, "Old imported settings changed")
+                        require(qa.digest(Path(state) / "wallpaper-settings" / (pack_id + ".json")) == old_profile,
+                                "Old import profile bytes changed")
+                    expected = previous if unchanged else receipt["version"]
                     require(registered()["DisplayVersion"][0] == expected
                             and version(app / MANAGER) == expected, "Unexpected installed version after handoff")
-                    digests = verify_binaries(app, originals if rollback else receipt["sha256"],
-                                              legacy=rollback and legacy)
+                    digests = verify_binaries(app, originals if unchanged else receipt["sha256"],
+                                              legacy=unchanged and legacy,
+                                              allow_missing_data_worker=unchanged and old_without_data)
+                    if old_without_data:
+                        require((app / qa.DATA_WORKER).is_file() != unchanged, "DataWorker add/rollback mismatch")
                     verify_input_status(restored, GAME_INPUT.as_posix() in digests)
                     require(qa.digest(calibration) == preserved and read(data / "app-settings.json").items() >= prefs.items(),
                             "Preferences or calibration changed during upgrade")
@@ -451,7 +528,7 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
     finally:
         try:
             # Also works for the unmodified older uninstaller.
-            for relative in (MANAGER, PLAYER):
+            for relative in OUTPUTS:
                 for process in own_processes(app, relative):
                     try:
                         process.terminate()
@@ -478,24 +555,62 @@ def exercise_published(work, candidate, receipt_path):
     work.mkdir(parents=True)
     baseline, metadata = download_published_baseline(work, receipt["version"])
     write(work / "baseline.json", metadata)
+    verify_installer_handoff(work / "declined", baseline, metadata, candidate, receipt, False,
+                             qa.PRODUCTION_ID, decline=True)
     for rollback in (False, True):
         verify_installer_handoff(work / ("rollback" if rollback else "upgrade"),
                                  baseline, metadata, candidate, receipt, rollback, qa.PRODUCTION_ID)
 
 
+def exercise_exact_legacy(work, baseline_proof, candidate, receipt_path):
+    """Exact private four-program R4 identity; never modifies an old replay feed."""
+    proof = read(baseline_proof)
+    require(proof["sourceCommit"] == "29bbc0c6ab993ce73c3c3aec3234bb59e727a10c", "Not exact R4")
+    require(qa.digest(Path(proof["centralReceipt"])) == proof["centralReceiptSha256"], "R4 build receipt changed")
+    qa_id = proof["qaId"]
+    require(re.fullmatch("[a-f0-9]{32}", qa_id), "Invalid isolated QA identity")
+    previous = "0.5.3"
+    old = proof["packages"][previous]
+    baseline = baseline_proof.parent / old["installer"]
+    require(qa.digest(baseline) == old["installerSha256"], "R4 installer changed")
+    receipt, _ = validate_receipt(ROOT, receipt_path, qa_id)
+    require(version(candidate) == receipt["version"], "R5 PE version does not match receipt")
+    require(qa.DATA_WORKER.as_posix() in receipt["sha256"] and qa.DATA_WORKER.as_posix() not in old["sha256"],
+            "Expected four-program R4 to five-program R5")
+    upgrade_versions(previous, receipt["version"])
+    metadata = {"version": previous, "sha256": old["installerSha256"], "sourceCommit": proof["sourceCommit"],
+                "expectedBinaries": old["sha256"], "privateQaIdentity": qa_id}
+    before = qa.production_snapshot()
+    work.mkdir(parents=True)
+    try:
+        verify_installer_handoff(work / "declined", baseline, metadata, candidate, receipt, False,
+                                 "Action75WallpaperQA-" + qa_id, decline=True)
+        # After the refusal check, exercise both official and imported packs,
+        # each in playing/paused mode with lock rollback.
+        for imported in (False, True):
+            for rollback in (False, True):
+                label = ("imported" if imported else "official") + ("-rollback" if rollback else "-upgrade")
+                verify_installer_handoff(work / label, baseline, metadata, candidate, receipt, rollback,
+                                         "Action75WallpaperQA-" + qa_id, imported_migration=imported, paused=rollback)
+    finally:
+        require(qa.production_snapshot() == before, "Private handoffs changed production")
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode",choices=["build","run","published"])
+    p.add_argument("mode",choices=["build","run","published","exact-legacy"])
     p.add_argument("--work",type=Path,required=True)
     p.add_argument("--cargo")
     p.add_argument("--wallpapers",type=Path,help="Verified staged library for the two QA installer builds")
     p.add_argument("--from-version",help="Installed QA version; defaults to the previous patch release")
     p.add_argument("--to-version",default=project_version(),help="Candidate QA version; defaults to the current manager version")
-    p.add_argument("--candidate",type=Path,help="Production candidate installer for disposable CI")
+    p.add_argument("--candidate",type=Path,help="Candidate installer for isolated handoff")
+    p.add_argument("--baseline-proof",type=Path,help="Exact private R4 proof with existing verified installer")
     p.add_argument("--receipt",type=Path,help="Build receipt for the production candidate")
     p.add_argument("--cta",type=float,nargs=2,default=(284,-18),help="Logical pixels; negative coordinates count from the far edge")
     p.add_argument("--portable",type=Path)
     p.add_argument("--import-tool",type=Path,help="Optional compiled production importer for seeding the test fixture")
+    p.add_argument("--execution-click",type=float,nargs=2,metavar=("X","Y"),help="Observed Sandbox button logical coordinates")
     p.add_argument("--keep",action="store_true")
     p.add_argument("--playing",action="store_true",help="Upgrade during playback and check input after restore")
     p.add_argument("--simulate-lock",action="store_true",help="Deny replacement of the QA manager to exercise installer rollback")
@@ -509,5 +624,10 @@ if __name__=="__main__":
         if not args.candidate or not args.receipt:
             p.error("published mode requires --candidate and --receipt")
         exercise_published(args.work.resolve(), args.candidate.resolve(strict=True), args.receipt)
+    elif args.mode == "exact-legacy":
+        if not args.candidate or not args.receipt or not args.baseline_proof:
+            p.error("exact-legacy mode requires --baseline-proof --candidate --receipt")
+        exercise_exact_legacy(args.work.resolve(),args.baseline_proof.resolve(strict=True),
+                              args.candidate.resolve(strict=True), args.receipt)
     else:
-        exercise(args.work.resolve(),args.cta,args.portable,args.keep,args.import_tool,args.simulate_lock,args.playing)
+        exercise(args.work.resolve(),args.cta,args.portable,args.keep,args.import_tool,args.simulate_lock,args.playing,args.execution_click)

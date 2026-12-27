@@ -14,6 +14,8 @@ import threading
 import time
 import uuid
 
+from execution_choices import choose_fixture_mode, offline_policy_call
+
 
 def check(value, detail):
     if not value:
@@ -38,11 +40,14 @@ def preview_gesture(pid, down):
     raise AssertionError("Missing private preview window")
 
 
-def exercise(binary, root, pack, backend, hardware, follow=False):
+def exercise(binary, root, pack, backend, hardware, follow=False, slow_reader=False):
     name = "Action75PreviewTest-" + uuid.uuid4().hex
     pipe = Path(r"\\.\pipe") / name
-    state = root / ("preview-" + pack + ("-follow" if follow else ""))
+    state = root / ("preview-" + pack + ("-follow" if follow else "") + ("-slow" if slow_reader else ""))
     state.mkdir()
+    # Preview uses the installation's policy store, not its private frame
+    # state dir. Record the known external fixture's explicit choice first.
+    choose_fixture_mode(offline_policy_call(binary, root, root / "data"), pack)
     args = [binary, "--headless-test", "--pipe", name, "--root", root,
             "--state-dir", state, "--preview-stream"]
     if follow:
@@ -52,9 +57,13 @@ def exercise(binary, root, pack, backend, hardware, follow=False):
     with subprocess.Popen(args, stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW) as player:
         frames = []
         disconnect = threading.Event()
+        allow_read = threading.Event()
+        if not slow_reader:
+            allow_read.set()
 
         def read():
             with player.stdout as stream:
+                allow_read.wait()
                 while header := stream.read(8):
                     if header != struct.pack("<II", 768, 288):
                         return
@@ -86,6 +95,29 @@ def exercise(binary, root, pack, backend, hardware, follow=False):
             check(response["ok"] == ok, response)
             return response.get("result")
 
+        def bounded_call(action, **values):
+            # The prior synchronous preview blocks in stdout WriteFile. Never
+            # leave the test itself stuck in its pipe readline if it regresses.
+            result = []
+            caught = []
+            def invoke():
+                try:
+                    result.append(call(action, **values))
+                except BaseException as exc:
+                    caught.append(exc)
+            request = threading.Thread(target=invoke, daemon=True)
+            request.start()
+            request.join(3)
+            if request.is_alive():
+                player.kill()
+                player.wait()
+                allow_read.set()
+                request.join(2)
+                raise AssertionError(f"Slow reader stalled {action}")
+            if caught:
+                raise caught[0]
+            return result[0]
+
         def wait_for(predicate, detail):
             deadline = time.monotonic() + 8
             while not predicate():
@@ -102,6 +134,35 @@ def exercise(binary, root, pack, backend, hardware, follow=False):
             time.sleep(.15)
             check(not frames and not call("status")["framesRendered"], "Default profile leaked")
             call("previewPackSettings", id=pack, values={}, compactReply=True)
+            if slow_reader:
+                # Intentionally never read stdout. The old direct WriteFile
+                # blocks the player as soon as its first ~885KB frame fills
+                # the anonymous pipe. The new path must service real input and
+                # status while that frame is still in-flight.
+                time.sleep(.25)
+                before = bounded_call("status")
+                check(before["framesRendered"] > 0, before)
+                check(not frames, "Slow reader accidentally consumed a frame")
+                key = bounded_call("previewKey", code="KeyA", down=True)
+                check(key["accepted"], key)
+                deadline = time.monotonic() + 3
+                while bounded_call("status")["framesRendered"] <= before["framesRendered"]:
+                    check(time.monotonic() < deadline, "No submitted frame while reader blocked")
+                    time.sleep(.02)
+                allow_read.set()
+                wait_for(lambda: len(set(frames)) > 1, "No valid fresh key frame after backpressure")
+                bounded_call("previewKey", code="KeyA", down=False)
+                # Same-stream selection remains valid for legacy callers. A
+                # fully consuming reader allows the previous frame to drain.
+                bounded_call("selectPack", id=pack)
+                bounded_call("previewPackSettings", id=pack, values={}, compactReply=True)
+                bounded_call("stop")
+                check(player.wait(5) == 0, player.returncode)
+                reader.join(2)
+                check(not reader.is_alive(), "Slow reader leaked")
+                check(not list(state.iterdir()), "Preview wrote player state")
+                print(f"{backend} {pack}: real slow-reader responsiveness and complete frames passed", flush=True)
+                return
             wait_for(lambda: frames, "Missing first frame")
             time.sleep(.18)
             check(len(frames) == 1, "Idle frame was redrawn")
@@ -143,6 +204,7 @@ def exercise(binary, root, pack, backend, hardware, follow=False):
             check(not list(state.iterdir()), "Preview wrote player state")
             print(f"{backend} {pack}: idle, live input, pause and shutdown passed", flush=True)
         finally:
+            allow_read.set()
             if player.poll() is None:
                 player.kill()
                 player.wait()
@@ -164,4 +226,5 @@ if __name__ == "__main__":
         for pack, backend in [("afterimage", "D3D11"), ("tidal-signal", "D3D12")]:
             exercise(binary, root, pack, backend, "--hardware" in sys.argv)
             exercise(binary, root, pack, backend, "--hardware" in sys.argv, follow=True)
+            exercise(binary, root, pack, backend, "--hardware" in sys.argv, slow_reader=True)
         check(not (root / "logs").exists(), "Preview touched the installation logs")

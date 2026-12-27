@@ -1,12 +1,26 @@
-//! The case has a single, opaque ground. Derive it from the static artwork,
-//! never from the animated foreground. Keep the real preview texture intact.
+//! Sample the resting artwork without changing the preview texture.
 use crate::ui_style::smooth;
 use eframe::egui::{
-    self, Color32, ColorImage, Rect, TextureHandle,
+    self, Color32, ColorImage, Rect, TextureId,
     epaint::{Mesh, Vertex},
     pos2, vec2,
 };
 use serde_json::{Map, Value};
+use std::sync::Arc;
+
+/// Match the cover's sample grid without allocating or reading back a GPU
+/// texture. The caller requests this only when a new preset has settled.
+pub(super) fn highlight(image: &ColorImage) -> Option<Color32> {
+    let [w, h] = image.size;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    crate::gallery_previews::weighted_light((0..216).map(|i| {
+        let x = (2 * (i % 24) + 1) * w / 48;
+        let y = (2 * (i / 24) + 1) * h / 18;
+        image[(x, y)].to_srgba_unmultiplied()
+    }))
+}
 
 /// Look around the perimeter, where the image meets the window. A channel
 /// median rejects sparse fireworks, key legends, and strong central subjects.
@@ -70,6 +84,7 @@ pub(super) fn solid(values: &Map<String, Value>) -> Option<Color32> {
 
 /// One projection for both the texture and pointer. Chrome overlays the
 /// image, while its caption, controls and resize grip keep their own input.
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct View {
     pub area: Rect,
     pub input: Rect,
@@ -104,8 +119,53 @@ impl View {
         ((pos - self.artwork.min) / self.artwork.size()).to_pos2()
     }
 
-    pub fn shape(&self, texture: &TextureHandle, opacity: f32) -> egui::Shape {
-        let mut mesh = Mesh::with_texture(texture.id());
+    // Continue the same projection beneath the inspector and library. The
+    // reflection starts at the inspector seam even for cropped artwork.
+    // Keep it still when the drawer clips or reverses the sharp layer.
+    fn diffuse(&self, window: Rect, texture: TextureId, opacity: f32) -> Mesh {
+        let mut mesh = Mesh::with_texture(texture);
+        let width = self.artwork.width();
+        let height = self.artwork.height();
+        const SEAM: u32 = 12;
+        let cols = if self.inspector > 0. { SEAM + 6 } else { SEAM };
+        const ROWS: u32 = 16;
+        mesh.vertices.reserve(((cols + 1) * (ROWS + 1)) as usize);
+        mesh.indices.reserve((6 * cols * ROWS) as usize);
+        for row in 0..=ROWS {
+            let y = egui::lerp(window.top()..=window.bottom(), row as f32 / ROWS as f32);
+            let dy = (y - self.artwork.bottom()).max(0.) / height;
+            let header = smooth(((y - window.top()) / 115.).clamp(0., 1.));
+            for col in 0..=cols {
+                let x = if col > SEAM {
+                    egui::lerp(self.area.right()..=window.right(), (col - SEAM) as f32 / 6.)
+                } else {
+                    egui::lerp(window.left()..=self.area.right(), col as f32 / SEAM as f32)
+                };
+                // Widen the reflected view slightly so interior light reaches
+                // the outer edge even on a narrow inspector.
+                let seam = self.area.right();
+                let sample = if x > seam { seam - 1.34 * (x - seam) } else { x };
+                let dx = (x - self.artwork.right()).max(0.) / (width * 0.46);
+                let falloff = 1. - smooth(dx.hypot(dy).min(1.));
+                let alpha = opacity * (0.13 + 0.83 * falloff) * (0.19 + 0.81 * header);
+                mesh.vertices.push(Vertex {
+                    pos: pos2(x, y),
+                    uv: self.uv(pos2(sample, y)),
+                    color: Color32::WHITE.gamma_multiply(alpha),
+                });
+                if row < ROWS && col < cols {
+                    let i = row * (cols + 1) + col;
+                    let j = i + cols + 1;
+                    mesh.add_triangle(i, i + 1, j);
+                    mesh.add_triangle(j, i + 1, j + 1);
+                }
+            }
+        }
+        mesh
+    }
+
+    fn mesh(&self, texture: TextureId, opacity: f32) -> Mesh {
+        let mut mesh = Mesh::with_texture(texture);
         const COLS: usize = 36;
         const ROWS: usize = 15;
         mesh.vertices.reserve((COLS + 1) * (ROWS + 1));
@@ -120,14 +180,15 @@ impl View {
             let left = size.x * x as f32 / COLS as f32;
             let right = size.x - left;
             let navigation = 1. - 0.80 * nav * ramp((self.navigation + 92. - left) / 114.);
-            let inspector = 1. - side * (1. - ramp(right / 90.));
-            let label = ramp((left - 212.) / 108.) * ramp((right + self.inspector - 274.) / 110.);
-            let caption = 0.21 + 0.50 * label;
+            let inspector = 1. - side * (1. - ramp(right / 55.));
+            // The status and search controls move with localization and window width.
+            // Give the entire caption a consistent scrim, including the refresh button.
+            let caption = 0.14;
             for y in 0..=ROWS {
                 let top = size.y * y as f32 / ROWS as f32;
                 let pos = self.area.min + vec2(left, top);
                 let header = caption + (1. - caption) * ramp((top - 26.) / 79.);
-                let foot = ramp((size.y - top) / 72.);
+                let foot = ramp((size.y - top) / 46.);
                 let alpha = opacity * navigation * inspector * header * foot;
                 mesh.vertices.push(Vertex {
                     pos,
@@ -142,7 +203,54 @@ impl View {
                 }
             }
         }
-        mesh.into()
+        mesh
+    }
+}
+
+// Streaming changes texture pixels while the projection stays still.
+// Keep a single settled mesh for each layer.
+type CachedMesh = (View, TextureId, f32, Arc<Mesh>);
+#[derive(Default)]
+pub(super) struct MeshCache {
+    sharp: Option<CachedMesh>,
+    soft: Option<(Rect, CachedMesh)>,
+}
+
+impl MeshCache {
+    pub(super) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(super) fn diffuse(&mut self, view: &View, window: Rect, texture: TextureId, opacity: f32) -> egui::Shape {
+        if let Some((bounds, (old, tex, alpha, mesh))) = &self.soft
+            && *bounds == window && old == view && *tex == texture && *alpha == opacity
+        {
+            return egui::Shape::Mesh(mesh.clone());
+        }
+        let mesh = Arc::new(view.diffuse(window, texture, opacity));
+        self.soft = Some((window, (*view, texture, opacity, mesh.clone())));
+        egui::Shape::Mesh(mesh)
+    }
+
+    fn mesh(&mut self, view: &View, texture: TextureId, opacity: f32) -> Arc<Mesh> {
+        if let Some((old_view, old_texture, old_opacity, mesh)) = &self.sharp
+            && old_view == view && *old_texture == texture && *old_opacity == opacity
+        {
+            return mesh.clone();
+        }
+        let mesh = Arc::new(view.mesh(texture, opacity));
+        self.sharp = Some((*view, texture, opacity, mesh.clone()));
+        mesh
+    }
+
+    pub(super) fn shape(&mut self, view: &View, texture: TextureId, opacity: f32) -> egui::Shape {
+        egui::Shape::Mesh(self.mesh(view, texture, opacity))
+    }
+}
+
+impl View {
+    pub(super) fn shape(&self, texture: TextureId, opacity: f32) -> egui::Shape {
+        self.mesh(texture, opacity).into()
     }
 }
 
@@ -150,6 +258,56 @@ impl View {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn diffuse_projection_preserves_the_seam_and_stays_still_during_reveal() {
+        for width in [0., 224., 400.] {
+            let window = Rect::from_min_size(pos2(0., 0.), vec2(1380., 880.));
+            let body = Rect::from_min_max(pos2(110., 50.), pos2(1380. - width, 880.));
+            let view = View::new(window, body, 430., 430.);
+            let partial = View::new(window, body, 230., 430.);
+            let id = TextureId::Managed(7);
+            let mesh = view.diffuse(window, id, 1.);
+            assert!(mesh.is_valid());
+            assert_eq!(mesh.calc_bounds(), window);
+            assert_eq!(mesh, partial.diffuse(window, id, 1.));
+            for v in &mesh.vertices {
+                let original = view.uv(v.pos);
+                if v.pos.x <= body.right() {
+                    assert_eq!(v.uv, original);
+                } else {
+                    assert!(v.uv.x < view.uv(body.max).x);
+                    assert_eq!(v.uv.y, original.y);
+                }
+            }
+            assert!(view.diffuse(window, id, 0.).vertices.iter().all(|v| v.color.a() == 0));
+        }
+    }
+
+    #[test]
+    fn backdrop_mesh_reuses_geometry_but_rebuilds_on_view_texture_or_opacity_change() {
+        let window = Rect::from_min_size(pos2(0., 0.), vec2(1380., 880.));
+        let body = Rect::from_min_max(pos2(122., 50.), pos2(1156., 880.));
+        let view = View::new(window, body, 393., 393.);
+        let moved = View::new(window, body, 390., 393.);
+        let mut cache = MeshCache::default();
+        let texture = egui::TextureId::Managed(3);
+        let a = cache.mesh(&view, texture, 1.);
+        assert_eq!(*a, view.mesh(texture, 1.));
+        assert!(std::sync::Arc::ptr_eq(&a, &cache.mesh(&view, texture, 1.)));
+        let b = cache.mesh(&moved, texture, 1.);
+        assert!(!std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(*b, moved.mesh(texture, 1.));
+        let c = cache.mesh(&moved, texture, 0.9);
+        assert!(!std::sync::Arc::ptr_eq(&b, &c));
+        assert_eq!(*c, moved.mesh(texture, 0.9));
+        let new_texture = egui::TextureId::Managed(4);
+        let d = cache.mesh(&moved, new_texture, 0.9);
+        assert!(!std::sync::Arc::ptr_eq(&c, &d));
+        assert_eq!(*d, moved.mesh(new_texture, 0.9));
+        cache.clear();
+        assert!(!std::sync::Arc::ptr_eq(&d, &cache.mesh(&moved, new_texture, 0.9)));
+    }
 
     #[test]
     fn backdrop_fills_to_inspector_without_consuming_the_chrome() {

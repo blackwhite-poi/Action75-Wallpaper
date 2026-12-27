@@ -74,16 +74,10 @@ FieldProgramCache &fieldPrograms() {
 }
 }
 
-void FieldEffect::releaseDevicePrograms(ID3D11Device *device) noexcept {
- auto &cache = fieldPrograms();
- if (cache.device.Get() == device)
-  cache = {};
-}
-
 bool FieldEffect::load(ID3D11Device* device,const std::filesystem::path& file,unsigned theme,std::string& error){
  if(theme>3 || !device){error="Invalid field theme";return false;}device_=device;theme_=theme;
  try{std::ifstream in(file);auto layout=nlohmann::json::parse(in);for(const auto& key:layout.at("keys")){centers_.push_back({key.at("centerPx").at("x").get<float>()/1920,key.at("centerPx").at("y").get<float>()/720});if(key.at("code")=="Space")wordmarkSpace_={key.at("centerPx").at("x").get<float>(),key.at("centerPx").at("y").get<float>(),key.at("sizePx").at("width").get<float>(),key.at("sizePx").at("height").get<float>()};}if(centers_.size()!=84)throw std::runtime_error("Field needs 84 key centers");}catch(const std::exception& e){error=e.what();return false;}
- if(theme_==2 && !loadWordmark(file.parent_path()/"wordmark.png",error))return false;
+ if(theme_==2 && !loadWordmark(wordmarkAsset(file),error))return false;
  // Pack switches share identical programs on the render-owner thread. Reuse
  // the driver objects across loads on the same device.
  auto &cache = fieldPrograms();
@@ -185,11 +179,13 @@ bool FieldEffect::push(double now,float x,float y){if(!animated()||!std::isfinit
   hits_[nextHit_++%24]=hit;
   return true;
  }
- std::vector<std::array<float,2>> targets=centers_;auto last=hits_[(nextHit_+23)%24];if(last.time>=0 && now-last.time<1)targets.push_back({last.x,last.y});
- std::sort(targets.begin(),targets.end(),[&](auto a,auto b){return std::hypot((a[0]-x)*2.667f,a[1]-y)<std::hypot((b[0]-x)*2.667f,b[1]-y);});
+ const auto last=hits_[(nextHit_+23)%24];
+ const bool recent=last.time>=0 && now-last.time<1;
+ const auto lastTarget=recent?fieldArcTarget({last.x,last.y},x,y):FieldArcTarget{};
+ rankFieldArcTargets(arcTargets_,centers_,recent?&lastTarget:nullptr,x,y);
  unsigned linked=0;
- if(last.time>=0 && now-last.time<1 && std::hypot((last.x-x)*2.667f,last.y-y)>.04f){arcs_[nextArc_%32]={x,y,last.x,last.y,now,float((nextArc_*37)%101)/101};++nextArc_;++linked;}
- for(auto target:targets){float distance=std::hypot((target[0]-x)*2.667f,target[1]-y);if(distance<.04f)continue;arcs_[nextArc_%32]={x,y,target[0],target[1],now,float((nextArc_*37)%101)/101};++nextArc_;if(++linked==3)break;}
+ if(recent && lastTarget.distance>.04f){arcs_[nextArc_%32]={x,y,last.x,last.y,now,float((nextArc_*37)%101)/101};++nextArc_;++linked;}
+ for(const auto& target:arcTargets_){if(target.distance<.04f)continue;arcs_[nextArc_%32]={x,y,target.point[0],target.point[1],now,float((nextArc_*37)%101)/101};++nextArc_;if(++linked==3)break;}
  hits_[nextHit_++%24]=hit;return true;}
 void FieldEffect::clear(){for(auto& h:hits_)h.time=-1;for(auto& a:arcs_)a.time=-1;reset_=true;previous_=-1;pausedAge_=0;}
 std::size_t FieldEffect::count()const{return std::count_if(hits_.begin(),hits_.end(),[](const Hit& h){return h.time>=0;});}

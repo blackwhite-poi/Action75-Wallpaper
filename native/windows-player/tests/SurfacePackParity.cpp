@@ -85,7 +85,8 @@ static void compare(const fs::path &dir, bool water) {
       if (i == 1 || i == 3 || i == 5 || i == 9) {
         float x = .17f + i * .063f, y = .54f;
         const bool pointer = i == 9;
-        A75Event key{sizeof(A75Event),pointer ? A75_POINTER_DOWN : A75_KEY_DOWN,width,height,now,x,y,"KeyQ","{}"};
+        const uint32_t type = pointer ? A75_POINTER_DOWN : A75_KEY_DOWN;
+        A75Event key{sizeof(A75Event),type,width,height,now,x,y,"KeyQ","{}"};
         api->on_event(instance,&key);
         if (water) waves.push({x,y});
         else if (pointer || fireworks.readyForKeyBurst()) fireworks.push(now,x,y);
@@ -130,7 +131,7 @@ static void verifyBackgroundControls(const fs::path &dir) {
   };
   const auto original = render(profile.values);
   unsigned checked = 0;
-  for (const auto &group : profile.schema.at("groups")) for (const auto &c : group.at("controls")) {
+  for (const auto &group : profile.schema().at("groups")) for (const auto &c : group.at("controls")) {
     if (!c.contains("appearance")) continue;
     const bool bg = c.value("surface",std::string()) == "background";
     const auto role = c.at("appearance").get<std::string>();

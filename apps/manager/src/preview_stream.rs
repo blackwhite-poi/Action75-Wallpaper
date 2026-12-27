@@ -56,7 +56,9 @@ enum Input {
 
 #[derive(Default)]
 struct Pending {
-    values: Option<Values>,
+    // Only the isolated renderer consumes these. While following published
+    // frames the newest edit stays here, ready to open the fallback stream.
+    isolated_settings: Option<Values>,
     inputs: VecDeque<Input>,
 }
 
@@ -81,6 +83,9 @@ struct Shared {
     closed: AtomicBool,
     done: SyncSender<Completion>,
     frame: Mutex<Option<ColorImage>>,
+    #[cfg(windows)]
+    live: Mutex<Option<live_frames::View>>,
+    connection_changed: AtomicBool,
     error: Mutex<Option<String>>,
 }
 
@@ -125,13 +130,21 @@ pub fn drain_on_exit() {
 /// launch. All waiting, frame reads and process teardown happen off the UI thread.
 pub struct Stream(Arc<Shared>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    Independent,
+    MirroredKeys(u32),
+    SharedFrames(u32),
+    ConfirmedFrames { pid: u32, epoch: u64, revision: u64 },
+}
+
 impl Stream {
     pub fn start(root: &Path, id: &str, values: Values, ctx: Context) -> Self {
-        Self::following(root, id, values, ctx, None, false)
+        Self::with_source(root, id, values, ctx, Source::Independent)
     }
 
-    pub fn following(
-        root: &Path, id: &str, values: Values, ctx: Context, player: Option<u32>, actual_frames: bool,
+    pub fn with_source(
+        root: &Path, id: &str, values: Values, ctx: Context, source: Source,
     ) -> Self {
         let (stream, requests, exit) = Self::channels(ctx, values);
         let service = stream.0.clone();
@@ -144,16 +157,27 @@ impl Stream {
             .spawn(move || {
                 let _guard = guard;
                 #[cfg(windows)]
-                if actual_frames && let Some(pid) = player {
-                    let original = service.pending.lock().unwrap().values.clone();
-                    if live_frames::run(&root, &id, pid, &service, &requests).is_ok()
-                        || service.closed.load(Ordering::Acquire)
-                    {
+                if let Source::SharedFrames(pid) | Source::ConfirmedFrames { pid, .. } = source {
+                    let result = live_frames::run(&root, &id, pid, source, &service, &requests);
+                    service.live.lock().unwrap().take();
+                    service.connection_changed.store(true, Ordering::Release);
+                    if result.is_ok() || service.closed.load(Ordering::Acquire) {
+                        crate::storage::log(&root, "INFO", "preview-subscription=stopped");
                         return;
                     }
-                    let mut pending = service.pending.lock().unwrap();
-                    if pending.values.is_none() { pending.values = original; }
+                    if matches!(source, Source::ConfirmedFrames { .. }) {
+                        // A failed live lease must never silently become a synthetic renderer.
+                        if let Err(error) = result { service.fail(error); }
+                        return;
+                    }
+                    service.ctx.request_repaint();
+                    crate::storage::log(&root, "INFO", "preview-subscription=fallback");
                 }
+                let player = match source {
+                    Source::Independent => None,
+                    Source::MirroredKeys(pid) | Source::SharedFrames(pid)
+                        | Source::ConfirmedFrames { pid, .. } => Some(pid),
+                };
                 if let Err(error) = run(&root, &id, &service, requests, exit, player) {
                     service.fail(error);
                 }
@@ -170,20 +194,23 @@ impl Stream {
         let shared = Arc::new(Shared {
             ctx,
             pending: Mutex::new(Pending {
-                values: Some(values),
+                isolated_settings: Some(values),
                 ..Default::default()
             }),
             wake,
             closed: AtomicBool::new(false),
             done,
             frame: Mutex::new(None),
+            #[cfg(windows)]
+            live: Mutex::new(None),
+            connection_changed: AtomicBool::new(false),
             error: Mutex::new(None),
         });
         (Self(shared), requests, exit)
     }
 
     pub fn settings(&self, values: Values) {
-        self.0.pending.lock().unwrap().values = Some(values);
+        self.0.pending.lock().unwrap().isolated_settings = Some(values);
         let _ = self.0.wake.try_send(());
     }
 
@@ -206,10 +233,29 @@ impl Stream {
     }
 
     pub fn take_frame(&self) -> Option<ColorImage> {
+        #[cfg(windows)]
+        if let Some(view) = self.0.live.lock().unwrap().as_mut() {
+            return view.take();
+        }
         self.0.frame.lock().unwrap().take()
     }
 
+    pub fn connection_changed(&self) -> bool {
+        self.0.connection_changed.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn is_live(&self) -> bool {
+        #[cfg(windows)]
+        { self.0.live.lock().unwrap().as_ref().is_some_and(live_frames::View::valid) }
+        #[cfg(not(windows))]
+        { false }
+    }
+
     pub fn error(&self) -> Option<String> {
+        #[cfg(windows)]
+        if self.0.live.lock().unwrap().as_ref().is_some_and(|view| !view.valid()) {
+            return Some("预览来源已过期".into());
+        }
         self.0.error.lock().unwrap().clone()
     }
 }
@@ -268,7 +314,7 @@ fn control(pipe: &Endpoint, id: &str, state: &Shared, requests: Receiver<()>) ->
         let (values, event, deferred) = {
             let mut pending = state.pending.lock().unwrap();
             let values = if now >= next_settings {
-                pending.values.take()
+                pending.isolated_settings.take()
             } else {
                 None
             };
@@ -277,7 +323,7 @@ fn control(pipe: &Endpoint, id: &str, state: &Shared, requests: Receiver<()>) ->
             } else {
                 pending.inputs.pop_front()
             };
-            (values, event, pending.values.is_some())
+            (values, event, pending.isolated_settings.is_some())
         };
         let changed = values.is_some();
         if let Some(values) = values {
@@ -361,14 +407,24 @@ fn read_frames(mut input: impl Read, state: &Shared) -> Completion {
     Ok(())
 }
 
+/// One private player and its foreground renderer. Only a native-inspected
+/// eligible alpha foreground with linked, valid media may need the third
+/// process. Opacity can change live; the player still gates actual launch.
+fn preview_process_limit(policy: &crate::execution_policy::Descriptor, reply: &Value) -> u32 {
+    use crate::execution_policy::Capability;
+    if policy.capability != Capability::DataOnly && !policy.requires_choice()
+        && reply["linkedMediaUnderlayPossible"] == true
+    { 3 } else { 2 }
+}
+
 #[cfg(windows)]
-fn preview_job(child: &Child) -> windows::core::Result<std::os::windows::io::OwnedHandle> {
+fn preview_job(child: &Child, process_limit: u32) -> windows::core::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows::{
         Win32::{
             Foundation::HANDLE,
             System::JobObjects::{
-                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
                 SetInformationJobObject,
             },
@@ -381,7 +437,8 @@ fn preview_job(child: &Child) -> windows::core::Result<std::os::windows::io::Own
         let handle = CreateJobObjectW(None, PCWSTR::null())?;
         let job = OwnedHandle::from_raw_handle(handle.0);
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limits.BasicLimitInformation.ActiveProcessLimit = process_limit;
         SetInformationJobObject(
             handle,
             JobObjectExtendedLimitInformation,
@@ -405,6 +462,13 @@ fn run(
         return Ok(());
     }
     let root = std::path::absolute(root).map_err(|e| e.to_string())?;
+    let policy_reply = crate::execution_policy::offline_command_cancellable(
+        &root, crate::execution_policy::get_request(id, None), Some(&state.closed))?;
+    let policy = crate::execution_policy::decode(id, policy_reply.clone())?;
+    if policy.requires_choice() {
+        return Err("请选择壁纸执行模式".into());
+    }
+    if state.closed.load(Ordering::Acquire) { return Ok(()); }
     let dir = tempfile::Builder::new()
         .prefix("Action75Preview-")
         .rand_bytes(16)
@@ -440,7 +504,7 @@ fn run(
     }
     let mut child = command.spawn().map_err(|e| format!("无法启动预览，{e}"))?;
     #[cfg(windows)]
-    let job = match preview_job(&child) {
+    let job = match preview_job(&child, preview_process_limit(&policy, &policy_reply)) {
         Ok(job) => job,
         Err(error) => {
             let _ = child.kill();
@@ -490,6 +554,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_preview_allows_third_process_only_for_native_inspected_linked_media() {
+        use crate::execution_policy::{Capability, Decision, Descriptor};
+        let mut policy = Descriptor {
+            pack_id: "test".into(), revision: "r1".into(), revision_digest: "a".repeat(64),
+            capability: Capability::Builtin, decision: Decision::Ordinary, reason: String::new(),
+        };
+        let eligible = json!({"linkedMediaUnderlayPossible":true});
+        for capability in [Capability::Builtin, Capability::Official, Capability::ExternalExecutable] {
+            policy.capability = capability;
+            assert_eq!(preview_process_limit(&policy, &eligible), 3);
+            for absent in [json!({}), json!({"linkedMediaUnderlayPossible":false}),
+                           json!({"linkedMediaUnderlayPossible":"true"})] {
+                assert_eq!(preview_process_limit(&policy, &absent), 2);
+            }
+        }
+        policy.decision = Decision::Sandbox;
+        assert_eq!(preview_process_limit(&policy, &eligible), 3);
+        policy.decision = Decision::NeedsDecision;
+        assert_eq!(preview_process_limit(&policy, &eligible), 2);
+        policy.capability = Capability::DataOnly;
+        policy.decision = Decision::Ordinary;
+        assert_eq!(preview_process_limit(&policy, &eligible), 2);
+    }
+
+    #[test]
     fn premultiplied_frames_replace_stale_pixels_and_reject_invalid_headers() {
         let (stream, _, _) = Stream::channels(Context::default(), Values::new());
         let mut input = vec![];
@@ -499,6 +588,7 @@ mod tests {
             input.extend(pixel);
         }
         assert!(read_frames(&input[..], &stream.0).is_err());
+        assert!(!stream.is_live(), "isolated preview reported as live");
         assert_eq!(stream.take_frame().unwrap().as_raw(), [8, 6, 4, 16]);
         assert!(stream.take_frame().is_none());
         assert!(read_frame(&mut &[255; 8][..], None).is_err());
@@ -514,7 +604,7 @@ mod tests {
         }
         {
             let queue = stream.0.pending.lock().unwrap();
-            assert_eq!(queue.values.as_ref().unwrap()["amount"], INPUT_LIMIT);
+            assert_eq!(queue.isolated_settings.as_ref().unwrap()["amount"], INPUT_LIMIT);
             assert!(matches!(queue.inputs.front(), Some(Input::Reset)));
             assert_eq!(queue.inputs.len(), 2);
         }
@@ -557,6 +647,90 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn next_frame(stream: &Stream) -> ColorImage {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        loop {
+            assert!(stream.error().is_none(), "{:?}", stream.error());
+            if let Some(frame) = stream.take_frame() {
+                assert_eq!(frame.size, [768, 288]);
+                return frame;
+            }
+            assert!(Instant::now() < deadline, "no preview frame received");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ACTION75_PREVIEW_TEST_ROOT with a native player and silk-nebula pack"]
+    fn disconnected_live_frames_use_latest_edit_for_first_isolated_frame() {
+        use std::{
+            ffi::c_void,
+            io::Write,
+            os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        };
+        use windows::{Win32::System::Threading::CreateMutexW, core::PCWSTR};
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateFileMappingW(
+                file: *mut c_void,
+                attributes: *const c_void,
+                protect: u32,
+                high: u32,
+                low: u32,
+                name: *const u16,
+            ) -> *mut c_void;
+        }
+        let root = std::env::var_os("ACTION75_PREVIEW_TEST_ROOT").unwrap();
+        let root = Path::new(&root);
+        let pid = std::process::id();
+        // Publish one blue frame, then disconnect at the first watch renewal.
+        // Only the private renderer has access to the red/green settings.
+        let name = format!("Local\\Action75Frame-Test-{pid}");
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<_>>();
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&1u32.to_le_bytes()).unwrap();
+        file.write_all(ColorImage::filled([768, 288], Color32::BLUE).as_raw())
+            .unwrap();
+        // Both named objects own their handles for the lifetime of the test.
+        let (_map, _mutex) = unsafe {
+            const PAGE_READONLY: u32 = 2;
+            let map = CreateFileMappingW(
+                file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0, wide(&name).as_ptr(),
+            );
+            assert!(!map.is_null());
+            let map = OwnedHandle::from_raw_handle(map);
+            let guard = wide(&format!("{name}-guard"));
+            let mutex = CreateMutexW(None, false, PCWSTR(guard.as_ptr())).unwrap();
+            (map, OwnedHandle::from_raw_handle(mutex.0))
+        };
+        let player = crate::pipe_client::test_server::spawn_script(
+            crate::runtime_identity::installation_endpoint(root).unwrap(),
+            vec![Some(json!({"ok":true, "result":{"mapping":name}})), None],
+            |_| {},
+        );
+        let solid = |color: [u8; 3]| {
+            serde_json::from_value(json!({
+                "backgroundStyle":1, "backgroundColor":color, "foregroundOpacity":0
+            })).unwrap()
+        };
+        let stream = Stream::with_source(
+            root, "silk-nebula", solid([255, 0, 0]), Context::default(), Source::SharedFrames(pid),
+        );
+        assert_eq!(next_frame(&stream)[(0, 0)], Color32::BLUE);
+        stream.settings(solid([0, 255, 0]));
+        let first = next_frame(&stream);
+        drop(stream);
+        drain_on_exit();
+        for request in player.join().unwrap() {
+            assert_eq!(request["action"], "watchPreview");
+            assert_eq!(request["expectedPlayerPid"], pid);
+        }
+        assert_eq!(first[(0, 0)], Color32::GREEN);
+    }
+
+    #[cfg(windows)]
     #[test]
     #[ignore = "requires ACTION75_PREVIEW_TEST_ROOT with a native player and silk-nebula pack"]
     fn isolated_player_renders_before_and_after_input() {
@@ -566,25 +740,13 @@ mod tests {
         let before = std::fs::read(&saved).ok();
         let stream = Stream::start(root, "silk-nebula", Values::new(), Context::default());
         let state = Arc::downgrade(&stream.0);
-        let frame = || {
-            let deadline = Instant::now() + Duration::from_secs(40);
-            loop {
-                assert!(stream.error().is_none(), "{:?}", stream.error());
-                if let Some(frame) = stream.take_frame() {
-                    assert_eq!(frame.size, [768, 288]);
-                    break frame;
-                }
-                assert!(Instant::now() < deadline, "no preview frame received");
-                thread::sleep(Duration::from_millis(10));
-            }
-        };
-        let first = frame();
+        let first = next_frame(&stream);
         stream.hit(0.32, 0.65, "");
         stream.key(0., 0., "Space", true);
         stream.key(0., 0., "Space", false);
         stream.settings(Map::from_iter([("backgroundOpacity".into(), json!(45))]));
         thread::sleep(Duration::from_millis(300));
-        assert_ne!(first.as_raw(), frame().as_raw());
+        assert_ne!(first.as_raw(), next_frame(&stream).as_raw());
         drop(stream);
         let deadline = Instant::now() + Duration::from_secs(4);
         while state.upgrade().is_some() {

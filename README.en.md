@@ -4,11 +4,13 @@
 
 Bring every keystroke to life on your Action75 keyboard display. Press a key to light up a star, shatter glass, or splash watercolor right beneath the corresponding key.
 
+**[What’s new in 0.6.0](docs/releases/0.6.0.md)** · A redesigned interface and player, smoother preview and wallpaper switching, and new controls for wallpaper permissions.
+
 **[Download for Windows](https://github.com/blackwhite-poi/Action75-Wallpaper/releases/latest)** · [Browse online wallpapers](https://github.com/blackwhite-poi/Action75-Wallpaper-Library) · [Getting started](#getting-started) · [Troubleshooting](#troubleshooting) · [Create wallpapers](#create-and-import-your-own-wallpapers)
 
 ![Version 0.5.0 wallpaper library showing a live black hole preview, wallpaper selection, and controls for the accretion disk and keystroke-triggered stars](docs/images/library.png)
 
-**The complete edition includes 52 interactive wallpapers.** It adds 31 designs to the original 21 and updates Water Ripples. The [four Christmas wallpapers](CHRISTMAS-LICENSE.txt) and [32 wallpapers in this collection](BUNDLE-LICENSE.txt) are distributed as closed-source packages, free for personal, non-commercial use. Commercial use requires prior written permission from the rights holder. Actual contents vary by installer version.
+**The complete edition includes 52 interactive wallpapers.** Version 0.6.0 updates Watercolor Splash and all four Christmas wallpapers. The [four Christmas wallpapers](CHRISTMAS-LICENSE.txt) and [32 wallpapers in this collection](BUNDLE-LICENSE.txt) are distributed as closed-source packages, free for personal, non-commercial use. Commercial use requires prior written permission from the rights holder. Actual contents vary by installer version.
 
 Select Black Hole, choose a different accretion disk color scheme in the **General** section on the right, and press a few keys to see the stars light up. The live preview updates as you adjust the settings. Select **Hide preview** to make more room for browsing wallpapers.
 
@@ -102,7 +104,9 @@ To keep the mouse pointer on your regular monitors, enable Lock pointer out of k
 
 ## Source code
 
-[Build and test](BUILDING.md) · [Apache-2.0](LICENSE) · [Third-party and asset licensing](LICENSING.md)
+Starting with 0.6.0, personal noncommercial use is free. Commercial use, hardware preinstallation and bundled distribution require prior written authorization. Existing Apache 2.0 grants and separate third-party licenses remain in effect.
+
+[Build and test](BUILDING.md) · [Noncommercial source license](LICENSE) · [End user license agreement](EULA.txt) · [Third-party and asset licensing](LICENSING.md)
 
 | What you want to explore | Where to look |
 | --- | --- |

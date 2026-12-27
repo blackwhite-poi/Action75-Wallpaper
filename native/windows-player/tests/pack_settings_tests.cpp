@@ -1,4 +1,5 @@
 #include "PackSettings.h"
+#include "AsciiIdentifier.h"
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -8,10 +9,14 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 using action75::PackSettingsStore;
+static_assert(std::is_same_v<decltype(std::declval<const action75::PackSettingsCandidate&>().schema()), const json&>);
+static_assert(std::is_same_v<decltype(std::declval<action75::PackSettingsCandidate&&>().schema()), json>);
 
 namespace {
 void require(bool ok, const std::string& message) {
@@ -367,6 +372,27 @@ static int runPackSettingsTests() {
       require(repaired.values["brightness"]==90,"Unrelated valid value changed");
       near(static_cast<float>(repaired.values["duration"].get<double>()),.82,"Invalid old value did not use the declared default");
     });
+    test("shared identifier grammar accepts exactly the ASCII contract",[] {
+      using action75::validAsciiIdentifier;
+      for(unsigned ch=0;ch<=255;++ch) {
+        const char c=static_cast<char>(ch);
+        const auto expected=(ch>='A'&&ch<='Z')||(ch>='a'&&ch<='z')||
+                            (ch>='0'&&ch<='9')||ch=='_'||ch=='-';
+        const std::string value(1,c);
+        require(validAsciiIdentifier(value,128)==expected,"Incorrect identifier byte classification");
+        require(PackSettingsStore::validPackId(value)==expected,"Incorrect profile identifier byte classification");
+      }
+      for(const auto maximum:{32u,64u,80u,128u}) {
+        require(validAsciiIdentifier(std::string(maximum,'a'),maximum),"Limit excluded");
+        require(!validAsciiIdentifier(std::string(maximum+1,'a'),maximum),"Identifier beyond limit accepted");
+      }
+      require(!validAsciiIdentifier("",128),"Empty identifier accepted");
+      require(!validAsciiIdentifier(std::string("safe\0suffix",11),128),"Embedded NUL accepted");
+      for(const auto* reserved:{"CON","prn","Aux","nul","com9","Lpt1"})
+        require(!PackSettingsStore::validPackId(reserved),"Reserved profile filename accepted");
+      for(const auto* allowed:{"COM0","LPT0","contribute"})
+        require(PackSettingsStore::validPackId(allowed),"Non-reserved profile filename rejected");
+    });
     test("pack IDs and schema paths cannot escape",[] {
       Temporary t;PackSettingsStore store(t.root/"state");const auto directory=install(t,"safe",allControls());
       for(const auto& id:std::vector<std::string>{"../bad","A/B","CON","COM1","NUL","",std::string(81,'x')})
@@ -468,7 +494,7 @@ static int runPackSettingsTests() {
       write(file,{{"version",999},{"values",json::object()}});
       (void)store.current("two");
       const auto again=store.current("one");
-      require(again.schema==draft.schema && again.values==draft.values &&
+      require(again.schema()==draft.schema() && again.values==draft.values &&
               again.revision==draft.revision && !again.stored,"Cached state lost on revisit");
       write(t.root/"state/wallpaper-settings/broken.json",{{"version",999}});
       registerAt(store,"broken",install(t,"broken",allControls()));
@@ -503,8 +529,324 @@ static int runPackSettingsTests() {
       const auto current=live.current("stable");
       require(current.values==patched.values && current.revision==patched.revision && !current.stored,
               "Publishing scan lost newer in-memory settings");
-      require(live.current("active").schema==prior.schema,
+      require(live.current("active").schema()==prior.schema(),
               "Publishing a pending update replaced the active imported schema");
+    });
+    test("a fresh scan must not mix a new schema with an old profile of the same size and timestamp",[] {
+      Temporary t;
+      PackSettingsStore live(t.root/"state"), scanned(t.root/"state");
+      auto definition=schema(json::array({brightnessControl()}));
+      const auto dir=install(t,"changed",definition);
+      const auto file=dir/"settings.json";
+      registerAt(live,"changed",dir);
+      const auto old=live.prepare("changed",{{"brightness",87}});
+      live.commit(old,false);
+      const auto stamp=live.catalogSchemas().at("changed");
+      definition["groups"][0]["controls"][0]["default"]=25.0;
+      write(file,definition);
+      fs::last_write_time(file,stamp.modified);
+      require(fs::file_size(file)==stamp.size && fs::last_write_time(file)==stamp.modified,
+              "Fixture must collide on metadata");
+      registerAt(scanned,"changed",dir);
+      live.adoptCatalog(scanned,{},"","");
+      const auto updated=live.current("changed");
+      require(updated.schema()==definition && updated.values.at("brightness")==25 &&
+              updated.revision>old.revision,"Adoption kept a stale profile for a different document");
+      rejects([&]{live.commit(old,false);},"Old candidate accepted after a different schema was scanned");
+      require(live.bundle(updated).at("schema")==definition,"Reply lost the scanned schema");
+    });
+    test("immutable schema snapshots share ownership without sharing editable values",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const auto directory=install(t,"held-schema",allControls());
+      registerAt(store,"held-schema",directory);
+      registerAt(store,"evict-schema",install(t,"evict-schema",allControls()));
+      const auto first=store.current("held-schema");
+      auto second=store.current("held-schema");
+      require(&first.schema()==&second.schema(),"Unchanged schema was deep-copied");
+      second.values["brightness"]=87;
+      require(first.values.at("brightness")==50 && store.current("held-schema").values.at("brightness")==50,
+              "Candidate mutable values were shared");
+      const auto expected=store.bundle(first).dump();
+      (void)store.current("evict-schema");
+      const auto rematerialized=store.current("held-schema");
+      require(&first.schema()!=&rematerialized.schema(),
+              "Store kept every old schema expanded rather than evicting");
+      require(first.sameSchema(rematerialized) && store.bundle(rematerialized).dump()==expected,
+              "Schema eviction changed the held immutable snapshot or serialized reply");
+      auto stale=store.prepare("held-schema",{{"brightness",90}},first.revision);
+      const auto file=directory/"settings.json";
+      const auto previous=fs::last_write_time(file);
+      auto changed=allControls();changed["groups"][0]["label"]="New schema";
+      write(file,changed);fs::last_write_time(file,previous-std::chrono::hours(1));
+      const auto replacement=store.current("held-schema");
+      require(!first.sameSchema(replacement) && first.schema()==allControls(),
+              "Schema re-registration changed a held former snapshot");
+      rejects([&]{store.commit(stale);},"Stale candidate with former schema accepted");
+      require(store.current("held-schema").values.at("brightness")==50,
+              "Rejected stale schema changed active values");
+      require(store.bundle(replacement)["schema"]==changed,"New schema was not serialized exactly");
+      PackSettingsStore scanned(t.root/"state");
+      // Unchanged IDs are transferred, not separately registered by scanWallpaperCatalog.
+      scanned.registerPack("new-entry",{},{});
+      store.adoptCatalog(scanned,{"held-schema"},"","");
+      const auto retained=store.current("held-schema");
+      require(retained.sameSchema(replacement) && &retained.schema()==&replacement.schema() && retained.revision==replacement.revision,
+              "Catalog adoption lost immutable snapshot or revision");
+    });
+    test("import previews obey registration identity and isolate the playing revision",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const auto old=install(t,"old",allControls()),next=install(t,"next",allControls());
+      registerAt(store,"Active",old);
+      store.commit(store.prepare("Active",{{"brightness",73}}),false);
+      const auto live=store.current("Active");
+      rejects([&]{store.previewRegistration("active",next,next/"settings.json","");},
+              "A case alias passed preview but would fail final registration");
+      auto preview=store.previewRegistration("Active",old,old/"settings.json","");
+      require(preview.values==live.values && preview.revision==live.revision,"Preview lost live parameters");
+      preview.values["brightness"]=99;
+      const auto replacement=store.previewRegistration("Active",next,next/"settings.json","");
+      require(store.current("Active").values==live.values,"Preview changed active parameters");
+      near(store.evaluate(replacement).brightness,1,"Replacement brightness does not match the defaults");
+      registerAt(store,"Active",next);
+      require(replacement.revision==live.revision+1 &&
+              store.bundle(replacement)==store.bundle(store.current("Active")),
+              "Preview and registration chose different settings or revisions");
+    });
+    test("large settings catalog preserves exact spelling and case-collision denial",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const auto exact=[](unsigned i){return "Held-Pack-"+std::to_string(i);};
+      const auto alias=[](unsigned i){return "hELD-pACK-"+std::to_string(i);};
+      for(unsigned i=0;i<140;++i)store.registerPack(exact(i),{},{});
+      require(store.catalogSchemas().size()==140,"Catalog lost distinct entries");
+      for(unsigned i=0;i<140;++i) {
+        require(store.current(exact(i)).id==exact(i),"Exact pack lookup changed ID");
+        rejects([&]{store.current(alias(i));},"Case alias was accepted by exact lookup");
+        rejects([&]{store.registerPack(alias(i),{},{});},"Case-only collision accepted");
+      }
+      store.retainPacks({exact(3),alias(4)});
+      require(store.catalogSchemas().size()==1 && store.current(exact(3)).id==exact(3),
+              "Retain list became case-insensitive");
+      rejects([&]{store.current(exact(4));},"Alias retained an exact entry");
+      store.registerPack(alias(4),{},{});
+      require(store.current(alias(4)).id==alias(4),"Released ID cannot be registered with new spelling");
+      rejects([&]{store.current(std::string(1000,'x'));},"Unregistered long ID unexpectedly accepted");
+    });
+    test("catalog adoption rejects ambiguous case alias before moving live entries",[] {
+      Temporary t;PackSettingsStore live(t.root/"state"),scanned(t.root/"state");
+      const auto active=install(t,"held-active",allControls());
+      const auto replacement=install(t,"held-replacement",schema(json::array({brightnessControl()})));
+      registerAt(live,"ActiveId",active);
+      const auto draft=live.prepare("ActiveId",{{"brightness",87}});
+      live.commit(draft,false);
+      registerAt(scanned,"ACTIVEID",replacement);
+      scanned.registerPack("NewId",{},{});
+      // A normal Player catalog rejects the alias explicitly. Pin that
+      // invariant at the store seam too, before any node extraction.
+      rejects([&]{live.adoptCatalog(scanned,{},"ActiveId","");},
+              "Ambiguous active alias was adopted");
+      require(live.current("ActiveId").values==draft.values &&
+              live.current("ActiveId").revision==draft.revision &&
+              scanned.current("ACTIVEID").id=="ACTIVEID",
+              "Failed adoption mutated either store");
+      live.adoptCatalog(scanned,{},"ActiveId","ACTIVEID");
+      require(live.current("ActiveId").values==draft.values &&
+              live.current("ActiveId").revision==draft.revision &&
+              live.current("NewId").id=="NewId","Explicit rejected alias lost live profile");
+      rejects([&]{live.current("ACTIVEID");},"Rejected case alias remained selectable");
+      PackSettingsStore another(t.root/"state");
+      another.registerPack("Wanted",{},{});
+      live.adoptCatalog(another,{},"","wanted");
+      require(live.current("Wanted").id=="Wanted","Non-exact rejected ID erased an unrelated retained spelling");
+    });
+    test("profile invalidation keeps its revision floor through re-registration",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const auto directory=install(t,"floor-after-refresh",allControls());
+      registerAt(store,"floor-after-refresh",directory);
+      store.commit(store.prepare("floor-after-refresh",{{"brightness",73}}));
+      const auto old=store.current("floor-after-refresh");
+      const auto snapshot=store.profileSnapshot("floor-after-refresh");
+      fs::remove(t.root/"state/wallpaper-settings/floor-after-refresh.json");
+      require(!store.verifyProfileSnapshot("floor-after-refresh",snapshot),"Removed profile still matches snapshot");
+      const auto file=directory/"settings.json";
+      const auto previous=fs::last_write_time(file);
+      auto next=allControls();next["groups"][0]["label"]="Updated appearance";
+      write(file,next);
+      fs::last_write_time(file,previous-std::chrono::hours(1));
+      store.refresh("floor-after-refresh");
+      require(store.current("floor-after-refresh").revision>old.revision,
+              "Schema re-registration reset the invalidated revision floor");
+      rejects([&]{store.prepare("floor-after-refresh",{{"brightness",67}},old.revision);},
+              "An invalidated revision became editable again");
+    });
+    test("external same-revision profile edit cannot accept stale settings after schema refresh",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const std::string id="stale-expected-revision";
+      const auto directory=install(t,id,allControls());
+      registerAt(store,id,directory);
+      store.commit(store.prepare(id,{{"brightness",73}}));
+      const auto old=store.current(id);
+      const auto snapshot=store.profileSnapshot(id);
+      auto changed=old.values;
+      changed["brightness"]=43;
+      write(t.root/"state/wallpaper-settings/stale-expected-revision.json",
+            {{"version",1},{"revision",old.revision},{"values",changed}});
+      require(!store.verifyProfileSnapshot(id,snapshot),"Same revision edit still matches snapshot");
+      const auto file=directory/"settings.json";
+      const auto previous=fs::last_write_time(file);
+      auto next=allControls();next["groups"][0]["label"]="Updated appearance";
+      write(file,next);
+      fs::last_write_time(file,previous-std::chrono::hours(1));
+      store.refresh(id);
+      const auto current=store.current(id);
+      require(current.values==changed,"Actual externally edited profile values were lost");
+      rejects([&]{store.prepare(id,{{"brightness",99}},old.revision);},
+              "Stale expected revision was accepted over external edit");
+      require(current.revision>old.revision,"Invalidated revision was reused");
+      require(store.current(id).values==changed,"Rejected stale candidate changed persisted values");
+    });
+    test("cached editors detect external rewrites even outside async handoffs",[] {
+      for(const bool beforePrepare:{true,false}) {
+        Temporary t;PackSettingsStore store(t.root/"state");
+        const std::string id="external-edit";
+        registerAt(store,id,install(t,id,allControls()));
+        store.commit(store.prepare(id,{{"brightness",72}}));
+        const auto saved=store.current(id);
+        const auto file=t.root/"state/wallpaper-settings/external-edit.json";
+        const auto stamp=fs::last_write_time(file);
+        const auto bytes=fs::file_size(file);
+        const auto pending=store.prepare(id,{{"brightness",51}},saved.revision);
+        auto outside=read(file);
+        outside["values"]["brightness"]=49;
+        std::ofstream(file,std::ios::binary)<<outside.dump();
+        fs::last_write_time(file,stamp);
+        require(fs::file_size(file)==bytes,"Fixture must retain the original file length");
+        if(beforePrepare)
+          rejects([&]{store.prepare(id,{{"brightness",51}},saved.revision);},"An old editor reused its token");
+        else
+          rejects([&]{store.commit(pending);},"A prepared edit replaced a newer disk profile");
+        const auto fresh=store.current(id);
+        require(fresh.values==outside["values"] && fresh.revision>saved.revision,
+                "Re-reading after conflict lost the external settings");
+        rejects([&]{store.commit(saved);},"An old no-op commit claimed the new file was saved");
+        require(read(file)==outside,"A conflict overwrote the external edit");
+        store.commit(store.prepare(id,{{"brightness",55}},fresh.revision));
+        require(read(file)["values"]["brightness"]==55,"A fresh editor could not save");
+      }
+    });
+    test("a provisional revision cannot overwrite a same-number external edit after registration",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const std::string id="first-frame";
+      const auto before=install(t,"old",allControls()),after=install(t,"new",allControls());
+      registerAt(store,id,before);
+      store.commit(store.prepare(id,{{"brightness",73}}));
+      const auto old=store.current(id);
+      const auto pending=store.previewRegistration(id,after,after/"settings.json","");
+      require(pending.revision==old.revision+1,"The prepared token must include the registration floor");
+      const auto snapshot=store.profileSnapshot(id);
+      auto external=old.values;
+      external["brightness"]=43;
+      const auto file=t.root/"state/wallpaper-settings/first-frame.json";
+      write(file,{{"version",1},{"revision",old.revision},{"values",external}});
+      registerAt(store,id,after);
+      require(!store.verifyProfileSnapshot(id,snapshot,pending.revision),"Concurrent edit was not detected");
+      rejects([&]{store.prepare(id,{{"brightness",99}},pending.revision);},
+              "The issued preview revision was accepted over the external edit");
+      const auto fresh=store.current(id);
+      require(fresh.revision>pending.revision && fresh.values==external,"Fresh read lost the edit or reused a token");
+      require(read(file)["values"]==external,"Rejected stale edit modified the file");
+    });
+    test("a migrated preview above the floor expires even at the final write boundary",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const std::string id="migrated";
+      const auto file=t.root/"state/wallpaper-settings/migrated.json";
+      registerAt(store,id,install(t,"old",schema(json::array({brightnessControl()}))));
+      store.commit(store.prepare(id,{{"brightness",73}}));
+      write(file,{{"version",1},{"revision",40},{"values",{{"brightness",73}}}});
+      const auto after=install(t,"new",allControls());
+      const auto pending=store.previewRegistration(id,after,after/"settings.json","");
+      require(pending.revision==41,"Migration did not advance above the registration floor");
+      const auto snapshot=store.profileSnapshot(id);
+      write(file,{{"version",1},{"revision",40},{"values",{{"brightness",43}}}});
+      const auto external=store.profileSnapshot(id);
+      registerAt(store,id,after);
+      require(!store.verifyProfileSnapshot(id,snapshot,pending.revision),"Missed concurrent migration edit");
+      rejects([&]{store.commit(pending);},"Previously prepared candidate overwrote a later edit");
+      const auto fresh=store.current(id);
+      require(fresh.revision>pending.revision && fresh.values["brightness"]==43,
+              "Migration reused its provisional token or lost the new value");
+      require(store.profileSnapshot(id)==external,"Conflict wrote the profile");
+      store.commit(store.prepare(id,{{"brightness",52}},fresh.revision));
+      require(read(file)["values"]["brightness"]==52,"Fresh edit rejected after migration");
+    });
+    test("invalidating the largest provisional revision cannot wrap or revive it",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const std::string id="exhausted";
+      const auto limit=(std::numeric_limits<std::uint64_t>::max)();
+      const auto file=t.root/"state/wallpaper-settings/exhausted.json";
+      const auto old=install(t,"old",schema(json::array({brightnessControl()})));
+      const auto next=install(t,"new",schema(json::array({brightnessControl()})));
+      write(file,{{"version",1},{"revision",limit-1},{"values",{{"brightness",73}}}});
+      registerAt(store,id,old);
+      require(store.current(id).revision==limit-1,"Initial revision lost precision");
+      const auto pending=store.previewRegistration(id,next,next/"settings.json","");
+      require(pending.revision==limit,"Last revision was unavailable before conflict");
+      const auto snapshot=store.profileSnapshot(id);
+      registerAt(store,id,next);
+      require(store.verifyProfileSnapshot(id,snapshot,limit),"Unchanged last revision refused");
+      write(file,{{"version",1},{"revision",limit-1},{"values",{{"brightness",43}}}});
+      const auto edited=store.profileSnapshot(id);
+      bool rejected=false;
+      try { rejected=!store.verifyProfileSnapshot(id,snapshot,limit); }
+      catch(const std::runtime_error&) { rejected=true; }
+      require(rejected,"Last revision reused");
+      rejects([&]{store.commit(pending);},"Exhausted candidate persisted");
+      rejects([&]{store.prepare(id,{{"brightness",99}},limit);},"Exhausted token accepted");
+      registerAt(store,id,old);
+      rejects([&]{store.current(id);},"Schema replacement restarted revision numbering");
+      rejects([&]{store.prepare(id,json::object(),{},true);},"Reset bypassed exhaustion");
+      require(store.profileSnapshot(id)==edited,"Exhaustion changed the external profile");
+    });
+    test("an unreadable snapshot must also invalidate the last loaded token",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const std::string id="unreadable";
+      const auto file=t.root/"state/wallpaper-settings/unreadable.json";
+      registerAt(store,id,install(t,id,allControls()));
+      const auto old=store.prepare(id,{{"brightness",73}});
+      store.commit(old);
+      const auto snapshot=store.profileSnapshot(id);
+      write(file,std::string(70000,'x')); // Over the profile limit, including on privileged CI hosts.
+      rejects([&]{store.verifyProfileSnapshot(id,snapshot);},"Oversized snapshot passed verification");
+      auto external=old.values;
+      external["brightness"]=43;
+      write(file,{{"version",1},{"revision",old.revision},{"values",external}});
+      rejects([&]{store.prepare(id,{{"brightness",99}},old.revision);},"Read failure left a stale token usable");
+      require(store.current(id).values==external,"Read failure retained the previous cache");
+    });
+    test("native slider endpoints and toggle types remain fully bounded",[] {
+      Temporary t;PackSettingsStore store(t.root/"state");
+      const auto id="endpoint-contract";
+      auto author=schema(json::array({
+        {{"id","slider"},{"type","slider"},{"label","Power"},{"min",-1000000},{"max",1000000},{"step",1},{"default",0}},
+        {{"id","switch"},{"type","toggle"},{"label","Switch"},{"default",true}}}));
+      const auto directory=install(t,id,author),file=directory/"settings.json";
+      store.registerPack(id,directory,file,"native");
+      const auto a=store.prepare(id,{{"slider",-1000000},{"switch",false}});
+      require(a.values["slider"]==-1000000 && a.values["switch"]==false,"Lower endpoint changed");
+      const auto b=store.prepare(id,{{"slider",1000000},{"switch",true}});
+      require(b.values["slider"]==1000000 && b.values["switch"]==true,"Upper endpoint changed");
+      rejects([&]{store.prepare(id,{{"slider",-1000001}});},"Out-of-range low accepted");
+      rejects([&]{store.prepare(id,{{"slider",1000001}});},"Out-of-range high accepted");
+      rejects([&]{store.prepare(id,{{"switch",1}});},"Numeric toggle accepted");
+      for(const auto& invalid:std::vector<json>{1000001,"1",nullptr}) {
+        auto malformed=author;malformed["groups"][0]["controls"][0]["max"]=invalid;
+        const auto dest=install(t,"bad-endpoint-"+std::to_string(invalid.dump().size()),malformed);
+        store.registerPack(dest.filename().string(),dest,dest/"settings.json","native");
+        require(!store.hasSchema(dest.filename().string()),"Invalid native endpoint accepted");
+      }
+      auto malformed=author;malformed["groups"][0]["controls"][1]["default"]=0;
+      const auto dest=install(t,"bad-toggle-default",malformed);
+      store.registerPack("bad-toggle-default",dest,dest/"settings.json","native");
+      require(!store.hasSchema("bad-toggle-default"),"Invalid native toggle default accepted");
     });
     test("file bounds malformed profiles and no-schema fallback",[] {
       Temporary t;PackSettingsStore store(t.root/"state");
@@ -512,7 +854,7 @@ static int runPackSettingsTests() {
       {std::ofstream out(huge/"settings.json");out<<std::string(32769,' ');}
       store.registerPack("huge",huge,huge/"settings.json");require(!store.hasSchema("huge"),"Oversized schema accepted");
       const auto empty=t.root/"no-settings";fs::create_directory(empty);store.registerPack("empty",empty,{});
-      const auto noSchema=store.current("empty");require(noSchema.schema.is_null() && noSchema.values.empty(),"Legacy pack should have an empty settings page");
+      const auto noSchema=store.current("empty");require(noSchema.schema().is_null() && noSchema.values.empty(),"Legacy pack should have an empty settings page");
       const auto good=install(t,"malformed",allControls());
       write(t.root/"state/wallpaper-settings/malformed.json",{{"version",999},{"values",json::object()}});
       registerAt(store,"malformed",good);rejects([&]{store.current("malformed");},"Malformed profile accepted");
@@ -617,7 +959,7 @@ static int runPackSettingsTests() {
     test("reply bundle remains plain validated data",[] {
       Temporary t;PackSettingsStore store(t.root/"state");registerAt(store,"bundle",install(t,"bundle",allControls()));
       const auto candidate=store.current("bundle");const auto result=store.bundle(candidate);
-      require(result["packId"]=="bundle" && result["schema"]==candidate.schema &&
+      require(result["packId"]=="bundle" && result["schema"]==candidate.schema() &&
         result["values"]==candidate.values && result["revision"]==candidate.revision,"Settings bundle lost protocol fields");
       require(result.dump().size()<60*1024,"Bounded schema did not fit the named-pipe reply");
     });
@@ -643,6 +985,16 @@ static int runPackSettingsTests() {
         const auto candidate=store.prepare(id,{{"preset",large}});
         if(extra==0) {
           require(store.bundle(candidate).dump().size()==60*1024,"Reply should fit exactly");
+          // A revision can compare equal in JSON yet require more bytes on the wire.
+          auto longer=definition;
+          longer["version"]=1.0;
+          const auto other=install(t,"other",longer);
+          auto preview=store.previewRegistration(id,other,other/"settings.json","native");
+          preview.values=candidate.values;
+          require(preview.sameSchema(candidate),"Equivalent schema should survive a reparse");
+          rejects([&]{store.bundle(preview);},"Preview used another schema's wire size");
+          rejects([&]{store.commit(preview,false);},"Commit accepted an unsendable preview");
+          require(store.current(id).values==initial.values,"Rejected preview replaced the active profile");
           store.commit(candidate,false);
         } else {
           rejects([&]{store.bundle(candidate);},"Oversized reply accepted");

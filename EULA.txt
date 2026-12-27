@@ -1,0 +1,67 @@
+﻿Action75 Wallpaper 软件许可及使用协议
+第 1.0 版  ·  适用于随附本协议的 Action75 Wallpaper 0.6.0
+
+【请先阅读】
+个人非商业使用免费。商业使用须事先取得权利人的书面授权。厂商或商家为销售、推广产品而预装、捆绑、附赠或分发本软件，即使不单独收费，也须取得书面授权。壁纸、源码及第三方组件另有许可，详见第 4 条。
+
+请选择是否同意本协议。不同意可取消本次安装或升级。仅下载、查看本协议或退出安装向导不表示同意。代表组织接受协议的人员须具有相应权限。通过命令行明确接受本协议的，应先阅读并同意全文。
+
+1. 许可范围
+本协议由您与 Action75 Wallpaper 相应软件著作权人或获授权的许可人订立，适用于本次发行的软件成品及许可人有权授权的部分。权利人保留著作权。本协议不转让软件所有权、商标或品牌授权。
+
+2. 个人使用
+您可以免费在个人设备上安装、运行和备份软件，为个人非商业用途调整设置、播放壁纸。在遵守作品许可的前提下，您可以分享非商业使用效果和官方下载页面链接。
+
+3. 商业使用和再分发
+未经权利人事先书面授权，不得将本协议涵盖的软件或其修改版用于商业目的，包括以下用途。
+（1）销售、出租、提供付费下载、集成至商业产品或作为收费服务的一部分交付。
+（2）为销售或推广键盘等产品而预装、捆绑、随货赠送，或通过驱动包、安装助手、网盘、售后渠道等提供配套安装包。
+（3）将软件用于商品展示、广告宣传、直播带货或其他商业推广。
+是否对软件单独标价或收费不影响上述要求。未经许可不得另行上传、镜像、重新打包、转授权或向他人分发本协议涵盖的软件副本。仅如实分享官方下载页链接不等同于分发软件副本，不得借此宣称官方合作或将软件作为商业配套权益提供。
+
+4. 独立许可和保留的权利
+源码的使用范围见 LICENSE。官方壁纸、素材与第三方作品按各自的许可使用，程序的使用许可不自动授予壁纸的商用、提取或再分发权。范围及文件位置见 LICENSING.md。用户导入的作品仍归相应权利人所有。
+已按 Apache License 2.0 等许可取得的权利、第三方许可授予的权利及法律规定不得排除的权利均不受本协议限制。相关内容适用各自的许可。
+
+5. 使用与终止
+外部可执行壁纸以普通权限运行时可访问当前用户可访问的文件和网络。请核实来源，谨慎选择运行方式。
+您可以随时停止使用并卸载软件。违反本协议时，许可人可依法要求停止违约使用并追究相应责任。本协议不排除或限制依法不得排除或限制的责任及消费者权利。
+
+6. 商业授权与联系
+请通过项目主页联系维护者，说明授权主体、产品、用途、渠道和期限。商业授权以相应权利人书面确认的范围为准，提交申请或未获回复均不构成授权。安装后可在安装目录查看 EULA.txt。
+https://github.com/blackwhite-poi/Action75-Wallpaper
+
+────────────────────────────────
+
+Action75 Wallpaper End User License Agreement
+Revision 1.0  ·  For Action75 Wallpaper 0.6.0 supplied with this agreement
+
+PLEASE READ BEFORE INSTALLING
+Personal, noncommercial use is free. Commercial use requires prior written permission from the rights holder. Vendors need that permission to preinstall, bundle, give away or distribute the software to sell or promote products, even if no separate fee is charged. Section 4 addresses separate licenses.
+
+You may decline and cancel installation or upgrade. Downloading the software, reading these terms or closing the installer alone does not signify acceptance. Anyone accepting on behalf of an organization must have authority to do so. Read and agree to these terms before explicitly accepting them on the command line.
+
+1. Scope
+This agreement is between you and the relevant Action75 Wallpaper copyright holder or authorized licensor. It covers this software distribution to the extent the licensor has authority to grant rights. Copyright is retained. No ownership, trademark license or endorsement is transferred.
+
+2. Personal use
+You may install, run and back up the software on your personal devices, adjust settings and play wallpapers for personal, noncommercial purposes at no charge. Subject to the applicable content licenses, you may share noncommercial demonstrations and links to the official download page.
+
+3. Commercial use and redistribution
+Prior written permission from the rights holder is required for commercial use of the covered software or modifications, including the following activities.
+(1) Selling, renting, offering paid downloads, integrating into commercial products or delivering as part of paid services.
+(2) Preinstalling, bundling, giving away or distributing installers through driver packages, setup tools, file hosting or support channels to sell or promote keyboards or other products.
+(3) Product displays, advertising, sales livestreams or other commercial promotion.
+This applies even without a separate price or fee. Do not reupload, mirror, repackage, sublicense or redistribute covered copies without permission. Simply sharing a factual link to the official download page does not distribute a copy. It does not authorize claims of official partnership or offering the software as a commercial product benefit.
+
+4. Separate rights
+See LICENSE for source terms and LICENSING.md for scope and notices. Wallpapers, assets and third-party works have separate terms. Using the player does not itself grant commercial, extraction or redistribution rights in wallpapers. Imported works remain with their rights holders.
+This agreement does not restrict prior grants under Apache License 2.0 or other licenses, rights granted by third-party licenses or rights that cannot be excluded by law. Those licenses continue to govern their respective materials.
+
+5. Use and termination
+External executable wallpapers run with standard user permissions may access files and networks available to your account. Verify their origin before choosing a mode.
+You may stop using and uninstall the software at any time. The licensor may require infringing use to cease and pursue available remedies. This agreement preserves all mandatory consumer rights and liabilities.
+
+6. Commercial permission and contact
+Contact the maintainer via the project page with the proposed licensee, product, use, channels and term. Only the scope confirmed in writing by the relevant rights holder is authorized. A request or silence does not grant permission. This agreement is available as EULA.txt in the installation directory.
+https://github.com/blackwhite-poi/Action75-Wallpaper

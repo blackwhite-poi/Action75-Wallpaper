@@ -29,13 +29,18 @@ python tools/release_build.py --test --output-dir artifacts/distribution-build
 python tools/package-source.py --output-dir artifacts/source
 $archive = (Get-ChildItem artifacts/source -Filter 'ACTION75-source-*.zip' -File).FullName
 ./examples/native-wallpapers/verify-sdk.ps1 -Archive $archive -OutputDirectory artifacts/author-builds -WallpaperAssets wallpapers-native -EffekseerArchive vendor-source/windows-native/EffekseerForCpp1.80.8.zip
-python tools/stage-native-wallpapers.py --sdk-output artifacts/author-builds --output artifacts/distribution-wallpapers
-./tools/package.ps1 -BuildReceipt artifacts/distribution-build/build.json -Wallpapers artifacts/distribution-wallpapers -Compiler 'C:/path/to/InnoSetup/ISCC.exe'
+python tools/stage-native-wallpapers.py --sdk-output artifacts/author-builds --output artifacts/sdk-wallpapers
+python tools/verify-native-wallpapers.py --builtins --library-dir artifacts/sdk-wallpapers --report artifacts/sdk-wallpapers.json
+./tools/package.ps1 -BuildReceipt artifacts/distribution-build/build.json -Wallpapers wallpapers-native -Compiler 'C:/path/to/InnoSetup/ISCC.exe'
 ```
+
+独立编译的壁纸用于验证 SDK 与渲染行为。打包时使用恢复后的公开壁纸原件，安装器会逐文件核对官方清单。即使源代码相同，重新编译的 DLL 也可能因时间戳等差异无法通过校验。
 
 每份源码工作树和每个 QA 身份请单独指定构建目录。构建工具会检查目录归属，并在构建前后及打包时比对版本、依赖锁、源码、编译选项和资源清单。修改源码后即使版本号相同，也需要重新生成 build.json。遇到目录归属不一致时，换一个输出目录即可保留之前的构建。
 
 本地打包会把正式安装器写入 `release/`。在 GitHub Actions 手动运行 Windows checks 后，也可从该次运行的 `action75-wallpaper-installer` 下载正式安装器。
+
+制作测试版时，给上面的 `./tools/package.ps1` 命令加上 `-Beta`。安装包文件名会带 `-beta-x64.exe` 后缀，安装向导和文件描述会显示 Beta。应用版本号、安装目录和升级标识保持不变。用 `python tools/verify-release.py` 验证这类安装包时加上 `--beta`，验证过程使用单独的 QA 安装目录和注册项。
 
 同步到 Gitee 时，在 GitHub 正式发布后运行 `python tools/prepare-gitee-update.py <安装包路径>`。工具用 GitHub 发行资产的大小和 SHA-256 核对本地安装包，并在同目录生成 `Action75-Wallpaper-Update.json`。把同一个 EXE 和这份清单上传到 Gitee 对应的正式发行标签。控制台优先从 Gitee 读取发行清单，按需查询 GitHub，下载后仍校验长度与 SHA-256。
 
@@ -63,7 +68,7 @@ python tools/stage-native-wallpapers.py --sdk-output artifacts/author-builds --o
 断屏重连回归包含在 `./tools/build-player.ps1 -Test` 中。本地升级验收使用独立安装身份与文件更新源。安装 Python 依赖 `psutil` 和 `pywin32` 后，运行下列命令构建两套测试程序，再验证会话恢复。Windows checks 的手动构建使用已发布的上一版安装器进行升级和回退验收，通过后才上传候选安装器。
 
 ```powershell
-python tools/verify-installed-update.py build --work artifacts/update-qa --wallpapers artifacts/distribution-wallpapers
+python tools/verify-installed-update.py build --from-version 0.5.3 --to-version 0.6.0 --work artifacts/update-qa --wallpapers wallpapers-native
 python tools/verify-installed-update.py run --work artifacts/update-qa --playing
 python tools/verify-installed-update.py run --work artifacts/update-qa
 ```
@@ -77,4 +82,6 @@ python tools/verify-installed-update.py run --work artifacts/update-qa
 - [架构决策](docs/adr/README.md)
 - [0.3.1 历史验收记录](docs/release-verification.md)
 
-自有代码按 [Apache-2.0](LICENSE) 分发。字体、第三方组件与壁纸素材的授权见[许可范围](LICENSING.md)。
+请阅读[源码非商业使用许可](LICENSE)及[软件许可及使用协议](EULA.txt)。本版允许个人非商业学习、研究、修改和本地编译。已有 Apache-2.0 授权、字体、第三方组件与壁纸素材的许可范围见[许可说明](LICENSING.md)。
+
+安装向导要求手动确认协议，在线升级会在停止播放器之前显示同一份协议。取消后继续使用旧版。静默部署前，须由用户或有权代表该组织的人员阅读并明确接受所部署版本的协议，才可显式指定 `/ACCEPTEULA=1`。普通静默安装未传此参数会退出。该参数不授予商业或分发许可。

@@ -97,7 +97,7 @@ impl<'a> Panel<'a> {
                 } else if let Some(label) =
                     i18n::display(group, "label", "labelEn").filter(|label| !label.is_empty())
                 {
-                    ui.label(RichText::new(label).size(15.).strong());
+                    ui.label(RichText::new(label).size(16.).strong());
                 }
                 if group["controls"].is_array() {
                     show_controls(
@@ -106,7 +106,7 @@ impl<'a> Panel<'a> {
                         values,
                         palettes,
                         &mut out,
-                        false,
+                        Labels::Full,
                     );
                     ui.add_space(10.);
                 } else {
@@ -155,13 +155,60 @@ fn palettes_for<'a>(control: &'a Value, legacy: &'a [Value]) -> Result<Vec<&'a V
     }
     Ok(options)
 }
+#[derive(Clone, Copy)]
+enum Labels<'a> {
+    Full,
+    Background,
+    Common {
+        title: &'a str,
+        controls: &'a [&'a Value],
+    },
+}
+
+impl Labels<'_> {
+    fn display<'a>(self, control: &'a Value, id: &'a str) -> &'a str {
+        if matches!(self, Self::Background) {
+            return layered::master_label(control);
+        }
+        let label = i18n::display(control, "label", "labelEn").unwrap_or(id);
+        let Self::Common { title, controls } = self else {
+            return label;
+        };
+        // Only omit a subject that is visible in the heading. Retain authored
+        // wording in search results, translations and ambiguous groups.
+        if i18n::english() || title.is_empty() {
+            return label;
+        }
+        let Some(short) = label.strip_prefix(title).or_else(|| {
+            title
+                .strip_prefix("按键")
+                .and_then(|subject| label.strip_prefix(subject))
+        }) else {
+            return label;
+        };
+        if !matches!(short, "亮度" | "色相" | "饱和度" | "颜色" | "不透明度")
+            || controls.iter().any(|other| {
+                !std::ptr::eq(*other, control)
+                    && other["label"].as_str().is_some_and(|text| text.ends_with(short))
+            })
+        {
+            return label;
+        }
+        if short == "不透明度" && title.contains('与') {
+            "整体不透明度"
+        } else {
+            short
+        }
+    }
+}
+
 fn show_controls<'a>(
     ui: &mut egui::Ui,
     controls: impl Iterator<Item = &'a Value>,
     values: &mut Map<String, Value>,
     palettes: &[Value],
     out: &mut Outcome,
-    master: bool,
+    labels: Labels<'_>,
 ) {
     for control in controls {
         let Some(id) = control["id"].as_str() else {
@@ -177,11 +224,7 @@ fn show_controls<'a>(
             out.errors.push(format!("控件 {id} 缺少 default"));
             continue;
         }
-        let label = if master {
-            layered::master_label(control)
-        } else {
-            i18n::display(control, "label", "labelEn").unwrap_or(id)
-        };
+        let label = labels.display(control, id);
         let mut value = values.get(id).unwrap_or(&control["default"]).clone();
         let result = ui
             .push_id(("schema-control", id), |ui| -> Result<bool, String> {
@@ -206,38 +249,26 @@ fn show_controls<'a>(
                         }
                         let mut number = value.as_f64().ok_or("slider 当前值不是数字")?;
                         let step = slider::edit_step(control, min, max, step);
-                        let formatted = if master && control["unit"] == "×" {
+                        let formatted = if matches!(labels, Labels::Background) && control["unit"] == "×" {
                             slider::percent(number * 100., step * 100.)
                         } else {
                             slider::label(control, number, min, max, step)
                         };
                         let response = super::percent_ui::slider_row(ui, label, formatted, |ui| {
-                            ui.spacing_mut().interact_size.y = 14.;
-                            ui.spacing_mut().slider_rail_height = 1.5;
-                            ui.style_mut()
-                                .text_styles
-                                .insert(egui::TextStyle::Body, egui::FontId::proportional(10.));
-                            let v = ui.visuals_mut();
-                            v.selection.bg_fill = v.selection.stroke.color.gamma_multiply(0.6);
-                            v.widgets.inactive.bg_fill = v.widgets.inactive.bg_stroke.color;
-                            v.widgets.inactive.corner_radius = 2.into();
-                            v.widgets.hovered.corner_radius = 2.into();
-                            v.widgets.active.corner_radius = 2.into();
-                            ui.add(
+                            let response = ui.add(
                                 egui::Slider::new(&mut number, min..=max)
                                     .show_value(false)
-                                    .handle_shape(egui::style::HandleShape::Rect {
-                                        aspect_ratio: 0.28,
-                                    })
+                                    .handle_shape(egui::style::HandleShape::Circle)
                                     .step_by(step),
-                            )
+                            );
+                            (response, ((number - min) / (max - min)) as f32)
                         });
                         #[cfg(test)]
                         out.rendered.insert(id.into(), response.rect);
                         // Slider can mark itself changed just by rounding an
                         // off-step migrated value during layout. Only user
                         // manipulation may replace the canonical JSON value.
-                        if response.double_clicked() && control["default"].is_number() {
+                        if super::percent_ui::slider_reset(ui, &response) && control["default"].is_number() {
                             value = control["default"].clone();
                             changed = true;
                         } else if super::percent_ui::slider_edited(ui, &response) {
@@ -372,7 +403,7 @@ fn show_controls<'a>(
                                 .insert(id.into(), _response.header_response.rect);
                             return Ok(changed);
                         }
-                        ui.label(label);
+                        ui.label(RichText::new(label).size(14.));
                         let options = control["options"].as_array().ok_or("select 缺少 options")?;
                         let caption = options
                             .iter()
@@ -383,8 +414,9 @@ fn show_controls<'a>(
                                     .unwrap_or_else(|| o.to_string())
                             })
                             .unwrap_or_else(|| value.to_string());
+                        ui.spacing_mut().interact_size.y = 36.;
                         let _response = egui::ComboBox::from_id_salt("select")
-                            .width(ui.available_width().min(210.))
+                            .width(ui.available_width())
                             .wrap_mode(egui::TextWrapMode::Truncate)
                             .selected_text(&caption)
                             .show_ui(ui, |ui| {
@@ -420,7 +452,7 @@ fn show_controls<'a>(
                                         ui.with_layout(
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                ui.add(egui::Label::new(label).wrap());
+                                                ui.add(egui::Label::new(RichText::new(label).size(14.)).wrap());
                                             },
                                         );
                                         response
@@ -437,7 +469,7 @@ fn show_controls<'a>(
                         }
                     }
                     "palette" => {
-                        ui.label(label);
+                        ui.label(RichText::new(label).size(14.));
                         let mut bridge = Settings::default();
                         bridge.palette = value["preset"]
                             .as_str()
@@ -485,7 +517,7 @@ fn show_controls<'a>(
                 out.errors.push(format!("{label}：{e}"));
             }
         }
-        ui.add_space(4.);
+        ui.add_space(if ui.available_width() >= 230. { 9. } else { 4. });
     }
 }
 #[cfg(test)]
@@ -637,7 +669,7 @@ mod tests {
 
     #[test]
     fn advanced_sliders_keep_values_and_rails_inside_the_same_right_edge() {
-        use egui::{Event, Modifiers, PointerButton, ViewportId};
+        use egui::ViewportId;
 
         let schema = json!({"version":1,"presentation":"layered","groups":[{"controls":[
             {"id":"duration","type":"slider","label":"消散时长","appearance":"brightness","default":0.9,"min":0.2,"max":3,"step":0.01,"unit":"秒","binding":{"target":"duration"}},
@@ -688,15 +720,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            frame(vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
+            crate::click_at(&mut frame, pos);
             let (output, out, right) = frame(vec![]);
             assert!(out.errors.is_empty());
             assert!(out.changed_fields.is_empty());
@@ -761,9 +785,7 @@ mod tests {
         let result = ctx.run(RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let out = show(ui, &schema, &mut Map::new(), &[]);
-                assert!(
-                    out.rendered["diskPalette"].bottom() < out.rendered["starBrightness"].top()
-                );
+                assert!(out.rendered["diskPalette"].bottom() < out.rendered["starBrightness"].top());
                 assert!(out.rendered.contains_key("starColor"));
                 assert!(!out.rendered.contains_key("skyMode"));
                 assert!(!out.rendered.contains_key("lensStrength"));
@@ -776,9 +798,92 @@ mod tests {
                 egui::Shape::Text(t) => Some(t.galley.text()),
                 _ => None,
             })
-            .filter(|s| ["黑洞与吸积盘", "恒星", "远景天空", "前景", "背景"].contains(s))
+            .filter(|s| ["黑洞与吸积盘", "按键恒星", "恒星", "远景天空", "前景", "背景"].contains(s))
             .collect();
-        assert_eq!(headings, ["背景", "黑洞与吸积盘", "恒星"]);
+        assert_eq!(headings, ["背景", "黑洞与吸积盘", "按键恒星"]);
+        let labels = result
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for expected in [
+            "吸积盘亮度",
+            "整体不透明度",
+            "亮度",
+            "不透明度",
+            "色相",
+            "饱和度",
+            "颜色",
+        ] {
+            assert!(labels.contains(&expected), "{expected}: {labels:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_properties_keep_their_authored_subjects() {
+        let star = json!({"label":"恒星亮度"});
+        let tail = json!({"label":"拖尾亮度"});
+        let labels = Labels::Common {
+            title: "按键恒星",
+            controls: &[&star, &tail],
+        };
+        assert_eq!(labels.display(&star, "stars"), "恒星亮度");
+        assert_eq!(labels.display(&tail, "tails"), "拖尾亮度");
+        assert_eq!(Labels::Full.display(&star, "stars"), "恒星亮度");
+    }
+
+    #[test]
+    fn only_the_target_slider_lights_up_and_double_tap_restores_its_default() {
+        let schema = json!({"version":1,"groups":[{"id":"test","controls":[
+            {"id":"a","type":"slider","label":"First","default":60,"min":0,"max":100},
+            {"id":"b","type":"slider","label":"Second","default":25,"min":0,"max":100}
+        ]}]});
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.);
+        let mut values = Map::from_iter([("a".into(), json!(15)), ("b".into(), json!(70))]);
+        let mut frame = |events| {
+            let mut out = Outcome::default();
+            let mut accent = egui::Color32::TRANSPARENT;
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320., 320.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| {
+                            accent = crate::frost::accent(ui);
+                            out = show(ui, &schema, &mut values, &[]);
+                        })
+                        .inner
+                },
+            );
+            let active: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Circle(c) if c.fill == accent && c.radius == 6. => Some(c.center),
+                    _ => None,
+                })
+                .collect();
+            (out.rendered["a"], active, values.clone())
+        };
+        let (first, idle, initial) = frame(vec![]);
+        assert!(first.height() >= 22. && idle.is_empty());
+        let pos = first.center();
+        let (_, active, untouched) = frame(vec![egui::Event::PointerMoved(pos)]);
+        assert_eq!(active.len(), 1);
+        assert!(first.contains(active[0]));
+        assert_eq!(untouched, initial);
+        crate::click_at(&mut frame, pos);
+        assert_eq!(frame(vec![]).2["a"], 50);
+        crate::click_at(&mut frame, pos);
+        assert_eq!(frame(vec![]).2["a"], 60);
+        assert_eq!(values["b"], initial["b"]);
     }
 
     #[test]
@@ -938,7 +1043,7 @@ mod tests {
     }
     #[test]
     fn arbitrary_slider_changes_only_its_canonical_value_on_real_input() {
-        use egui::{Event, Modifiers, PointerButton};
+        use egui::Event;
         for (min, max, initial, step, expected) in [
             (0., 70., 17., 1., json!(70)),
             (0.4, 1.8, 1.2, 0.05, json!(1.8)),
@@ -960,20 +1065,16 @@ mod tests {
                         });
                     },
                 );
-                out.rendered["brand_new_parameter"]
+                (out.rendered["brand_new_parameter"], values.get("brand_new_parameter").cloned())
             };
-            let rect = frame(vec![]);
+            let rect = frame(vec![]).0;
             let pos = Pos2::new(rect.right() - 1., rect.center().y);
-            frame(vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
-            assert_eq!(values["brand_new_parameter"], expected);
+            crate::click_at(&mut frame, pos);
+            assert_eq!(frame(vec![]).1, Some(expected));
+            // Two fast taps at opposite ends are distinct edits, not a reset.
+            let left = Pos2::new(rect.left() + 1., rect.center().y);
+            crate::click_at(&mut frame, left);
+            assert_eq!(values["brand_new_parameter"].as_f64(), Some(min));
             assert_eq!(values["unrelated"], 44);
         }
     }

@@ -68,12 +68,13 @@ void Backdrop::configure(const Appearance& settings) {
 
 void Backdrop::draw(const A75Frame12& frame) {
   auto* commands = frame.commands;
+  // A transparent first frame still needs to retire the upload on the next fence.
+  texture_.prepare(commands);
   if (appearance_[7] == 0) {
     constexpr float transparent[4]{};
     commands->ClearRenderTargetView(frame.rtv, transparent, 0, nullptr);
     return;
   }
-  texture_.prepare(commands);
   if (appearance_[3] == 0 && !solid_ && appearance_[7] == 1 &&
       frame.width == opaqueWidth_ && frame.height == opaqueHeight_) {
     // Match the original fast path for opaque, ungraded art at native size.

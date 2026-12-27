@@ -1,6 +1,7 @@
 #pragma once
 #include "PackSettings.h"
 #include "PixelFluid.h"
+#include "ProceduralFluidUpload.h"
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -16,11 +17,10 @@ public:
  void clear();
  size_t count()const{return hits_.size();}
  size_t particleCount()const{return style_==0?fluid_.particleCount():0;}
- bool isFluid()const{return style_==0;}
 private:
- struct Pixel {FluidParticle body;float size,shade,opacity,lifeRand,fadeRand,tx,ty;};
+ using Pixel=detail::ProceduralPixel;
  struct Hit {double born;float x,y,seed;unsigned palette;std::vector<Pixel> pixels;double fluidBorn=0;};
- struct Instance {float center[4],shape[4],motion[4],color[4],data[4];};
+ using Instance=detail::ProceduralInstance;
  bool loadFilmShapes(const std::filesystem::path&,std::string&);
  bool resizeFilm(unsigned,unsigned,std::string&);
  std::array<std::vector<float>,6> filmShapes_;

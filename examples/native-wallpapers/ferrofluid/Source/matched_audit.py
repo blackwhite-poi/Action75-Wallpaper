@@ -1,5 +1,5 @@
 """Re-run the existing performance audit's isolated trial and timing/IPC sequence."""
-import argparse,json
+import argparse
 from pathlib import Path
 p=argparse.ArgumentParser()
 p.add_argument("project",type=Path)

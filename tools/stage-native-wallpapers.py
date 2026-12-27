@@ -41,6 +41,7 @@ def stage(sdk_output, destination):
             results[row["id"]] = (source, row)
 
     dumpbin = CHECK["find_dumpbin"]()
+    inspection_cache = {}
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".action75-native-", dir=destination.parent) as scratch:
         temporary = Path(scratch) / "library"
@@ -81,7 +82,7 @@ def stage(sdk_output, destination):
                     else:
                         shutil.copy2(CHECK["package_file"](baseline, name), path)
             CHECK["check_pack"](target, wallpaper_abi(settings, pack_id), dumpbin, declared=names,
-                                expected_id=pack_id, baseline=baseline)
+                                expected_id=pack_id, baseline=baseline, inspection_cache=inspection_cache)
         temporary.rename(destination)
     return destination
 

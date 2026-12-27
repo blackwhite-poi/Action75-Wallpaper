@@ -18,7 +18,8 @@ class PerfStats {
  std::string adapterName_;
  std::vector<double> gpu_,cpu_,interval_;
  unsigned generation_=0,next_=0,active_=999,skipped_=0,disjoint_=0;
- Clock::time_point previous_{};
+ Clock::time_point previous_{}, lastSubmission_{};
+ std::vector<double> submissionIntervals_;
  bool initialized_=false;
  static nlohmann::json summary(std::vector<double> values){
   if(values.empty())return {{"count",0},{"mean",nullptr},{"p50",nullptr},{"p95",nullptr},{"max",nullptr}};
@@ -48,7 +49,20 @@ public:
   if(SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))&&SUCCEEDED(dxgi->GetAdapter(&adapter))){DXGI_ADAPTER_DESC desc{};adapter->GetDesc(&desc);for(wchar_t ch:desc.Description){if(!ch)break;adapterName_.push_back(ch<128?static_cast<char>(ch):'?');}adapter.As(&adapter_);}
   initialized_=true;return true;
  }
- void reset(){++generation_;gpu_.clear();cpu_.clear();interval_.clear();skipped_=disjoint_=0;previous_={};}
+ void reset(){
+  ++generation_;
+  gpu_.clear();cpu_.clear();interval_.clear();submissionIntervals_.clear();
+  skipped_=disjoint_=0;
+  previous_=lastSubmission_={};
+ }
+ // begin() may run several times for one asynchronous frame. Keep those
+ // legacy attempt samples separate from the cadence of accepted output.
+ void submitted(){
+  const auto now=Clock::now();
+  if(lastSubmission_!=Clock::time_point{} && submissionIntervals_.size()<50000)
+   submissionIntervals_.push_back(std::chrono::duration<double,std::milli>(now-lastSubmission_).count());
+  lastSubmission_=now;
+ }
  void begin(ID3D11DeviceContext* c){
   if(!initialized_)return;
   if(c)collect(c);
@@ -68,7 +82,9 @@ public:
   if(c)collect(c);
   nlohmann::json local=nullptr,shared=nullptr;
   if(adapter_){DXGI_QUERY_VIDEO_MEMORY_INFO info{};if(SUCCEEDED(adapter_->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))local=info.CurrentUsage/1048576.;if(SUCCEEDED(adapter_->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,&info)))shared=info.CurrentUsage/1048576.;}
-  return {{"adapter",adapterName_},{"gpuQueries",c!=nullptr},{"gpuMs",summary(gpu_)},{"cpuSubmitMs",summary(cpu_)},{"frameIntervalMs",summary(interval_)},{"gpuSkipped",skipped_},{"gpuDisjoint",disjoint_},{"gpuLocalMB",local},{"gpuNonLocalMB",shared},{"logicalProcessors",GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)}};
+  return {{"adapter",adapterName_},{"gpuQueries",c!=nullptr},{"gpuMs",summary(gpu_)},{"cpuSubmitMs",summary(cpu_)},
+          {"frameIntervalMs",summary(interval_)},{"submittedIntervalMs",summary(submissionIntervals_)},
+          {"gpuSkipped",skipped_},{"gpuDisjoint",disjoint_},{"gpuLocalMB",local},{"gpuNonLocalMB",shared},{"logicalProcessors",GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)}};
  }
 };
 }

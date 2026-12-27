@@ -1,6 +1,6 @@
 //! Borrow the controls for one frame. Page, search and scroll state are scoped
 //! to the active pack. Editing one control never rewrites its neighbours.
-use super::{Outcome, control_visible, show_controls, variant_playback};
+use super::{Labels, Outcome, control_visible, show_controls, variant_playback};
 use crate::ui_chrome::{self, Icon};
 use eframe::egui::{self, RichText};
 use serde_json::{Map, Value};
@@ -175,6 +175,9 @@ impl<'a> Layout<'a> {
                 .copied()
                 .or(name(group, "entity"))
                 .unwrap_or(label);
+            // Prefer the explicit key-triggered subject when the entity is
+            // just its shorter form. Grouping still uses the declared key.
+            let title = if label.strip_prefix("按键") == Some(title) { label } else { title };
             // Keep the original entity and section keys for grouping and UI state.
             let label_en = name(group, "labelEn");
             let entity_en = name(group, "entityEn").or_else(|| (title == label).then_some(label_en).flatten());
@@ -245,11 +248,7 @@ impl<'a> Layout<'a> {
         let id = ui.make_persistent_id("inspector-tabs");
         let mut state = ui.data(|d| d.get_temp::<View>(id)).unwrap_or_default();
         let before = state.clone();
-        let available = |page: Page| {
-            self.pages[page as usize]
-                .iter()
-                .any(|s| s.visible(values, ""))
-        };
+        let available = |page: Page| self.pages[page as usize].iter().any(|s| s.visible(values, ""));
         if !available(state.page) {
             state.page = [Page::Common, Page::Details, Page::Background]
                 .into_iter()
@@ -261,72 +260,74 @@ impl<'a> Layout<'a> {
             return;
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            if let Some(input) = &mut state.search {
-                let width = (ui.available_width() - 30.).max(60.);
-                let r = ui.add(
-                    egui::TextEdit::singleline(input)
-                        .layouter(&mut action75_manager::i18n::editable)
-                        .id_salt("parameter-query")
-                        .hint_text("搜索所有参数")
-                        .desired_width(width)
-                        .char_limit(64),
-                );
-                if ui
-                    .data_mut(|d| d.remove_temp::<bool>(id.with("focus")))
-                    .is_some()
-                {
-                    r.request_focus();
-                }
-                if ui_chrome::icon_button(ui, Icon::CloseWindow, "退出搜索", 24.).clicked()
-                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    state.search = None;
-                }
-            } else {
-                let width = ((ui.available_width() - 28.) / count as f32 - 3.).clamp(34., 74.);
-                for (page, label) in TABS {
-                    if !available(page) {
-                        continue;
+            crate::frost::controls::segmented(ui, id.with("sliding-glass"), |ui| {
+                if let Some(input) = &mut state.search {
+                    let width = (ui.available_width() - 30.).max(60.);
+                    let field = id.with("parameter-query");
+                    if ui.data_mut(|d| d.remove_temp::<bool>(id.with("focus"))).is_some() {
+                        ui.memory_mut(|m| m.request_focus(field));
                     }
-                    let active = state.page == page;
-                    let text = if action75_manager::i18n::english() {
-                        let short = match page {
-                            Page::Common => "Main",
-                            Page::Background if width < 64. => "Base",
-                            Page::Background => "Backdrop",
-                            Page::Details => "Details",
-                        };
-                        RichText::new(short).size(if width < 60. { 11. } else { 13. })
-                    } else {
-                        RichText::new(label).size(14.)
-                    };
-                    let r = ui.add_sized(
-                        [width, 29.],
-                        egui::Button::new(if active { text.strong() } else { text.weak() })
-                            .frame(false),
+                    ui_chrome::input::single(
+                        ui, field,
+                        egui::TextEdit::singleline(input)
+                            .layouter(&mut action75_manager::i18n::editable)
+                            .margin(egui::Margin::symmetric(8, 0))
+                            .frame(false)
+                            .min_size(egui::vec2(width, 30.))
+                            .desired_width(width - 16.)
+                            .char_limit(64),
+                        "搜索所有参数",
                     );
-                    if active {
-                        ui.painter().hline(
-                            r.rect.x_range().shrink(4.),
-                            r.rect.bottom(),
-                            egui::Stroke::new(2_f32, ui.visuals().text_color()),
-                        );
-                    }
-                    if r.clicked() {
-                        state.page = page;
-                    }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui_chrome::icon_button(ui, Icon::Search, "搜索所有参数", 24.).clicked()
+                    if ui_chrome::icon_button(ui, Icon::CloseWindow, "退出搜索", 24.).clicked()
+                        || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                     {
-                        state.search = Some(String::new());
-                        ui.data_mut(|d| d.insert_temp(id.with("focus"), true));
+                        state.search = None;
                     }
-                });
-            }
+                    None
+                } else {
+                    let width = ((ui.available_width() - 27.) / count as f32 - 1.).clamp(34., 86.);
+                    ui.spacing_mut().button_padding = egui::vec2(1., 3.);
+                    let accent = crate::frost::accent(ui);
+                    let mut target = None;
+                    for (page, label) in TABS {
+                        if !available(page) {
+                            continue;
+                        }
+                        let active = state.page == page;
+                        let text = if action75_manager::i18n::english() {
+                            let short = match page {
+                                Page::Common => "Main",
+                                Page::Background if width < 64. => "Base",
+                                Page::Background => "Backdrop",
+                                Page::Details => "Details",
+                            };
+                            RichText::new(short).size(if width < 60. { 11. } else { 13. })
+                        } else {
+                            RichText::new(label).size(if width < 45. { 13. } else { 14. })
+                        };
+                        let key = id.with(("tab", page));
+                        let fade = crate::ui_style::animate(ui.ctx(), key, active, 0.18);
+                        let ink = crate::ui_style::mix(ui.visuals().weak_text_color(), accent, fade);
+                        let r = ui.add_sized([width, 30.], egui::Button::new(text.color(ink)).frame(false))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if r.clicked() {
+                            state.page = page;
+                        }
+                        if state.page == page {
+                            target = Some((page as usize, r.rect));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui_chrome::icon_button(ui, Icon::Search, "搜索所有参数", 24.).clicked() {
+                            state.search = Some(String::new());
+                            ui.data_mut(|d| d.insert_temp(id.with("focus"), true));
+                        }
+                    });
+                    target
+                }
+            });
         });
-        ui.add_space(7.);
+        ui.add_space(11.);
         self.reset_scroll = before != state;
         if self.reset_scroll {
             ui.data_mut(|d| d.insert_temp(id, state.clone()));
@@ -370,9 +371,15 @@ impl<'a> Layout<'a> {
                     continue;
                 }
                 if !first {
-                    ui.add_space(3.);
-                    ui.separator();
-                    ui.add_space(3.);
+                    ui.add_space(5.);
+                    let (line, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.), egui::Sense::hover(),
+                    );
+                    ui.painter().hline(
+                        line.x_range(), line.center().y,
+                        egui::Stroke::new(1_f32, ui.visuals().text_color().gamma_multiply(0.12)),
+                    );
+                    ui.add_space(12.);
                 }
                 let open = first;
                 first = false;
@@ -384,21 +391,21 @@ impl<'a> Layout<'a> {
                 }
                 let mut draw = |ui: &mut egui::Ui| {
                     let controls = s.controls.iter().copied().filter(|c| s.matches(c, &query));
-                    show_controls(
-                        ui,
-                        controls,
-                        values,
-                        palettes,
-                        out,
-                        s.key.is_empty() && page == Page::Background,
-                    );
+                    let labels = match page {
+                        Page::Background if s.key.is_empty() => Labels::Background,
+                        Page::Common if self.view.search.is_none() && !s.key.is_empty() && s.title != "背景" => {
+                            Labels::Common { title: s.title, controls: &s.controls }
+                        }
+                        _ => Labels::Full,
+                    };
+                    show_controls(ui, controls, values, palettes, out, labels);
                 };
                 let title = if action75_manager::i18n::english() {
                     s.title_en.unwrap_or(s.title)
                 } else {
                     s.title
                 };
-                let heading = RichText::new(title).size(15.).strong();
+                let heading = RichText::new(title).size(16.).strong();
                 if long && self.view.search.is_none() && !s.key.is_empty() && !all {
                     egui::CollapsingHeader::new(heading)
                         .id_salt(("section", page, s.key, s.title))
@@ -407,7 +414,7 @@ impl<'a> Layout<'a> {
                 } else {
                     if (!s.key.is_empty() && s.title != "背景") || self.view.search.is_some() {
                         ui.label(heading);
-                        ui.add_space(1.);
+                        ui.add_space(6.);
                     }
                     draw(ui);
                 }

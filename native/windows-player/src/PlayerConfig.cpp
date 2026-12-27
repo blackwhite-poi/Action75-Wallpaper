@@ -5,6 +5,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <unordered_set>
+#include <utility>
 #include <nlohmann/json.hpp>
 
 namespace action75 {
@@ -34,24 +35,26 @@ double coordinate(const nlohmann::json& object, const char* name, double maximum
     return value;
 }
 
-void applyCalibration(PlayerConfig& config, const nlohmann::json& calibration) {
+} // namespace
+
+void PlayerConfig::applyCalibration(const nlohmann::json& calibration) {
     if (!calibration.is_object() || !calibration.contains("version") ||
         calibration["version"] != 1 || !calibration.contains("points") ||
         !calibration["points"].is_object())
         throw std::runtime_error("Invalid calibration format");
     for (auto it = calibration["points"].begin(); it != calibration["points"].end(); ++it) {
-        auto key = std::find_if(config.keys.begin(), config.keys.end(),
+        auto key = std::find_if(keys_.begin(), keys_.end(),
                                 [&](const KeyMapping& k) { return k.code == it.key(); });
-        if (key == config.keys.end() || !it.value().is_object())
+        if (key == keys_.end() || !it.value().is_object())
             throw std::runtime_error("Unknown key in calibration");
         key->x = static_cast<float>(coordinate(it.value(), "x", 1));
         key->y = static_cast<float>(coordinate(it.value(), "y", 1));
     }
     if (calibration.contains("revision") && calibration["revision"].is_string())
-        config.revision = calibration["revision"].get<std::string>();
+        revision = calibration["revision"].get<std::string>();
 }
 
-PlayerConfig loadConfig(const std::filesystem::path& root, bool recoverUserCalibration) {
+PlayerConfig PlayerConfig::loadConfig(const std::filesystem::path& root, bool recoverUserCalibration) {
     auto base = PlayerConfig::fromDocuments(
         readDocument(root / "existing-resources" / "finalmouse" / "action75-ue-keymap.json"),
         nullptr);
@@ -60,7 +63,7 @@ PlayerConfig loadConfig(const std::filesystem::path& root, bool recoverUserCalib
     try {
         if (std::filesystem::exists(user)) {
             auto candidate = base;
-            applyCalibration(candidate, readDocument(user));
+            candidate.applyCalibration(readDocument(user));
             return candidate;
         }
     } catch (const std::exception& exception) {
@@ -69,14 +72,12 @@ PlayerConfig loadConfig(const std::filesystem::path& root, bool recoverUserCalib
     }
 
     const auto preset = root / "assets" / "defaults" / "fm-calibration.json";
-    if (std::filesystem::exists(preset)) applyCalibration(base, readDocument(preset));
+    if (std::filesystem::exists(preset)) base.applyCalibration(readDocument(preset));
     // A revision identifies an accepted user calibration in the reload handshake.
     base.revision.clear();
     base.calibrationError = std::move(calibrationError);
     return base;
 }
-
-} // namespace
 
 PlayerConfig PlayerConfig::load(const std::filesystem::path& projectRoot) {
     return loadConfig(projectRoot, true);
@@ -92,7 +93,6 @@ PlayerConfig PlayerConfig::fromDocuments(const nlohmann::json& defaults,
 
     PlayerConfig result;
     std::unordered_set<std::string> codes;
-    std::unordered_set<std::uint16_t> usages;
     for (const auto& key : defaults["keys"]) {
         if (!key.is_object() || !key.contains("code") || !key["code"].is_string() ||
             !key.contains("usage") || !key["usage"].is_number_integer())
@@ -100,15 +100,29 @@ PlayerConfig PlayerConfig::fromDocuments(const nlohmann::json& defaults,
         const auto code = key["code"].get<std::string>();
         const auto usage = key["usage"].get<std::int64_t>();
         if (!validCode(code) || usage < 1 || usage > 255 || !codes.insert(code).second ||
-            !usages.insert(static_cast<std::uint16_t>(usage)).second)
+            result.usageIndex_[usage] != 0)
             throw std::runtime_error("Invalid or duplicate key code / USB usage");
-        result.keys.push_back({code, static_cast<std::uint16_t>(usage),
+        result.addKey({code, static_cast<std::uint16_t>(usage),
                                static_cast<float>(coordinate(key, "x", 1920) / 1920),
                                static_cast<float>(coordinate(key, "y", 555) / 555)});
     }
 
-    if (!calibration.is_null()) applyCalibration(result, calibration);
+    if (!calibration.is_null()) result.applyCalibration(calibration);
     return result;
+}
+
+void PlayerConfig::addKey(KeyMapping key) {
+    const auto usage = key.usage;
+    keys_.push_back(std::move(key));
+    usageIndex_[usage] = static_cast<std::uint8_t>(keys_.size());
+}
+
+PlayerConfig PlayerConfig::captureMapping(std::string deviceGroup) {
+    PlayerConfig config;
+    config.deviceGroup = std::move(deviceGroup);
+    for (std::uint16_t usage = 4; usage <= 0xe7; ++usage)
+        config.addKey({usage == 0xe4 ? "ControlRight" : usage == 0xe6 ? "AltRight" : "", usage, 0, 0});
+    return config;
 }
 
 bool PlayerConfig::tryReload(const std::filesystem::path& projectRoot, std::string& error) noexcept {
@@ -130,15 +144,15 @@ bool PlayerConfig::tryReload(const std::filesystem::path& projectRoot, std::stri
 }
 
 const KeyMapping* PlayerConfig::findCode(std::string_view code) const noexcept {
-    const auto it = std::find_if(keys.begin(), keys.end(),
+    const auto it = std::find_if(keys_.begin(), keys_.end(),
                                  [&](const KeyMapping& key) { return key.code == code; });
-    return it == keys.end() ? nullptr : &*it;
+    return it == keys_.end() ? nullptr : &*it;
 }
 
 const KeyMapping* PlayerConfig::findUsage(std::uint16_t usage) const noexcept {
-    const auto it = std::find_if(keys.begin(), keys.end(),
-                                 [&](const KeyMapping& key) { return key.usage == usage; });
-    return it == keys.end() ? nullptr : &*it;
+    if (usage >= usageIndex_.size()) return nullptr;
+    const auto index = usageIndex_[usage];
+    return index && index <= keys_.size() ? &keys_[index - 1] : nullptr;
 }
 
 std::optional<KeyMapping> PlayerConfig::fnKey() const {

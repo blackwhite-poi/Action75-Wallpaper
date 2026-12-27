@@ -12,7 +12,7 @@ struct CompositedFrame {
   unsigned width() const { return front.width(); }
   unsigned height() const { return front.height(); }
   bool readFrame(const FrameReader &read, std::string &error) {
-    if (!back || back->width()!=width() || back->height()!=height() || !back->background())
+    if (!back || back->width()!=width() || back->height()!=height() || !back->hasRenderTarget())
       return front.readFrame(read,error);
     const unsigned stride=width()*4;
     std::vector<BYTE> rgba(size_t(stride)*height());

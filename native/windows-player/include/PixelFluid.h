@@ -22,7 +22,7 @@ private:
   float h,spacing,massFractionA,densityWeightA,densityWeightB;
   float q=0,nx=0,ny=0,distance=0;
  };
- std::vector<unsigned> offsets_,cursor_,order_;
+ std::vector<unsigned> offsets_,cursor_,order_,buckets_;
  std::vector<Pair> pairs_;
  size_t particleCount_=0;unsigned serial_=0;
 };

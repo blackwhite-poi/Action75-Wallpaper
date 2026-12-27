@@ -87,12 +87,16 @@ float4 ps(V i):SV_TARGET {
  color*=mask;
 #ifdef GRADE_BACKGROUND
  float3 full=overSolidBackground(1-exp(-color));
+#ifdef A75_OPAQUE_OUTPUT
+ return float4(full,1);
+#else
  float f=backgroundRows[2].w,b=solidBackground.a;
  if(f==1 && b==1) return float4(full,1);
  float3 backdrop=overSolidBackground(1-exp(-base*mask));
  float3 light=1-exp(-max(0,color-base*mask));
  return float4(full*(f*b)+backdrop*(b*(1-f))+light*(f*(1-b)),
                b+f*(1-b)*max(light.r,max(light.g,light.b)));
+#endif
 #else
  return float4(1-exp(-color),1);
 #endif

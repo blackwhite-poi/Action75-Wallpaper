@@ -10,13 +10,15 @@ import tempfile
 import time
 import uuid
 
+from execution_choices import choose_fixture_mode
+
 
 def check(condition, detail):
     if not condition:
         raise AssertionError(detail)
 
 
-def exercise(binary, source, root, dx12, hardware):
+def exercise(binary, source, root, dx12, hardware, identity_fixture=None):
     pack = "tidal-signal" if dx12 else "afterimage"
     control, value = ("radiance", 0.5) if dx12 else ("brightness", 73)
     state = root / "state"
@@ -35,6 +37,15 @@ def exercise(binary, source, root, dx12, hardware):
     shutil.copytree(source / "tools/fixtures/builtins-abi1/afterimage", root / "wallpapers-native/afterimage")
     if dx12:
         shutil.copytree(source / "examples/native-wallpapers/tidal-signal/pack", root / "wallpapers-native" / pack)
+    if identity_fixture:
+        candidate = root / "wallpapers-native/identity-probe"
+        candidate.mkdir()
+        (candidate / "manifest.json").write_text(json.dumps(dict(
+            version=1, id="identity-probe", name="Identity Probe", kind="native",
+            abi=2, renderer="d3d12", entry="wallpaper.dll", settings="settings.json")), encoding="utf-8")
+        (candidate / "settings.json").write_text(json.dumps(dict(version=1, groups=[])), encoding="utf-8")
+        (candidate / "slow-init").touch()
+        shutil.copyfile(identity_fixture, candidate / "wallpaper.dll")
     name = "Action75ReconnectTest-" + uuid.uuid4().hex
     pipe = Path(r"\\.\pipe") / name
     args = [binary, "--headless-test", "--pipe", name, "--root", root, "--state-dir", state]
@@ -80,24 +91,71 @@ def exercise(binary, source, root, dx12, hardware):
             armed = call()
             check(armed["headless"] and not armed["rawInputRegistered"] and not armed["exitShortcutRegistered"], armed)
             topology("keyboard-port-A")
+            # These are explicit known ABI fixtures, not shipped authority.
+            choose_fixture_mode(call, "afterimage")
+            if dx12:
+                choose_fixture_mode(call, pack)
+            if identity_fixture:
+                choose_fixture_mode(call, "identity-probe")
             if dx12:
                 legacy = call("selectPack", id="afterimage")
                 check(legacy["renderer"] == "D3D11/NativePlugin", legacy)
             selected = call("selectPack", id=pack)
             check(selected["headlessHardware"] == hardware, selected)
             if dx12:
-                samples = call("perfReset")["performance"]
+                reset = call("perfReset")
+                samples = reset["performance"]
                 check(not samples["gpuQueries"] and not samples["cpuSubmitMs"]["count"], samples)
+                check(samples["submittedIntervalMs"]["count"] == 0, samples)
+                before = reset["status"]["framesRendered"]
                 call("testTrigger", code="Space")
-                until(lambda s: s["framesRendered"] > selected["framesRendered"] + 1)
-                samples = call("perfRead")["performance"]
+                until(lambda s: s["framesRendered"] > before + 1)
+                measured = call("perfRead")
+                samples = measured["performance"]
                 check(samples["cpuSubmitMs"]["count"] and not samples["gpuMs"]["count"], samples)
+                frames = measured["status"]["framesRendered"] - before
+                check(samples["submittedIntervalMs"]["count"] == frames - 1, measured)
             if hardware:
                 check(selected["gpuAdapter"] and "Microsoft Basic Render Driver" not in selected["gpuAdapter"], selected)
             renderer = "D3D12/NativePlugin" if dx12 else "D3D11/NativePlugin"
             check(selected["renderer"] == renderer, selected)
             worker = selected["nativeWorkerPid"]
             check(selected["monitorConnected"] and worker, selected)
+            if identity_fixture:
+                ticket = call("beginWallpaperSelection", id="identity-probe", clientRequestId=uuid.uuid4().hex)
+                check(ticket["state"] == "loading", ticket)
+                check(call("wallpaperSelection", requestId=ticket["requestId"])["state"] == "loading",
+                      "Slow fixture must still be preparing")
+                same = topology("keyboard-port-A")
+                check(same["outputReady"] and same["nativeWorkerPid"] == worker, same)
+                check(call("wallpaperSelection", requestId=ticket["requestId"])["state"] == "loading",
+                      "Unchanged physical output must not revoke the candidate")
+                # A notification can represent unplug + replug on the very same port.
+                notified = topology("keyboard-port-A", topologyChanged=True)
+                check(notified["monitorGeneration"] > same["monitorGeneration"], notified)
+                receipt = call("wallpaperSelection", requestId=ticket["requestId"])
+                check(receipt["state"] == "cancelled", receipt)
+                ticket = call("beginWallpaperSelection", id="identity-probe",
+                              clientRequestId=uuid.uuid4().hex, replacePending=True)
+                check(ticket["state"] == "loading", ticket)
+                moved = topology("keyboard-port-A", targetPath="keyboard-port-B")
+                check(moved["monitorConnected"] and moved["nativeWorkerPid"] == worker, moved)
+                receipt = call("wallpaperSelection", requestId=ticket["requestId"])
+                check(receipt["state"] == "cancelled", f"Old output candidate was not revoked: {receipt}")
+                # Same serial on another port is a valid reconnect, but a primary
+                # or a physically different screen occupying that GDI name is not.
+                for fields in (dict(targetPath="keyboard-port-B", primary=True),
+                               dict(targetPath="keyboard-port-B", targetSerial="other-screen")):
+                    rejected = topology("keyboard-port-A", key=True, **fields)
+                    check(not rejected["monitorConnected"] and not rejected["outputReady"]
+                          and rejected["keyHandle"] < 0, rejected)
+                connected = topology("keyboard-port-A", targetPath="keyboard-port-B", key=True)
+                check(connected["outputReady"] and connected["nativeWorkerPid"] == worker
+                      and connected["keyHandle"] > 0, connected)
+                print("Same-GDI replacement revoked candidate; primary/foreign display refused; serial reconnect retained worker", flush=True)
+                call("stop")
+                player.wait(5)
+                return
             original = call("getPackSettings", id=pack)
             patch = dict(id=pack, values={control: value}, expectedRevision=original["revision"])
             preview = call("previewPackSettings", **patch)
@@ -122,10 +180,9 @@ def exercise(binary, source, root, dx12, hardware):
             output = f"{selected['renderer']} ({selected['gpuAdapter']})"
             print(f"{output}: automatic 1600x600 output and first key recovered in {retry_ms} ms", flush=True)
             restored = topology("keyboard-port-A")
-            if dx12:
-                check(restored["restoringWallpaper"] and not restored["outputReady"], restored)
-                restored = until(lambda s: s["outputReady"] and not s["restoringWallpaper"])
-                check(restored["outputWidth"] == 1920 and restored["outputHeight"] == 720, restored)
+            check(restored["restoringWallpaper"] and not restored["outputReady"], restored)
+            restored = until(lambda s: s["outputReady"] and not s["restoringWallpaper"])
+            check(restored["outputWidth"] == 1920 and restored["outputHeight"] == 720, restored)
             check(restored["outputReady"], restored)
             worker = restored["nativeWorkerPid"]
 
@@ -185,4 +242,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="action75-reconnect-") as temporary:
         options = sys.argv[3:]
         exercise(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(temporary),
-                 "--dx12" in options, "--hardware" in options)
+                 "--dx12" in options, "--hardware" in options,
+                 Path(options[options.index("--identity-fixture") + 1]).resolve()
+                 if "--identity-fixture" in options else None)

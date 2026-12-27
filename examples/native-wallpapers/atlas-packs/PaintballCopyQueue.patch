@@ -101,14 +101,31 @@
  void GraphicsDX12::WaitFinish()
 --- a/src/3rdParty/LLGI/src/DX12/LLGI.TextureDX12.h
 +++ b/src/3rdParty/LLGI/src/DX12/LLGI.TextureDX12.h
-@@ -33,6 +33,7 @@
+@@ -33,6 +33,8 @@
  	int32_t cpu_memory_size_;
  	TextureParameter parameter_;
  
++	bool uploadComplete_ = false;
 +	ID3D12CommandQueue* GetDirectQueue() const;
  	void CreateUploadReadbackBuffer();
  
  	void GenerateMipmapsOnLoad();
+@@ -51,6 +53,15 @@
+     bool Initialize(ID3D12Resource* textureResource);
+     // Import a host resource with an explicit typed view and tracked initial state.
+     bool Initialize(ID3D12Resource* textureResource, DXGI_FORMAT viewFormat, D3D12_RESOURCE_STATES initialState);
++
++	// Only for immutable asset images after the synchronous upload fence.
++	void ReleaseImmutableUpload()
++	{
++		if (!uploadComplete_)
++			return;
++		SafeRelease(buffer_for_upload_);
++		std::vector<uint8_t>().swap(locked_buffer_);
++	}
+
+     void* Lock() override;
+
 --- a/src/3rdParty/LLGI/src/DX12/LLGI.TextureDX12.cpp
 +++ b/src/3rdParty/LLGI/src/DX12/LLGI.TextureDX12.cpp
 @@ -35,7 +35,8 @@
@@ -156,10 +173,28 @@
  	}
  
  	if (texture_ == nullptr)
-@@ -253,6 +260,10 @@
+@@ -233,16 +240,6 @@
+                                               1);
+     assert(buffer_for_upload_ != nullptr);
+
+-	buffer_for_readback_ = CreateResourceBuffer(device_,
+-												D3D12_HEAP_TYPE_READBACK,
+-												DXGI_FORMAT_UNKNOWN,
+-												D3D12_RESOURCE_DIMENSION_BUFFER,
+-												D3D12_RESOURCE_STATE_COPY_DEST,
+-												D3D12_RESOURCE_FLAG_NONE,
+-												{static_cast<int32_t>(uploadBufferSize_), 1, 1},
+-												1);
+-	assert(buffer_for_readback_ != nullptr);
+-
+     locked_buffer_.resize(cpu_memory_size_);
+ }
+
+@@ -253,6 +250,11 @@
  
  void TextureDX12::Unlock()
  {
++	uploadComplete_ = false;
 +	auto* copyQueue = graphics_ && state_ == D3D12_RESOURCE_STATE_COMMON
 +		? graphics_->GetTextureUploadQueue() : nullptr;
 +	auto* queue = copyQueue ? copyQueue : GetDirectQueue();
@@ -167,7 +202,7 @@
  	uint8_t* ptr = nullptr;
  	buffer_for_upload_->Map(0, nullptr, (void**)&ptr);
  
-@@ -308,14 +319,14 @@
+@@ -308,14 +310,14 @@
  		goto FAILED_EXIT;
  	}
  
@@ -184,7 +219,7 @@
  	if (FAILED(hr))
  	{
  		SHOW_DX12_ERROR(hr, device_);
-@@ -329,7 +340,8 @@
+@@ -329,7 +331,8 @@
  		goto FAILED_EXIT;
  	}
  
@@ -194,7 +229,7 @@
  
  	for (UINT subresource = 0; subresource < static_cast<UINT>(footprints_.size()); subresource++)
  	{
-@@ -344,14 +356,15 @@
+@@ -344,14 +347,17 @@
  		commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
  	}
  
@@ -210,19 +245,34 @@
  	// TODO optimize it
 -	hr = commandQueue_->Signal(fence, 1);
 +	hr = queue->Signal(fence, 1);
- 	fence->SetEventOnCompletion(1, event);
- 	WaitForSingleObject(event, INFINITE);
+-	fence->SetEventOnCompletion(1, event);
+-	WaitForSingleObject(event, INFINITE);
++	uploadComplete_ = SUCCEEDED(hr) &&
++		SUCCEEDED(fence->SetEventOnCompletion(1, event)) &&
++		WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 &&
++		fence->GetCompletedValue() == 1;
  
-@@ -404,7 +417,7 @@
+@@ -404,7 +410,18 @@
  
  bool TextureDX12::GetData(std::vector<uint8_t>& data)
  {
 -
++	// Sample-only inputs never request CPU readback. Keep it lazy.
++	if (!buffer_for_readback_)
++	{
++		if (!uploadBufferSize_)
++			return false;
++		buffer_for_readback_ = CreateResourceBuffer(device_, D3D12_HEAP_TYPE_READBACK, DXGI_FORMAT_UNKNOWN,
++			D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE,
++			{static_cast<int32_t>(uploadBufferSize_), 1, 1}, 1);
++		if (!buffer_for_readback_)
++			return false;
++	}
 +	auto* queue = GetDirectQueue();
  	ID3D12CommandAllocator* commandAllocator = nullptr;
  	ID3D12GraphicsCommandList* commandList = nullptr;
  	ID3D12Fence* fence = nullptr;
-@@ -460,10 +473,10 @@
+@@ -460,10 +477,10 @@
  
  	commandList->Close();
  	commandLists[0] = commandList;

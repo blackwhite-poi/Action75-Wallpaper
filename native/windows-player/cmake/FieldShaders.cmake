@@ -17,8 +17,9 @@ function(compile_field_stage source entry symbol)
     set(header "${field_shader_dir}/${symbol}.h")
     add_custom_command(OUTPUT "${header}"
         COMMAND "${ACTION75_FIELD_FXC}" /nologo /O3 /T ${profile} /E ${entry}
-            ${ARGN} /Vn ${symbol} /Fh "${header}" "${field_native}/materials/${source}.hlsl"
-        DEPENDS "${field_native}/materials/${source}.hlsl" "${field_native}/materials/ProceduralBackground.hlsli" "${field_native}/materials/LayerColor.hlsli" VERBATIM)
+            ${ARGN} /Vn ${symbol} /Fh "${header}" "${field_sources}/${source}.hlsl"
+        DEPENDS "${field_sources}/${source}.hlsl" "${field_sources}/ProceduralBackground.hlsli"
+                "${field_sources}/LayerColor.hlsli" VERBATIM)
     set(field_outputs ${field_outputs} "${header}" PARENT_SCOPE)
 endfunction()
 
@@ -52,7 +53,7 @@ ${field_table}};
 ")
 compile_field_stage(Keycap vs Keycap_vs)
 compile_field_stage(Keycap ps Keycap_ps)
-compile_field_stage(Keycap ps Keycap_graded /D GRADE_BACKGROUND=1)
+compile_field_stage(Keycap ps Keycap_graded /D GRADE_BACKGROUND=1 /D A75_OPAQUE_OUTPUT=1)
 file(GENERATE OUTPUT "${field_shader_dir}/KeycapShaders.h" CONTENT
     "#pragma once\n#include \"Keycap_vs.h\"\n#include \"Keycap_ps.h\"\n#include \"Keycap_graded.h\"\n")
 add_custom_target(action75_field_shaders DEPENDS ${field_outputs})

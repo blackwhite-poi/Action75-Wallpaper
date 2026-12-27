@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,8 +34,12 @@ public:
 
     // Returns a positive reusable effect ID, or -1 on failure. Relative texture
     // and material paths remain relative to this file's parent directory.
+    // A compiled data scene can require each existing validated dependency
+    // to be one of its own pinned files, without changing import formats.
+    using AssetCheck = std::function<void(const std::filesystem::path&)>;
     int LoadEffect(const std::filesystem::path& path, bool runtimeControls = false,
-                   std::size_t paletteIndex = 0, const std::filesystem::path& package = {});
+                   std::size_t paletteIndex = 0, const std::filesystem::path& package = {},
+                   const AssetCheck& assetCheck = {});
     // Stops only this effect's instances, removes its cached resources and path,
     // and preserves all other loaded IDs. Useful for transactional pack swaps.
     bool UnloadEffect(int effectId);
@@ -44,15 +49,10 @@ public:
     // many key positions without reloading its textures or allocating a renderer.
     int PlayAt(int effectId, float pixelX, float pixelY,
                float effectUnitsToPixels = 1.0f);
-    void Stop(int instanceHandle);
     // Recycle only the oldest live burst, retaining all other paint marks.
     bool StopOldest();
     void StopAll();
-    void SetDynamicInput(int instanceHandle, unsigned index, float value);
     void SetDynamicInputs(const std::array<std::optional<float>, 4>& inputs);
-    std::array<float, 4> GetDynamicInputs(int instanceHandle) const;
-    void SetColor(int instanceHandle, std::uint8_t red, std::uint8_t green,
-                  std::uint8_t blue, std::uint8_t alpha = 255);
     // Controlled Paintball materials use independent brightness and pigment
     // concentration uniforms. Neither changes their erosion or opacity masks.
     // Other effects retain byte-color tint/opacity and scale compatibility.

@@ -15,12 +15,11 @@ namespace {
 constexpr std::uint16_t LeftAltUsage = 226;
 // Left/right Ctrl, Alt and Win are tracked separately for device matching.
 constexpr std::array<std::uint16_t, 6> ShortcutModifiers{224, 228, 226, 230, 227, 231};
-constexpr std::uintptr_t ShortcutSource = 0; // Raw Input device handles are nonzero.
+constexpr auto ShortcutSource = KeyboardState::ShortcutSource;
 constexpr UINT ShortcutMessage = WM_APP + 0x75;
 constexpr UINT_PTR AltReleaseTimer = 0xA75;
 constexpr DWORD AltReleasePollMs = 16;
 constexpr LONG ShortcutMatchMs = 50;
-constexpr LONG DuplicateEdgeMs = 16;
 constexpr char Action75Group[] = "VID_1CA6&PID_1A0B";
 
 std::optional<size_t> shortcutModifier(std::uint16_t usage) {
@@ -32,42 +31,6 @@ std::optional<size_t> shortcutModifier(std::uint16_t usage) {
 bool closeInputTimes(DWORD a, DWORD b, LONG tolerance = ShortcutMatchMs) {
     const auto delta = static_cast<LONG>(a - b);
     return delta >= -tolerance && delta <= tolerance;
-}
-
-struct ScanEntry { std::uint16_t scan; const char* code; std::uint16_t usage; };
-constexpr ScanEntry normal[] = {
-    {1,"Escape",41},{2,"Digit1",30},{3,"Digit2",31},{4,"Digit3",32},{5,"Digit4",33},
-    {6,"Digit5",34},{7,"Digit6",35},{8,"Digit7",36},{9,"Digit8",37},{10,"Digit9",38},
-    {11,"Digit0",39},{12,"Minus",45},{13,"Equal",46},{14,"Backspace",42},{15,"Tab",43},
-    {16,"KeyQ",20},{17,"KeyW",26},{18,"KeyE",8},{19,"KeyR",21},{20,"KeyT",23},
-    {21,"KeyY",28},{22,"KeyU",24},{23,"KeyI",12},{24,"KeyO",18},{25,"KeyP",19},
-    {26,"BracketLeft",47},{27,"BracketRight",48},{28,"Enter",40},{29,"ControlLeft",224},
-    {30,"KeyA",4},{31,"KeyS",22},{32,"KeyD",7},{33,"KeyF",9},{34,"KeyG",10},
-    {35,"KeyH",11},{36,"KeyJ",13},{37,"KeyK",14},{38,"KeyL",15},{39,"Semicolon",51},
-    {40,"Quote",52},{41,"Backquote",53},{42,"ShiftLeft",225},{43,"Backslash",49},
-    {44,"KeyZ",29},{45,"KeyX",27},{46,"KeyC",6},{47,"KeyV",25},{48,"KeyB",5},
-    {49,"KeyN",17},{50,"KeyM",16},{51,"Comma",54},{52,"Period",55},{53,"Slash",56},
-    {54,"ShiftRight",229},{55,"NumpadMultiply",85},{56,"AltLeft",226},{57,"Space",44},
-    {58,"CapsLock",57},{59,"F1",58},{60,"F2",59},{61,"F3",60},{62,"F4",61},{63,"F5",62},
-    {64,"F6",63},{65,"F7",64},{66,"F8",65},{67,"F9",66},{68,"F10",67},{69,"NumLock",83},
-    {70,"ScrollLock",71},{71,"Numpad7",95},{72,"Numpad8",96},{73,"Numpad9",97},
-    {74,"NumpadSubtract",86},{75,"Numpad4",92},{76,"Numpad5",93},{77,"Numpad6",94},
-    {78,"NumpadAdd",87},{79,"Numpad1",89},{80,"Numpad2",90},{81,"Numpad3",91},
-    {82,"Numpad0",98},{83,"NumpadDecimal",99},{86,"IntlBackslash",100},{87,"F11",68},{88,"F12",69}
-};
-constexpr ScanEntry extended[] = {
-    {28,"NumpadEnter",88},{29,"ControlRight",228},{53,"NumpadDivide",84},
-    {55,"PrintScreen",70},{56,"AltRight",230},{71,"Home",74},{72,"ArrowUp",82},
-    {73,"PageUp",75},{75,"ArrowLeft",80},{77,"ArrowRight",79},{79,"End",77},
-    {80,"ArrowDown",81},{81,"PageDown",78},{82,"Insert",73},{83,"Delete",76},
-    {91,"MetaLeft",227},{92,"MetaRight",231},{93,"ContextMenu",101}
-};
-
-template <std::size_t N>
-std::optional<ScanKey> lookup(const ScanEntry (&entries)[N], std::uint16_t scan) {
-    for (const auto& entry : entries)
-        if (entry.scan == scan) return ScanKey{entry.code, entry.usage};
-    return std::nullopt;
 }
 
 std::wstring devicePath(HANDLE handle) {
@@ -82,16 +45,6 @@ std::wstring devicePath(HANDLE handle) {
 }
 
 } // namespace
-
-std::optional<ScanKey> translateScan(std::uint16_t scan, bool isExtended, bool e1,
-                                    std::uint16_t virtualKey) {
-    if (virtualKey == 255 || scan == 0xFF) return std::nullopt;
-    if (virtualKey == VK_PAUSE) return ScanKey{"Pause",72};
-    if (virtualKey == VK_SNAPSHOT) return ScanKey{"PrintScreen",70};
-    // Pause's E1 sequence must not become a spurious ControlLeft event.
-    if (e1) return std::nullopt;
-    return isExtended ? lookup(extended, scan) : lookup(normal, scan);
-}
 
 bool matchesDeviceGroup(const std::wstring& path, const std::string& group) {
     if (group.empty()) return true;
@@ -129,33 +82,64 @@ bool Action75FnReport::releasedFn(const std::uint8_t* report, std::size_t size) 
 }
 
 bool KeyboardState::transition(std::uintptr_t device, std::uint16_t usage, bool down) {
+    if (single_.active) {
+        const bool same = single_.device == device && single_.usage == usage;
+        if (!down) {
+            if (same) single_ = {};
+            return same;
+        }
+        if (same) return false;
+        // Replay the first make into the ordinary multi-source state before
+        // computing overlap, including hook + hardware for the same usage.
+        held_[single_.device].insert(single_.usage);
+        counts_[single_.usage] = Hold{1, false};
+        single_ = {};
+    } else if (down && held_.empty()) {
+        single_ = {device, usage, true};
+        return true;
+    }
     if (down) {
         if (!held_[device].insert(usage).second) return false;
-        return ++counts_[usage] == 1;
+        auto &hold = counts_[usage];
+        if (++hold.count == 1) return true;
+        // Device zero is the low-level shortcut hook, never a second keyboard.
+        if (device != ShortcutSource && !hold.shared) {
+            const auto hook = held_.find(ShortcutSource);
+            hold.shared = hold.count > 2 || hook == held_.end() || !hook->second.count(usage);
+        }
+        return false;
     }
     const auto found = held_.find(device);
     if (found == held_.end() || !found->second.erase(usage)) return false;
     if (found->second.empty()) held_.erase(found);
     const auto count = counts_.find(usage);
     if (count == counts_.end()) return false;
-    if (--count->second) return false;
+    if (--count->second.count) return false;
     counts_.erase(count);
     return true;
 }
 
 bool KeyboardState::held(std::uint16_t usage) const {
+    if (single_.active) return single_.usage == usage;
     return counts_.find(usage) != counts_.end();
 }
 
+bool KeyboardState::sharedHold(std::uint16_t usage) const {
+    const auto held = counts_.find(usage);
+    return held != counts_.end() && held->second.shared;
+}
+
 bool KeyboardState::heldWithout(std::uintptr_t device, std::uint16_t usage) const {
+    if (single_.active) return single_.usage == usage && single_.device != device;
     const auto count = counts_.find(usage);
     if (count == counts_.end()) return false;
     const auto excluded = held_.find(device);
     const bool heldByExcluded = excluded != held_.end() && excluded->second.count(usage) != 0;
-    return count->second > unsigned(heldByExcluded);
+    return count->second.count > unsigned(heldByExcluded);
 }
 
 bool KeyboardState::releaseUsage(std::uint16_t usage) {
+    if (single_.active) return transition(single_.device, usage, false);
     if (!counts_.erase(usage)) return false;
     for (auto it = held_.begin(); it != held_.end();) {
         it->second.erase(usage);
@@ -167,11 +151,12 @@ bool KeyboardState::releaseUsage(std::uint16_t usage) {
 
 std::vector<std::uint16_t> KeyboardState::removeDevice(std::uintptr_t device) {
     std::vector<std::uint16_t> released;
+    if (single_.active && single_.device == device) return clear();
     const auto found = held_.find(device);
     if (found == held_.end()) return released;
     for (const auto usage : found->second) {
         auto count = counts_.find(usage);
-        if (count != counts_.end() && --count->second == 0) {
+        if (count != counts_.end() && --count->second.count == 0) {
             released.push_back(usage);
             counts_.erase(count);
         }
@@ -182,6 +167,11 @@ std::vector<std::uint16_t> KeyboardState::removeDevice(std::uintptr_t device) {
 
 std::vector<std::uint16_t> KeyboardState::clear() {
     std::vector<std::uint16_t> released;
+    if (single_.active) {
+        released.push_back(single_.usage);
+        single_ = {};
+        return released;
+    }
     released.reserve(counts_.size());
     for (const auto& pair : counts_) released.push_back(pair.first);
     held_.clear();
@@ -350,14 +340,14 @@ RawKeyboard::Devices RawKeyboard::refreshDevices() {
 }
 
 void RawKeyboard::release(std::uint16_t usage) {
-    if (const auto* key = config_.findUsage(usage)) emit(*key, false);
+    if (const auto* key = config_.findUsage(usage)) emit(*key, false, GetTickCount());
 }
 
-void RawKeyboard::emit(const KeyMapping& key, bool down) {
+void RawKeyboard::emit(const KeyMapping& key, bool down, DWORD messageTime) {
     if (!callback_) return;
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    callback_({key.code, key.usage, down, key.x, key.y, static_cast<std::uint64_t>(now.QuadPart)});
+    callback_({key.code, key.usage, down, key.x, key.y, static_cast<std::uint64_t>(now.QuadPart), messageTime});
 }
 
 void RawKeyboard::releaseAll(bool emitReleases) {
@@ -365,8 +355,7 @@ void RawKeyboard::releaseAll(bool emitReleases) {
     altTimer_ = false;
     shortcutStarts_ = {};
     pendingShortcut_.clear();
-    recentEdges_ = {};
-    nextEdge_ = 0;
+    recentEdges_.clear();
     shortcutMatched_ = false;
     const auto held = state_.clear();
     if (emitReleases)
@@ -394,27 +383,20 @@ void RawKeyboard::routeKey(std::uintptr_t device, const KeyMapping& key, bool do
     const bool changed = state_.transition(device, key.usage, down);
     // Posted messages and WM_INPUT are separate queues. The other source can
     // deliver a complete press after this source has already emitted it.
-    const auto duplicate = std::find_if(recentEdges_.begin(), recentEdges_.end(), [&](const auto& item) {
-        return item.pending && item.byHook != byHook && item.edge.usage == key.usage &&
-               item.edge.down == down && closeInputTimes(item.edge.time, time, DuplicateEdgeMs);
-    });
-    if (duplicate != recentEdges_.end()) {
-        duplicate->pending = false;
+    if (recentEdges_.consume(key.usage, down, time, byHook)) {
         if (key.usage == LeftAltUsage) updateAltTimer();
         return;
     }
     if (!changed) return;
-    if (shortcutMatched_) {
-        recentEdges_[nextEdge_] = {{key.usage, down, time}, byHook, true};
-        nextEdge_ = (nextEdge_ + 1) % recentEdges_.size();
-    }
+    if (shortcutMatched_)
+        recentEdges_.push(key.usage, down, time, byHook);
     if (down) {
         ++diagnostics_.downEvents;
         if (byHook) ++diagnostics_.shortcutDownEvents;
     } else {
         ++diagnostics_.upEvents;
     }
-    emit(key, down);
+    emit(key, down, time);
     if (key.usage == LeftAltUsage) updateAltTimer();
 }
 
@@ -473,8 +455,15 @@ void RawKeyboard::processShortcut(std::uint16_t usage, bool down, DWORD time) {
 }
 
 void RawKeyboard::setConfig(const PlayerConfig& config) {
-    releaseAll();
-    if (config_.deviceGroup != config.deviceGroup) {
+    // Rechecking the same keyboard or moving calibrated key centres must
+    // not turn a held key into an up followed by an autorepeat down.
+    const bool deviceChanged = config_.deviceGroup != config.deviceGroup;
+    if (deviceChanged || std::any_of(config_.keys().begin(), config_.keys().end(), [&](const auto& key) {
+            const auto* replacement = config.findUsage(key.usage);
+            return !replacement || replacement->code != key.code;
+        }))
+        releaseAll();
+    if (deviceChanged) {
         selected_.clear();
         rejected_.clear();
         fnCollections_.clear();
@@ -504,9 +493,10 @@ void RawKeyboard::processFnReports(HANDLE device, const std::uint8_t* payload, s
         if (!found->second.releasedFn(report, reportSize)) continue;
         if (const auto key = config_.fnKey()) {
             ++diagnostics_.downEvents;
-            emit(*key, true);
+            const auto time = static_cast<DWORD>(GetMessageTime());
+            emit(*key, true, time);
             ++diagnostics_.upEvents;
-            emit(*key, false);
+            emit(*key, false, time);
         }
     }
 }

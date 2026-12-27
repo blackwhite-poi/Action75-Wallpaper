@@ -2,7 +2,7 @@
 mod restore;
 mod uninstall;
 
-use crate::{command, game_compat::win, player, storage};
+use crate::{command, game_compat::win, playback_state::Playback, player, storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -104,7 +104,7 @@ pub(crate) struct Resume {
     hardware: bool,
     // 0.5.2 and earlier handed off launch arguments only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    playback: Option<restore::Playback>,
+    playback: Option<Playback>,
 }
 
 pub(crate) fn status(root: &Path) -> Result<Option<Value>, String> {
@@ -116,6 +116,11 @@ pub(crate) fn status(root: &Path) -> Result<Option<Value>, String> {
 }
 
 impl Resume {
+    pub(crate) fn waiting_wallpaper(&self) -> Option<&str> {
+        let saved = self.playback.as_ref()?;
+        (!saved.output_ready && !saved.pack.is_empty()).then_some(saved.pack.as_str())
+    }
+
     pub(crate) fn capture(root: &Path, s: &Value) -> Result<Self, String> {
         let pid = s["playerPid"]
             .as_u64()
@@ -137,7 +142,7 @@ impl Resume {
             pipe,
             headless,
             hardware: s["headlessHardware"] == true,
-            playback: restore::Playback::capture(s),
+            playback: Playback::for_update(s),
         })
     }
 
@@ -175,15 +180,11 @@ impl Resume {
         cmd
     }
 
-    pub(crate) fn restore(&self, root: &Path) -> Result<(), String> {
-        self.restore_checked(root, |_| Ok(()))
-    }
-
     fn restore_update(&self, root: &Path) -> Result<(), String> {
         // Read legacy settings before the replacement player can rewrite them.
         let expected = self.playback.clone().or_else(|| {
             let data = root.join("data");
-            restore::Playback::legacy(self.state.as_deref().unwrap_or(&data), self.headless)
+            Playback::legacy(self.state.as_deref().unwrap_or(&data), self.headless)
         });
         // Confirm the process separately. A verified player waiting for a
         // monitor must remain alive and able to handle the next reconnect.
@@ -264,18 +265,24 @@ static PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Returns after Setup has verified its AppId, installation directory and caller.
 /// The caller must then close the panel normally so pending settings are flushed.
-pub fn start(root: &Path, installer: &Path) -> Result<(), String> {
+///
+/// A raw path is not an installation authorization:
+/// ```compile_fail
+/// use std::path::Path;
+/// action75_manager::update_install::start(Path::new("root"), Path::new("unverified.exe"));
+/// ```
+pub fn start(root: &Path, installer: crate::software_update::VerifiedInstaller) -> Result<(), String> {
     if PENDING.swap(true, Ordering::AcqRel) {
         return Err("更新安装已开始".into());
     }
-    let result = start_once(root, installer);
+    let result = start_once(root, &installer);
     if result.is_err() {
         PENDING.store(false, Ordering::Release);
     }
     result
 }
 
-fn start_once(root: &Path, installer: &Path) -> Result<(), String> {
+fn start_once(root: &Path, installer: &crate::software_update::VerifiedInstaller) -> Result<(), String> {
     let root = registered(root)?;
     win::validate_process(std::process::id(), &manager(&root))?;
     check_download_permission()?;
@@ -302,7 +309,7 @@ fn start_once(root: &Path, installer: &Path) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         saved.sync_all().map_err(|e| e.to_string())?;
         drop(saved);
-        let mut child = Command::new(installer)
+        let mut child = Command::new(installer.path())
             .args([
                 "/SP-",
                 "/VERYSILENT",

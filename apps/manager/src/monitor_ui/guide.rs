@@ -161,7 +161,7 @@ fn indicator(ui: &mut Ui, text: &str, state: Layout) {
                 stroke,
             ));
         }
-        ui.label(RichText::new(text).size(17.).strong().color(color));
+        ui.label(RichText::new(text).size(16.).strong().color(color));
     });
 }
 
@@ -479,8 +479,7 @@ pub fn explain(ui: &mut Ui, layout: Layout, monitors: &[Value]) {
         ),
     };
     indicator(ui, title, layout);
-    ui.add_space(3.);
-    ui.label(RichText::new(body).size(14.));
+    ui.label(RichText::new(body).size(13.).weak());
     if layout == Layout::Overlap {
         ui.add_space(5.);
         ui.label(RichText::new("调整示例").size(12.).weak());

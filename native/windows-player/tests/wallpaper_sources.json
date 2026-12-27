@@ -1,0 +1,177 @@
+[
+  {
+    "case": "keeping the original license cannot hide an edited flat wallpaper",
+    "files": {
+      "BUNDLE-LICENSE.txt": "Edition",
+      "custom/GD-Reeds/manifest.json": {"version":1,"kind":"fireworks","id":"GD-Reeds","name":"Private"},
+      "custom/GD-Reeds/LICENSE.txt": "Edition",
+      "wallpapers-native/gd-reeds/manifest.json": {"version":1,"kind":"fireworks","id":"gd-reeds","name":"Upgrade"},
+      "wallpapers-native/gd-reeds/LICENSE.txt": "Edition"
+    },
+    "id": "GD-Reeds",
+    "path": "custom/GD-Reeds"
+  },
+  {
+    "case": "a missing native revision must not hide a playable bundled upgrade",
+    "files": {
+      "custom/AfterImage/manifest.json": {"version":1,"kind":"fireworks","id":"AfterImage","name":"Migrated"},
+      "data/native-wallpapers/afterimage/manifest.json": {"version":1,"kind":"native","id":"afterimage","name":"Broken","abi":1,"entry":"absent.dll","settings":"settings.json","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AfterImage",
+    "path": "wallpapers-native/afterimage"
+  },
+  {
+    "case": "an unsupported manifest version must not claim a managed slot",
+    "files": {
+      "custom/AfterImage/manifest.json": {"version":1,"kind":"fireworks","id":"AfterImage","name":"Migrated"},
+      "data/native-wallpapers/afterimage/manifest.json": {"version":2,"kind":"fireworks","id":"afterimage","name":"Unsupported","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AfterImage",
+    "path": "wallpapers-native/afterimage"
+  },
+  {
+    "case": "unusable configured native revision cannot set the ID or be overwritten",
+    "files": {
+      "custom/AfterImage/manifest.json": {"version":1,"kind":"native","id":"AfterImage","name":"Broken","abi":1,"entry":"absent.dll","settings":"settings.json","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "custom/AfterImage/.action75-versions/v-1111111111111111111111111111111111111111/settings.json": {"version":1,"groups":[]},
+      "data/native-wallpapers/AFTERIMAGE/manifest.json": {"version":1,"kind":"fireworks","id":"AFTERIMAGE","name":"Historical"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AFTERIMAGE",
+    "path": "wallpapers-native/afterimage"
+  },
+  {
+    "case": "a broken managed revision still makes imports ambiguous",
+    "files": {
+      "custom/AfterImage/manifest.json": {"version":1,"kind":"fireworks","id":"AfterImage","name":"Current","_action75Revision":"v-2222222222222222222222222222222222222222"},
+      "data/native-wallpapers/afterimage/manifest.json": {"version":1,"kind":"native","id":"afterimage","name":"Broken","abi":1,"entry":"absent.dll","settings":"settings.json","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AfterImage",
+    "path": "custom/AfterImage",
+    "conflict": true
+  },
+  {
+    "case": "historical revision is available without the migrated copy",
+    "files": {
+      "data/native-wallpapers/AFTERIMAGE/manifest.json": {"version":1,"kind":"fireworks","id":"AFTERIMAGE","name":"Managed","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AFTERIMAGE",
+    "path": "data/native-wallpapers/AFTERIMAGE"
+  },
+  {
+    "case": "historical revision wins even without a bundled copy but duplicate imports are blocked",
+    "files": {
+      "custom/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Migrated"},
+      "data/native-wallpapers/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Managed","_action75Revision":"v-1111111111111111111111111111111111111111"}
+    },
+    "id": "afterimage",
+    "path": "data/native-wallpapers/afterimage",
+    "conflict": true
+  },
+  {
+    "case": "historical revision beats migrated and bundled copies",
+    "files": {
+      "custom/AfterImage/manifest.json": {"version":1,"kind":"fireworks","id":"AfterImage","name":"Migrated"},
+      "data/native-wallpapers/AFTERIMAGE/manifest.json": {"version":1,"kind":"fireworks","id":"AFTERIMAGE","name":"Managed","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AfterImage",
+    "path": "data/native-wallpapers/AFTERIMAGE"
+  },
+  {
+    "case": "two managed revisions keep the configured one for reading and reject import",
+    "files": {
+      "custom/AfterImage/manifest.json": {"version":1,"kind":"fireworks","id":"AfterImage","name":"Current","_action75Revision":"v-2222222222222222222222222222222222222222"},
+      "data/native-wallpapers/AFTERIMAGE/manifest.json": {"version":1,"kind":"fireworks","id":"AFTERIMAGE","name":"Managed","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/afterimage/manifest.json": {"version":1,"kind":"fireworks","id":"afterimage","name":"Upgrade"}
+    },
+    "id": "AfterImage",
+    "path": "custom/AfterImage",
+    "conflict": true
+  },
+  {
+    "case": "a line ending difference protects a historical flat import over the bundle",
+    "files": {
+      "BUNDLE-LICENSE.txt": "Edition\r\n",
+      "data/native-wallpapers/kg-eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"kg-eclipse","name":"Private"},
+      "data/native-wallpapers/kg-eclipse/LICENSE.txt": "Edition\n",
+      "wallpapers-native/kg-eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"kg-eclipse","name":"Upgrade"}
+    },
+    "id": "kg-eclipse",
+    "path": "data/native-wallpapers/kg-eclipse"
+  },
+  {
+    "case": "two unverified flat copies keep the configured one despite identical licenses",
+    "files": {
+      "BUNDLE-LICENSE.txt": "Edition\r\n",
+      "custom/KG-Eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"KG-Eclipse","name":"Migrated"},
+      "custom/KG-Eclipse/LICENSE.txt": "Edition\r\n",
+      "data/native-wallpapers/kg-eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"kg-eclipse","name":"Migrated"},
+      "data/native-wallpapers/kg-eclipse/LICENSE.txt": "Edition\r\n",
+      "wallpapers-native/kg-eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"kg-eclipse","name":"Upgrade"}
+    },
+    "id": "KG-Eclipse",
+    "path": "custom/KG-Eclipse"
+  },
+  {
+    "case": "a historical managed revision outranks a configured flat import",
+    "files": {
+      "custom/KG-Eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"KG-Eclipse","name":"Private"},
+      "data/native-wallpapers/kg-eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"kg-eclipse","name":"Managed","_action75Revision":"v-1111111111111111111111111111111111111111"},
+      "wallpapers-native/kg-eclipse/manifest.json": {"version":1,"kind":"fireworks","id":"kg-eclipse","name":"Upgrade"}
+    },
+    "id": "KG-Eclipse",
+    "path": "data/native-wallpapers/kg-eclipse"
+  },
+  {
+    "case": "a private DX12 StillWater must not match the old public water by renderer alone",
+    "files": {
+      "BUNDLE-LICENSE.txt": "Edition",
+      "custom/StillWater/manifest.json": {"version":1,"kind":"native","id":"StillWater","name":"Water","abi":2,"renderer":"d3d12","entry":"water.dll","settings":"settings.json"},
+      "custom/StillWater/water.dll": "metadata fixture",
+      "custom/StillWater/settings.json": {"version":1,"groups":[]},
+      "data/native-wallpapers/stillwater/manifest.json": {"version":1,"kind":"fireworks","id":"stillwater","name":"Migrated"},
+      "data/native-wallpapers/stillwater/LICENSE.txt": "Edition",
+      "wallpapers-native/stillwater/manifest.json": {"version":1,"kind":"fireworks","id":"stillwater","name":"Upgrade"}
+    },
+    "id": "StillWater",
+    "path": "custom/StillWater"
+  },
+  {
+    "case": "D3D11 StillWater without a license stays private",
+    "files": {
+      "BUNDLE-LICENSE.txt": "Edition",
+      "custom/StillWater/manifest.json": {"version":1,"kind":"native","id":"StillWater","name":"Water","abi":1,"renderer":"d3d11","entry":"water.dll","settings":"settings.json"},
+      "custom/StillWater/water.dll": "metadata fixture",
+      "custom/StillWater/settings.json": {"version":1,"groups":[]},
+      "data/native-wallpapers/stillwater/manifest.json": {"version":1,"kind":"fireworks","id":"stillwater","name":"Migrated"},
+      "data/native-wallpapers/stillwater/LICENSE.txt": "Edition",
+      "wallpapers-native/stillwater/manifest.json": {"version":1,"kind":"fireworks","id":"stillwater","name":"Upgrade"}
+    },
+    "id": "StillWater",
+    "path": "custom/StillWater"
+  },
+  {
+    "case": "a disabled ordinary wallpaper is visible but unavailable and protected from replacement",
+    "files": {
+      "custom/private-disabled/manifest.json": {"version":1,"kind":"fireworks","id":"private-disabled","name":"Disabled","enabled":false}
+    },
+    "id": "private-disabled",
+    "path": "custom/private-disabled",
+    "supported": false
+  },
+  {
+    "case": "the default library keeps its spelling when a historical revision wins",
+    "library": "wallpapers-native",
+    "files": {
+      "wallpapers-native/AfterImage/manifest.json": {"version":1,"kind":"fireworks","id":"AfterImage","name":"Upgrade"},
+      "data/native-wallpapers/AFTERIMAGE/manifest.json": {"version":1,"kind":"fireworks","id":"AFTERIMAGE","name":"Managed","_action75Revision":"v-1111111111111111111111111111111111111111"}
+    },
+    "id": "AfterImage",
+    "path": "data/native-wallpapers/AFTERIMAGE"
+  }
+]

@@ -118,6 +118,40 @@ def verify_fireworks(call, state, pack_id, output):
     return {"deliveredKeyEvents": delivered, "peakPixelDifferences": peaks}
 
 
+def verify_keycap(call, state, pack_id, output):
+    # Import the same real capture/receipt checks used by the dedicated A/B tool.
+    spec = importlib.util.spec_from_file_location("action75_keycap_pair", ROOT / "tools/verify-keycap-paired.py")
+    keycap = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(keycap)
+    pack = state.parent / "wallpapers-native" / ("candidate" if (state.parent / "wallpapers-native" / "candidate").is_dir() else pack_id)
+    layout = json.loads((pack / "layout.json").read_text(encoding="utf-8-sig"))
+    keycap.ready(call, pack_id)
+    keycap.resize(call, state, pack_id, (960, 360), "restart")
+    results = {}
+    for mode, flow in (("static", 0), ("animated", .45)):
+        profile = keycap.commit(call, pack_id, dict(keycap.FROZEN, flowSpeed=flow))
+        time.sleep(.95)
+        _, rest = keycap.capture(call, state)
+        before = status_frames(call)
+        time.sleep(.35)
+        _, next_frame = keycap.capture(call, state)
+        idle = status_frames(call) - before
+        samples = [keycap.pulse(call, state, layout, key, rest, mode == "animated",
+                                output / f"{pack_id}-{mode}-{key}.png") for key in keycap.KEYS]
+        before_after = status_frames(call)
+        _, after_key = keycap.capture(call, state)
+        time.sleep(.35)
+        _, after_wait = keycap.capture(call, state)
+        results[mode] = {"effective": profile["values"], "revision": profile["revision"],
+                         "before": {"frames": idle, "peak": peak_difference(rest, next_frame)},
+                         "after": {"frames": status_frames(call) - before_after,
+                                   "peak": peak_difference(after_key, after_wait)},
+                         "keySamples": samples}
+    keycap.assert_cadence(results["static"]["before"], results["animated"]["before"])
+    keycap.assert_cadence(results["static"]["after"], results["animated"]["after"])
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--player", type=Path, required=True)
@@ -125,6 +159,8 @@ def main():
     parser.add_argument("--wallpapers", "--field-packs", type=Path, default=ROOT / "wallpapers-native")
     parser.add_argument("--ferrofluid-pack", type=Path,
                         default=ROOT / "examples/native-wallpapers/ferrofluid/Ferrofluid")
+    parser.add_argument("--fixture-execution-mode", choices=("sandbox","ordinary"),
+                        help="Explicit approval for freshly-built, disposable author fixtures")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     spec = importlib.util.spec_from_file_location("action75_trace", TRACE)
@@ -133,10 +169,11 @@ def main():
     cases = [(args.wallpapers / name, verify_field)
              for name in ("silk-nebula", "gilded-synapse", "harmonic-textile")]
     cases.extend([(args.ferrofluid_pack, verify_ferrofluid),
-                  (args.wallpapers / "night-fireworks", verify_fireworks)])
+                  (args.wallpapers / "night-fireworks", verify_fireworks),
+                  (args.wallpapers / "keycap-glow", verify_keycap)])
     results = {}
     for pack, verify in cases:
-        with trace.session(args.player, ROOT, pack) as (call, state, pack_id):
+        with trace.session(args.player, ROOT, pack, perf_stats=(verify == verify_keycap), fixture_execution_mode=args.fixture_execution_mode) as (call, state, pack_id):
             results[pack_id] = verify(call, state, pack_id, args.output)
     summary = json.dumps(results, indent=2)
     (args.output / "result.json").write_text(summary, encoding="utf-8")

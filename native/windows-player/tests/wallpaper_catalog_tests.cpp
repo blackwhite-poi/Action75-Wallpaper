@@ -147,6 +147,15 @@ static void checkNativeImport(const fs::path &root) {
               englishWallpaperTitle(id, catalogue[0].name, catalogue[0].nameEn) == "Botanical Breeze" &&
               englishWallpaperTitle(id, "未收录") == "未收录",
           "empty translations fall back to dictionary then original title");
+  require(englishWallpaperTitle("ferrofluid-sculpt", "磁流体", "My fluid") == "My fluid" &&
+              englishWallpaperTitle("ferrofluid-sculpt", "磁流体") == "Ferrofluid Sculpture" &&
+              englishWallpaperTitle("user", "磁流体") == "Magnetic Fluid" &&
+              englishWallpaperTitle("user", "水波") == "Water Ripples",
+          "authored titles win over ID-specific and shared translations");
+  require(englishWallpaperTitle(id, "设置") == "设置" &&
+              englishWallpaperTitle(id, "水波 · My Title") == "水波 · My Title" &&
+              englishWallpaperTitle(id, " 水波 ") == " 水波 ",
+          "tray titles are exact matches, independent of general UI translations");
 
   auto dx12 = author;
   dx12["abi"] = 2;
@@ -275,8 +284,74 @@ static void checkBundledBlackHole(const fs::path &root) {
           "migrated black hole did not survive removal of the original manifest");
 }
 
+static void checkReleaseCopy(const fs::path &source, const std::string &id) {
+  Fixture fixture;
+  const auto from = source / id;
+  const auto dir = fixture.root / "data/native-wallpapers" / id;
+  const auto installed = fixture.root / "wallpapers-native" / id;
+  fs::create_directories(dir);
+  fs::copy(from, dir, fs::copy_options::recursive);
+  write(installed / "manifest.json",
+        json({{"id", id}, {"version", 1}, {"name", "Upgrade"}, {"kind", "fireworks"}}).dump());
+  const auto selected = [&]() { return packs(fixture.root).at(0).directory; };
+  const auto license = fixture.root / "BUNDLE-LICENSE.txt";
+  if (fs::exists(dir / "LICENSE.txt")) {
+    require(selected() == dir, "missing root license must preserve a licensed flat copy");
+    fs::copy_file(dir / "LICENSE.txt", license);
+    fs::copy_file(dir / "LICENSE.txt", fixture.root / "CHRISTMAS-LICENSE.txt");
+  }
+  require(selected() == installed, "verified release should follow bundled upgrade");
+  write(dir / "extra.txt", "author notes");
+  require(selected() == dir, "extra file must preserve flat copy");
+  fs::remove(dir / "extra.txt");
+  require(selected() == installed, "restored release should follow bundled upgrade");
+  const auto dll = dir / "wallpaper.dll";
+  const auto modified = fs::last_write_time(dll);
+  {
+    std::fstream file(dll, std::ios::in | std::ios::out | std::ios::binary);
+    const auto byte = file.get();
+    file.seekp(0);
+    file.put(static_cast<char>(byte ^ 1));
+    require(bool(file), "edit copied DLL");
+  }
+  fs::last_write_time(dll, modified);
+  require(selected() == dir, "an edited DLL with unchanged size and mtime must stay private");
+}
+
+static void checkWallpaperSources() {
+  std::ifstream input(fs::path(__FILE__).parent_path() / "wallpaper_sources.json");
+  require(bool(input), "open shared wallpaper source fixtures");
+  const auto cases = json::parse(input);
+  require(cases.is_array() && !cases.empty(), "expected wallpaper source cases");
+  for (const auto &test : cases) {
+    Fixture fixture;
+    const auto &root = fixture.root;
+    const auto library = root / fs::u8path(test.value("library", "custom"));
+    fs::create_directories(library);
+    for (const auto &[path, value] : test.at("files").items())
+      write(root / fs::u8path(path), value.is_string() ? value.get<std::string>() : value.dump());
+    write(root / "data/app-settings.json", json({{"wallpaperDir", library.u8string()}}).dump());
+    const auto rows = packs(root);
+    require(rows.size() == 1 && rows[0].id == test.at("id") &&
+                rows[0].supported == test.value("supported", true) &&
+                rows[0].directory == root / fs::u8path(test.at("path").get<std::string>()),
+            test.at("case").get_ref<const std::string &>().c_str());
+  }
+  std::cout << "PASS: " << cases.size() << " shared wallpaper source cases select the original ID and expected path\n";
+}
+
 int main() {
   try {
+    checkWallpaperSources();
+    const auto releases = fs::path(__FILE__).parent_path() / "../../../wallpapers-native";
+    checkReleaseCopy(releases, "stillwater");
+    checkReleaseCopy(releases, "afterimage");
+    if (const auto *library = std::getenv("ACTION75_QA_LICENSED_WALLPAPERS")) {
+      for (const auto &entry : fs::directory_iterator(library))
+        if (fs::exists(entry.path() / "LICENSE.txt"))
+          checkReleaseCopy(library, entry.path().filename().u8string());
+      std::cout << "PASS: licensed release copies, extra files and altered DLLs\n";
+    }
     Fixture fixture;
     const auto library = fixture.root / "custom-library";
     const auto installed = fixture.root / "wallpapers-native";
@@ -314,7 +389,7 @@ int main() {
     write(local, "Edition\r\n");
     expectEclipse(library);
     write(reference, "Edition\r\n");
-    expectEclipse(installed);
+    expectEclipse(library);
     write(local, "edition\r\n");
     expectEclipse(library);
     write(local, "Edition\n");

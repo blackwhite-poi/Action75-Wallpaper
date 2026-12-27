@@ -739,19 +739,38 @@ impl Controller {
             }
         };
         let mut show_controls = |ui: &mut egui::Ui| {
+            let short = ui.ctx().content_rect().height() < 560.;
+            ui.spacing_mut().item_spacing.y = if short { 3. } else { 8. };
             let mut button = |ui: &mut egui::Ui, label: &'static str, command, allowed| {
                 let primary = matches!(command, Action::Start | Action::SaveEnd | Action::SaveFit);
-                let width = if primary || matches!(command, Action::Fit) {
-                    112.
+                let stand_alone = matches!(command, Action::Start | Action::Fit);
+                let height = if short {
+                    29.
+                } else if stand_alone {
+                    40.
                 } else {
-                    0.
+                    34.
                 };
-                let response = ui.add_enabled(
-                    allowed,
+                let button = if primary {
+                    let ink = if ui.visuals().dark_mode {
+                        Color32::from_gray(20)
+                    } else {
+                        Color32::WHITE
+                    };
+                    egui::Button::new(RichText::new(label).color(ink))
+                        .fill(crate::frost::accent(ui))
+                        .stroke(Stroke::NONE)
+                } else {
                     egui::Button::new(label)
-                        .min_size(vec2(width, 34.))
-                        .selected(primary),
-                );
+                };
+                let button = button.corner_radius(9);
+                let response = ui.add_enabled(allowed, |ui: &mut egui::Ui| {
+                    if stand_alone {
+                        ui.add_sized(vec2(ui.available_width(), height), button)
+                    } else {
+                        ui.add(button.min_size(vec2(0., height)))
+                    }
+                });
                 #[cfg(test)]
                 self.controls.insert(label, response.rect);
                 if response.clicked() {
@@ -761,9 +780,9 @@ impl Controller {
             };
 
             show_manual_controls(ui, &s, running, connected, &mut button);
-            ui.add_space(9.);
+            ui.add_space(if short { 3. } else { 12. });
             ui.separator();
-            ui.add_space(8.);
+            ui.add_space(if short { 3. } else { 12. });
             show_fit_controls(ui, &s, running, &mut button);
             if !s.error.is_empty() {
                 ui.add_space(6.);
@@ -773,42 +792,26 @@ impl Controller {
 
         let width = ui.available_width();
         if width >= 740. {
-            const CONTROLS_WIDTH: f32 = 252.;
-            const GAP: f32 = 34.;
+            let controls = (width * 0.282).clamp(256., 340.).round();
+            let gap = if width < 960. { 24. } else { 32. };
             ui.horizontal_top(|ui| {
                 let spacing = ui.spacing().item_spacing.x;
-                let diagram = ui.vertical(|ui| {
-                    ui.set_width(width - CONTROLS_WIDTH - GAP);
-                    show_preview(ui);
-                });
-                ui.add_space(GAP - spacing);
-                let panel = ui.vertical(|ui| {
-                    ui.set_width(CONTROLS_WIDTH);
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    ui.set_width(controls);
                     show_controls(ui);
                 });
-                ui.painter().vline(
-                    panel.response.rect.left() - GAP * 0.5,
-                    diagram.response.rect.top()
-                        ..=panel
-                            .response
-                            .rect
-                            .bottom()
-                            .max(diagram.response.rect.bottom()),
-                    Stroke::new(
-                        1_f32,
-                        ui.visuals()
-                            .widgets
-                            .noninteractive
-                            .bg_stroke
-                            .color
-                            .gamma_multiply(0.55),
-                    ),
-                );
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    ui.set_width(width - controls - gap);
+                    show_preview(ui);
+                });
             });
         } else {
-            show_preview(ui);
-            ui.add_space(18.);
             show_controls(ui);
+            ui.add_space(24.);
+            show_preview(ui);
         }
         drop(s);
 
@@ -859,9 +862,9 @@ impl Controller {
             return;
         }
         let response =
-            egui::Modal::new(egui::Id::new("fit-calibration-confirmation")).show(ctx, |ui| {
+            action75_manager::popup_style::show(ctx, egui::Id::new("fit-calibration-confirmation"), |ui| {
                 ui.set_width(358.);
-                ui.label(RichText::new("按 Action75 的键帽布局微调键位？").size(20.));
+                ui.heading("按 Action75 的键帽布局微调键位？");
                 ui.add_space(4.);
                 ui.label("部分校准点可能移动。");
                 ui.label(RichText::new("可以先预览，保存后生效。").weak());
@@ -988,7 +991,7 @@ fn show_manual_controls(
     connected: bool,
     button: &mut impl FnMut(&mut egui::Ui, &'static str, Action, bool) -> egui::Response,
 ) {
-    ui.label(RichText::new("手动校准").size(17.));
+    ui.label(RichText::new("手动校准").size(18.).strong());
     let issue = s
         .session
         .as_ref()
@@ -1077,7 +1080,7 @@ fn show_fit_controls(
     running: bool,
     button: &mut impl FnMut(&mut egui::Ui, &'static str, Action, bool) -> egui::Response,
 ) {
-    ui.label(RichText::new("键位拟合").size(17.));
+    ui.label(RichText::new("键位拟合").size(18.).strong());
     if s.fit_preview.is_some() && s.session.is_none() {
         let idle = s.phase == Phase::Idle;
         ui.label(
@@ -1815,6 +1818,29 @@ mod tests {
     }
 
     #[test]
+    fn calibration_commands_stay_left_of_the_keyboard_and_stack_on_small_screens() {
+        let (mut controller, _, _) = fixture();
+        let ctx = egui::Context::default();
+        for width in [940., 620.] {
+            let output = ctx.run(input(vec2(width, 880.), 1., vec![]), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    controller.show_page(ui, &json!({"running":true,"monitorConnected":true}), &[]);
+                });
+            });
+            let legend = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "有效显示区" => Some(t.pos),
+                _ => None,
+            }).expect("keyboard preview is visible");
+            let controls = controller.controls["保存并结束"];
+            if width > 740. {
+                assert!(controls.right() < legend.x);
+            } else {
+                assert!(controls.bottom() < legend.y);
+            }
+        }
+    }
+
+    #[test]
     fn starting_manual_calibration_shows_the_guide_below_the_preview_until_end() {
         let ctx = egui::Context::default();
         let (mut controller, jobs, replies) = fixture();
@@ -2195,14 +2221,12 @@ mod tests {
             Point { x: 0.61, y: 0.53 }
         );
     }
-    fn fit_fixture() -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "a75-fit-ui-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn fit_fixture() -> tempfile::TempDir {
+        let dir = tempfile::Builder::new()
+            .prefix("a75-fit-ui-")
+            .tempdir()
+            .unwrap();
+        let root = dir.path();
         std::fs::create_dir_all(root.join("existing-resources/finalmouse")).unwrap();
         std::fs::write(
             root.join("existing-resources/finalmouse/action75-ue-keymap.json"),
@@ -2211,7 +2235,7 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(root.join("data")).unwrap();
         std::fs::write(root.join("data/fm-calibration.json"), b"original-on-disk").unwrap();
-        root
+        dir
     }
 
     fn fit_session() -> Session {
@@ -2261,8 +2285,9 @@ mod tests {
 
     #[test]
     fn fit_requires_confirmation_is_preview_only_and_undoable() {
-        let root = fit_fixture();
-        let mut controller = Controller::new(root.clone());
+        let dir = fit_fixture();
+        let root = dir.path();
+        let mut controller = Controller::new(root.to_owned());
         {
             let mut state = controller.state.lock().unwrap();
             let mut session = fit_session();
@@ -2321,14 +2346,16 @@ mod tests {
                 .points,
             before
         );
-        std::fs::remove_dir_all(root).unwrap();
+        drop(controller);
+        dir.close().unwrap();
     }
 
     #[test]
     fn fit_after_save_and_end_uses_the_saved_points_without_reopening_the_board() {
-        let root = fit_fixture();
+        let dir = fit_fixture();
+        let root = dir.path();
         let (mut c, jobs, replies) = fixture();
-        c.root = root.clone();
+        c.root = root.to_owned();
         {
             let mut session = fit_session();
             session.model.points.get_mut("KeyA").unwrap().y += 0.03;
@@ -2402,6 +2429,8 @@ mod tests {
         let s = c.state.lock().unwrap();
         assert!(s.fit_preview.is_none());
         assert_eq!(s.preview_model().unwrap().points, expected);
-        std::fs::remove_dir_all(root).unwrap();
+        drop(s);
+        drop(c);
+        dir.close().unwrap();
     }
 }

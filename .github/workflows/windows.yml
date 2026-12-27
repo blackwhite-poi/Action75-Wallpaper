@@ -34,8 +34,10 @@ jobs:
           if-no-files-found: warn
       - name: Restore wallpaper assets
         run: python tools/restore-wallpaper-assets.py
+      - name: Install verifier dependencies
+        run: python -m pip install psutil pywin32 pillow
       - name: Build and test controller, player and worker
-        run: python -B tools/release_build.py --test --output-dir "$env:RUNNER_TEMP/action75-build"
+        run: python -B tools/ci-ordinary.py release_build.py --test --output-dir "$env:RUNNER_TEMP/action75-build"
         shell: pwsh
       - name: Author settings and recipes
         run: |
@@ -72,11 +74,9 @@ jobs:
             ${{ runner.temp }}/action75-sdk/sdk-builds.json
             ${{ runner.temp }}/action75-native-packs.json
           if-no-files-found: ignore
-      - name: Install verifier dependencies
-        run: python -m pip install psutil pywin32 pillow
       - name: Preserve native wallpaper input behavior
         run: |
-          python -B tools/verify-wallpaper-behavior.py --player "$env:RUNNER_TEMP/action75-build/native/dist/Action75Native/Action75Native.exe" --wallpapers "$env:RUNNER_TEMP/action75-native-library" --ferrofluid-pack "$env:RUNNER_TEMP/action75-sdk/ferrofluid-pack" --output "$env:RUNNER_TEMP/action75-native-behavior"
+          python -B tools/ci-ordinary.py verify-wallpaper-behavior.py --player "$env:RUNNER_TEMP/action75-build/native/dist/Action75Native/Action75Native.exe" --fixture-execution-mode sandbox --wallpapers "$env:RUNNER_TEMP/action75-native-library" --ferrofluid-pack "$env:RUNNER_TEMP/action75-sdk/ferrofluid-pack" --output "$env:RUNNER_TEMP/action75-native-behavior"
         shell: pwsh
       - name: Install the pinned Inno Setup compiler
         shell: pwsh
@@ -94,9 +94,10 @@ jobs:
             throw 'Could not install Inno Setup 7.1.1'
           }
           "ACTION75_ISCC=$compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      # SDK rebuilds exercise the ABI and input paths above. Ship only the reviewed bytes.
       - name: Isolated installer lifecycle
         run: |
-          python -B tools/verify-release.py --compiler "$env:ACTION75_ISCC" --receipt "$env:RUNNER_TEMP/action75-build/build.json" --wallpapers "$env:RUNNER_TEMP/action75-native-library" --install-only --exercise-blocked-uninstall --output-dir "$env:RUNNER_TEMP/action75-install"
+          python -B tools/verify-release.py --compiler "$env:ACTION75_ISCC" --receipt "$env:RUNNER_TEMP/action75-build/build.json" --wallpapers "$pwd/wallpapers-native" --install-only --exercise-blocked-uninstall --output-dir "$env:RUNNER_TEMP/action75-install"
         shell: pwsh
       - name: Installer test results
         if: always()
@@ -113,7 +114,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
-          ./tools/package.ps1 -Compiler "$env:ACTION75_ISCC" -BuildReceipt "$env:RUNNER_TEMP/action75-build/build.json" -Wallpapers "$env:RUNNER_TEMP/action75-native-library" -OutputDirectory "$env:RUNNER_TEMP/action75-distribution"
+          ./tools/package.ps1 -Compiler "$env:ACTION75_ISCC" -BuildReceipt "$env:RUNNER_TEMP/action75-build/build.json" -Wallpapers "$pwd/wallpapers-native" -OutputDirectory "$env:RUNNER_TEMP/action75-distribution"
       - name: Upgrade and roll back from the published installer
         if: github.event_name == 'workflow_dispatch'
         shell: pwsh

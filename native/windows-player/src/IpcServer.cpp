@@ -113,17 +113,21 @@ void IpcServer::stop() {
 }
 IpcServer::~IpcServer() { stop(); }
 
-static std::string_view encodeReply(const IpcServer::Handler &handler, const std::string &message,
+static std::string_view encodeReply(const IpcServer::Handler &handler, const std::string &message, ULONGLONG deadline,
                                     std::string &storage) noexcept {
   try {
     json reply;
     size_t limit = MaxMessage;
     try {
+      // The JSON lexer treats a raw NUL as EOF. Never dispatch a valid
+      // prefix of a malformed pipe line. Escaped \u0000 is still valid.
+      if (message.find('\0') != std::string::npos)
+        throw std::runtime_error("Invalid NUL in player request");
       const auto request = json::parse(message);
       if (!request.is_object())
         throw std::runtime_error("Expected JSON object");
       limit = replyLimit(request);
-      reply = handler(request);
+      reply = handler(request, deadline);
     } catch (const std::exception &e) {
       reply = {{"ok", false}, {"error", e.what()}};
     }
@@ -198,7 +202,9 @@ void IpcServer::run() {
       if (complete && message.size() < MaxMessage && remainingMilliseconds(deadline) &&
           WaitForSingleObject(stopped_, 0) != WAIT_OBJECT_0) {
         std::string storage;
-        const auto line = encodeReply(handler_, message, storage);
+        // Reading a slow request consumes the same budget as dispatch.
+        // Leave time to serialize and deliver the response.
+        const auto line = encodeReply(handler_, message, deadline - 500, storage);
         DWORD sent = 0;
         size_t offset = 0;
         while (offset < line.size() &&

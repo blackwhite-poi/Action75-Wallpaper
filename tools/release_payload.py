@@ -1,6 +1,7 @@
 """Stage the same distribution assets for installer builds and source archives."""
 
 import argparse
+import codecs
 import hashlib
 import json
 import os
@@ -17,7 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 MANAGER = Path("dist/Action75Manager/Action75Manager.exe")
 PLAYER = Path("dist/Action75Native/Action75Native.exe")
 WORKER = PLAYER.with_name("Action75WallpaperWorker.exe")
+DATA_WORKER = PLAYER.with_name("Action75DataWorker.exe")
 GAME_INPUT = PLAYER.with_name("Action75GameInput.exe")
+LICENSE_DOCUMENTS = ("EULA.txt", "LICENSE", "LICENSING.md", "Licenses/Apache-2.0.txt",
+                     "BUNDLE-LICENSE.txt", "CHRISTMAS-LICENSE.txt")
 # Prefer the project compiler; CI and developer machines can use an installed copy.
 _bundled_compiler = ROOT / "tools/vendor/InnoSetup/ISCC.exe"
 _compiler_locations = [_bundled_compiler, shutil.which("ISCC.exe")]
@@ -135,11 +139,25 @@ def release_files(root=ROOT, *, include_external=True, wallpapers=None):
     if not include_external:
         files = set(files) - external_wallpaper_assets(root)
     for relative in files:
+        # Setup overwrites staged files on reinstall. Never ship per-user
+        # preferences or execution choices, even if the inventory lists them.
+        if relative.parts and relative.parts[0].casefold() == "data":
+            raise ValueError(f"Release assets cannot include user state: {relative}")
         source = release_asset(root, relative, wallpapers, public_only=not include_external)
         if relative.is_absolute() or ".." in relative.parts or source.resolve() != source:
             raise ValueError(f"Release assets must be local files without redirects: {relative}")
         if not source.is_file():
             raise FileNotFoundError(source)
+    # Setup displays the same file that ships in the installer and source ZIP.
+    # A UTF-8 BOM prevents Inno Setup from rendering Chinese as legacy ANSI.
+    for name in LICENSE_DOCUMENTS:
+        if name not in included["files"]:
+            raise ValueError(f"Missing license document in release-assets.json: {name}")
+        raw = (root / name).read_bytes()
+        if name == "EULA.txt" and not raw.startswith(codecs.BOM_UTF8):
+            raise ValueError("EULA.txt must be UTF-8 with BOM")
+        if b"\0" in raw or not raw.decode("utf-8-sig").strip():
+            raise ValueError(f"Empty or invalid license document: {name}")
     for pack_id in included["wallpapers"]:
         manifest = release_asset(root, Path("wallpapers-native", pack_id, "manifest.json"),
                                  wallpapers, public_only=not include_external)
@@ -162,7 +180,78 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wallpapers=None):
+
+def verify_reviewed_wallpaper_release(root, library, native_receipt):
+    """Verify whole source-compiled release records after copy and PE checks.
+
+    The registry is owner-approved exact shipped content, independent of
+    permissive historical installer migration fingerprints. Four audited
+    Atlas records may reuse a device; other official records may run only
+    in a fresh ordinary worker. Closed-source code is not source-audited.
+    """
+    registry = json.loads((root / "tools/official-wallpaper-trust.json").read_text(encoding="utf-8"))
+    if registry.get("version") != 2 or native_receipt.get("errors") != []:
+        raise ValueError("Official wallpaper registry or PE verification is invalid")
+    editions = inventory(root)
+    all_ids = set(editions["wallpapers"]) | set(editions["christmasPacks"]) | set(editions["bundlePacks"])
+    records = registry.get("records", [])
+    reusable = {record["id"] for record in records if record.get("route") == "builtinReusable"}
+    if {record["id"] for record in records} != all_ids or reusable != {
+        "afterimage", "carrier", "folio", "tidal-glass"
+    } or not all(record.get("route") in {"builtinReusable", "officialOrdinary"} for record in records):
+        raise ValueError("Official registry scope changed; review release authorization explicitly")
+    included = inventory(root, wallpapers=library)
+    included_ids = set(included["wallpapers"])
+    actual_dirs = {folder.name for folder in library.iterdir() if folder.is_dir()}
+    if actual_dirs != included_ids:
+        raise ValueError("Official installer library edition differs")
+    verified_rows = {row["id"]: row for row in native_receipt["verified"]}
+    if set(verified_rows) != included_ids or len(verified_rows) != len(native_receipt["verified"]):
+        raise ValueError("Official release PE verification does not match edition")
+    for pack_id in sorted(included_ids):
+        folder = library / pack_id
+        if folder.resolve(strict=True) != folder:
+            raise ValueError(f"Official release pack tree differs: {pack_id}")
+        actual_files, actual_subdirs = {}, []
+        for file in folder.rglob("*"):
+            metadata = file.lstat()
+            if (file.is_symlink() or getattr(metadata, "st_file_attributes", 0) & 0x400
+                    or (not file.is_dir() and (not file.is_file() or metadata.st_nlink != 1))):
+                raise ValueError(f"Official release asset is not reviewed: {pack_id}/{file.name}")
+            name = file.relative_to(folder).as_posix()
+            if file.is_dir():
+                actual_subdirs.append(name)
+            else:
+                actual_files[name] = digest(file)
+        exact = [
+            record for record in records
+            if record["id"] == pack_id and record["files"] == actual_files
+            and sorted(record["directories"]) == sorted(actual_subdirs)
+        ]
+        if len(exact) != 1:
+            raise ValueError(f"Official release tree or bytes not reviewed: {pack_id}")
+        record = exact[0]
+        row = verified_rows[pack_id]
+        imports = set(record["imports"])
+        if (row.get("abi") != record["abi"] or row.get("abi") != wallpaper_abi(included, pack_id)
+                or row.get("renderer") != record["renderer"] or row.get("entry") != record["entry"]
+                or row.get("assetsSha256") != record["files"]
+                or row.get("binarySha256") != record["files"][record["entry"]]
+                or set(row.get("imports", [])) != imports
+                or {name for name in actual_files if name.casefold().endswith(".dll")} != {record["entry"]}
+                or not imports or any(module not in {"d3d12.dll", "kernel32.dll", "ole32.dll", "d3dcompiler_47.dll"}
+                     and not re.fullmatch(r"api-ms-win-crt-[a-z0-9-]+\.dll", module) for module in imports)):
+            raise ValueError(f"Official release PE provenance differs: {pack_id}")
+    print(f"{len(included_ids)} exact official wallpaper release records verified")
+
+
+def installer_name(version, *, qa=False, beta=False):
+    edition = "-QA" if qa else ""
+    label = "-beta" if beta else ""
+    return f"Action75-Wallpaper{edition}-Setup-{version}{label}-x64.exe"
+
+
+def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wallpapers=None, beta=False):
     from release_build import validate_receipt
 
     compiler = compiler.resolve(strict=True)
@@ -171,8 +260,7 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
         raise ValueError("The QA installer ID must be a UUID in lowercase hex")
     build, binaries = validate_receipt(root, receipt, qa_id)
     app_version = build["version"]
-    edition = "-QA" if qa_id is not None else ""
-    filename = f"Action75-Wallpaper{edition}-Setup-{app_version}-x64.exe"
+    filename = installer_name(app_version, qa=qa_id is not None, beta=beta)
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".action75-build-", dir=output_dir) as scratch:
         workspace = Path(scratch)
@@ -182,6 +270,8 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
             sys.executable, "-B", root / "tools/verify-native-wallpapers.py", "--builtins",
             "--library-dir", payload / "wallpapers-native", "--report", workspace / "native-pack-assets.json",
         ], check=True)
+        verify_reviewed_wallpaper_release(root, payload / "wallpapers-native",
+                                          json.loads((workspace / "native-pack-assets.json").read_bytes()))
         for relative, source in binaries.items():
             target = payload / relative
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -198,6 +288,8 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
                        f"/DPackEntries={pack_entries}"]
         if qa_id is not None:
             definitions.append(f"/DQaId={qa_id}")
+        if beta:
+            definitions.append("/DBetaBuild=1")
         subprocess.run(
             [str(compiler), "/Q", f"/O{workspace}", *definitions, str(root / "tools/setup.iss")],
             check=True,
@@ -207,26 +299,57 @@ def build_installer(compiler, receipt, output_dir, *, root=ROOT, qa_id=None, wal
     return output
 
 
+def stock_check(record):
+    """Compile a complete release record. Never accept a partial file match."""
+    parents = set()
+    checks = []
+    for name, hashes in record.items():
+        if not re.fullmatch(r"[A-Za-z0-9_][-A-Za-z0-9_.]*(/[A-Za-z0-9_][-A-Za-z0-9_.]*)*", name):
+            raise ValueError(f"Invalid release file name: {name}")
+        if not hashes or not all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes):
+            raise ValueError(f"Invalid release fingerprint: {name}")
+        parents.update(Path(name).parents[:-1])
+        file = name.replace("/", "\\")
+        choices = [f"MatchesFile(Dir + '{file}', '{h}')" for h in hashes]
+        checks.append("(" + " or ".join(choices) + ")")
+    return "(" + " and\n      ".join([f"(Entries = {len(record) + len(parents)})", *checks]) + ")"
+
+
 def write_pack_entries(root, path, *, wallpapers=None):
     lines = []
     guards = []
+    stock = []
     assets = inventory(root, wallpapers=wallpapers)
-    for pack_id in sorted(assets["wallpapers"]):
+    history = assets["bundleFingerprints"]
+    known = set(assets["wallpapers"]) | set(assets["bundlePacks"]) | set(assets["christmasPacks"])
+    if set(history) != known or not all(history.values()):
+        raise ValueError("Every wallpaper needs a release fingerprint")
+    # Inno appends same-AppId installations to the existing uninstall log.
+    # A smaller edition must still shelter edits to every previously owned ID.
+    for pack_id in sorted(known):
         if not re.fullmatch(r"[A-Za-z0-9_-]+", pack_id):
             raise ValueError(f"Invalid wallpaper ID: {pack_id}")
-        directory = rf"wallpapers-native\{pack_id}"
-        # Existing flat imports have no revision wrapper. The licensed edition
-        # must distinguish them from old public water and prior official builds.
-        license_hash = ""
-        if pack_id in assets["bundlePacks"]:
-            license_hash = (digest(root / "BUNDLE-LICENSE.txt")
-                            if "LICENSE.txt" in assets["wallpapers"][pack_id] else "public")
-        guards.append(f"  ProtectImportedPack('{pack_id}', '{license_hash}');")
-        lines.append(
-            rf'''Source: "{{#PayloadDir}}\{directory}\*"; DestDir: "{{app}}\{directory}"; '''
-            rf'''Flags: ignoreversion recursesubdirs createallsubdirs; Check: CanInstallPack('{pack_id}', '{license_hash}')'''
-        )
+        records = list(history.get(pack_id, []))
+        if pack_id in assets["wallpapers"]:
+            directory = rf"wallpapers-native\{pack_id}"
+            folder = (wallpapers or root / "wallpapers-native") / pack_id
+            current = {name: [digest(folder / name)]
+                       for name in wallpaper_files(assets, pack_id, folder)}
+            # Public installers must not overwrite a licensed water pack.
+            if "LICENSE.txt" not in current:
+                records = [r for r in records if "LICENSE.txt" not in r]
+            if not any(r.keys() == current.keys() and all(h[0] in r[n] for n, h in current.items())
+                       for r in records):
+                records.append(current)
+            lines.append(
+                rf'''Source: "{{#PayloadDir}}\{directory}\*"; DestDir: "{{app}}\{directory}"; '''
+                rf'''Flags: ignoreversion recursesubdirs createallsubdirs; Check: CanInstallPack('{pack_id}')'''
+            )
+        match = " or\n    ".join(stock_check(record) for record in records)
+        stock.append(f"  if Id = '{pack_id}' then begin\n    Result := {match};\n    exit;\n  end;")
+        guards.append(f"  ProtectImportedPack('{pack_id}');")
     path.write_text("\n".join(lines) + "\n", encoding="ascii")
+    Path(str(path) + ".stock.iss").write_text("\n".join(stock) + "\n", encoding="ascii")
     # Only compile trusted inventory IDs into the uninstall pass. The notice
     # in data/ can be dismissed or edited, and imports can occur after setup.
     Path(str(path) + ".protect.iss").write_text("\n".join(guards) + "\n", encoding="ascii")
@@ -241,15 +364,16 @@ def main():
     parser.add_argument("--wallpapers", type=Path, help="Verified staging directory for all built-in packs.")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "release")
     parser.add_argument("--qa-id")
+    parser.add_argument("--beta", action="store_true", help="Label the installer without changing upgrade identity.")
     args = parser.parse_args()
     if args.receipt:
         path = build_installer(args.compiler, args.receipt, args.output_dir, qa_id=args.qa_id,
-                               wallpapers=args.wallpapers)
+                               wallpapers=args.wallpapers, beta=args.beta)
     else:
         with tempfile.TemporaryDirectory(prefix="action75-release-") as scratch:
             receipt = build_release(Path(scratch) / "build")
             path = build_installer(args.compiler, receipt, args.output_dir, qa_id=args.qa_id,
-                                   wallpapers=args.wallpapers)
+                                   wallpapers=args.wallpapers, beta=args.beta)
     print(path)
 
 

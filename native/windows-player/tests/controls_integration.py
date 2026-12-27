@@ -1,5 +1,5 @@
 """Isolated per-wallpaper profiles integration; no desktop or physical input."""
-import ctypes,hashlib,json,os,shutil,subprocess,time,uuid
+import ctypes,hashlib,json,shutil,subprocess,time,uuid
 from pathlib import Path
 
 SOURCE=Path(__file__).resolve().parents[3]

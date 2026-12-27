@@ -1,4 +1,5 @@
 #include "VideoBackground.h"
+#include "OptionalGraphics.h"
 
 #include <d3d10.h>
 #include <mfapi.h>
@@ -204,6 +205,10 @@ bool VideoBackground::Open(const std::filesystem::path &file, bool preserveAspec
       state.error = "D3D11 device was created without video support";
       return false;
     }
+    if (!detail::mediaPlatformAvailable()) {
+      state.error = "Video requires Media Foundation (mfplat.dll or a required export is unavailable)";
+      return false;
+    }
     if (!state.check(MFStartup(MF_VERSION, MFSTARTUP_FULL), "Start Media Foundation")) return false;
     state.foundationStarted = true;
     // MF can use the same immediate context from its internal decode threads.
@@ -233,7 +238,12 @@ bool VideoBackground::Open(const std::filesystem::path &file, bool preserveAspec
         !state.check(state.engine->SetPreload(MF_MEDIA_ENGINE_PRELOAD_AUTOMATIC), "Configure video loading") ||
         !state.check(state.engine->SetLoop(TRUE), "Loop video") ||
         !state.target(state.outputWidth, state.outputHeight)) { Close(); return false; }
-    const std::wstring absolute = std::filesystem::absolute(file).wstring();
+    // Win32 file access accepts verbatim paths, but UrlCreateFromPathW
+    // interprets the prefix as a server named "?". Normalize only the URL
+    // form; keep the original asset handle/path for all file validation.
+    std::wstring absolute = std::filesystem::absolute(file).wstring();
+    if (absolute.rfind(LR"(\\?\UNC\)", 0) == 0) absolute = LR"(\\)" + absolute.substr(8);
+    else if (absolute.rfind(LR"(\\?\)", 0) == 0 && absolute.size() >= 7 && absolute[5] == L':') absolute.erase(0, 4);
     DWORD urlSize = 32768;
     std::vector<wchar_t> url(urlSize);
     HRESULT result = UrlCreateFromPathW(absolute.c_str(), url.data(), &urlSize, 0);

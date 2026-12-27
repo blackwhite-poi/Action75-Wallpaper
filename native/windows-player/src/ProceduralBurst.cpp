@@ -251,19 +251,11 @@ bool ProceduralBurst::draw(ID3D11DeviceContext* c,unsigned width,unsigned height
   const float t=std::clamp(float(style_==0?(fluidClock_-h.fluidBorn)/fluidLife():(now-h.born)/duration),0.f,1.f);auto color=hitColor(h.palette);
   Instance base{};base.center[0]=h.x;base.center[1]=h.y;base.center[2]=t;base.center[3]=h.seed;
   for(unsigned k=0;k<3;++k)base.color[k]=color[k];base.data[3]=budget;
-  if(style_==0){for(const auto& p:h.pixels){
-   if(t>=.70f+.30f*p.lifeRand)continue;const auto& body=p.body;Instance i=base;
-   i.center[0]=(body.previousX+(body.x-body.previousX)*fluidFraction_)/1920;
-   i.center[1]=(body.previousY+(body.y-body.previousY)*fluidFraction_)/720;
-   float vx=body.vx,vy=body.vy,speed=std::hypot(vx,vy),tx=p.tx,ty=p.ty;
-   if(speed>1){float sign=tx*vx+ty*vy<0?-1.f:1.f;tx=tx*.7f+sign*vx/speed*.3f;ty=ty*.7f+sign*vy/speed*.3f;}
-   float length=std::max(std::hypot(tx,ty),.001f);i.shape[0]=tx/length;i.shape[1]=ty/length;
+  if(style_==0){
    const float thinning=1-filmTear_*.45f*smooth((t-.42f)/.55f);
-   i.shape[2]=p.size*filmSpread_*2*thinning/(diameter_*appearance_.scale);i.shape[3]=1+std::min(.8f,speed/250)*.55f*filmStretch_;
-   i.motion[2]=p.shade;i.motion[3]=p.opacity;
-   i.data[0]=p.lifeRand;i.data[1]=p.fadeRand;i.data[2]=std::clamp((-.6f*body.nx-.8f*body.ny)*.55f,0.f,.55f);
-   upload_.push_back(i);
-  }}
+   detail::appendProceduralFluidInstances(upload_,base,h.pixels,t,fluidFraction_,
+     filmSpread_,filmStretch_,thinning,diameter_*appearance_.scale);
+  }
   else{
    const float growth=std::clamp(t/.82f,0.f,1.f);
    float radius=.018f+.39f*smooth(growth),angle=h.seed*2*Pi+t*.48f*arcSweep_,head=h.seed*2*Pi+t*4.1f*arcSweep_;

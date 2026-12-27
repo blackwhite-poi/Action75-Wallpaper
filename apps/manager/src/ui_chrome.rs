@@ -1,7 +1,7 @@
 use crate::ui_style;
 use action75_manager::storage::InterfaceTheme;
 use eframe::egui::{
-    self, Align2, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2,
+    self, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, vec2,
 };
 
 #[derive(Clone, Copy)]
@@ -22,50 +22,57 @@ pub enum Icon {
     CloseWindow,
 }
 
-pub fn navigation(
-    ui: &mut Ui,
-    name: &str,
-    glyph: Icon,
-    selected: bool,
-    enabled: bool,
-    height: f32,
-) -> Response {
-    ui.add_enabled_ui(enabled, |ui| {
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
-        response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, name)
+mod rail;
+pub use rail::{navigation, navigation_slots};
+
+mod library_search;
+pub use library_search::library_search;
+pub(crate) mod input;
+
+const WORDMARK: &str = "Action75 Wordmark";
+
+/// Use only locally installed fonts and fall back to the existing UI family.
+pub fn register_wordmark(fonts: &mut egui::FontDefinitions) {
+    static FONT: std::sync::OnceLock<Option<std::sync::Arc<egui::FontData>>> = std::sync::OnceLock::new();
+    let face = FONT.get_or_init(|| {
+        [r"C:\Windows\Fonts\GOTHIC.TTF", r"C:\Windows\Fonts\segoeui.ttf"]
+            .iter()
+            .find_map(|path| std::fs::read(path).ok())
+            .map(|bytes| egui::FontData::from_owned(bytes).into())
+    });
+    if let Some(face) = face {
+        fonts.font_data.insert(WORDMARK.to_owned(), face.clone());
+        let mut stack = fonts.families[&egui::FontFamily::Proportional].clone();
+        stack.insert(0, WORDMARK.to_owned());
+        fonts.families.insert(egui::FontFamily::Name(WORDMARK.into()), stack);
+    }
+}
+
+pub fn wordmark(ui: &mut Ui, name: &str) {
+    let family = egui::FontFamily::Name(WORDMARK.into());
+    let font = if ui.fonts(|f| f.definitions().families.contains_key(&family)) {
+        FontId::new(15., family)
+    } else {
+        FontId::proportional(15.)
+    };
+    let foreground = ui.visuals().text_color();
+    let (alpha, suffix_alpha) = if ui.visuals().dark_mode {
+        (0.76, 0.86)
+    } else {
+        (0.84, 0.92)
+    };
+    let (product, suffix) = name.split_at(name.find(' ').unwrap_or(name.len()));
+    let mut job = egui::text::LayoutJob::default();
+    for (part, gap, opacity) in [(product, 0., alpha), (suffix, 1., alpha * suffix_alpha)] {
+        job.append(part, gap, egui::TextFormat {
+            font_id: font.clone(),
+            color: foreground.gamma_multiply(opacity),
+            line_height: Some(20.),
+            extra_letter_spacing: 0.09,
+            ..Default::default()
         });
-        let amount = ui_style::animate(
-            ui.ctx(),
-            response.id.with("selected"),
-            selected,
-            ui_style::PAGE,
-        );
-        let hover = ui_style::animate(
-            ui.ctx(),
-            response.id.with("hover"),
-            response.hovered() && enabled,
-            ui_style::FEEDBACK,
-        );
-        ui_style::nav_wash(ui, rect, amount.max(hover * 0.25));
-        let color = if selected || response.hovered() {
-            ui.visuals().text_color()
-        } else {
-            ui.visuals().weak_text_color()
-        };
-        paint_icon(ui, glyph, rect.center() - vec2(0., 12.), 24., color);
-        ui.painter().text(
-            rect.center() + vec2(0., 21.),
-            Align2::CENTER_CENTER,
-            name,
-            FontId::proportional(13.),
-            color,
-        );
-        focus_outline(ui, &response);
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    })
-    .inner
+    }
+    ui.add(egui::Label::new(job).selectable(false));
 }
 
 pub fn icon_button(ui: &mut Ui, glyph: Icon, name: &str, size: f32) -> Response {
@@ -85,57 +92,86 @@ pub fn icon_button(ui: &mut Ui, glyph: Icon, name: &str, size: f32) -> Response 
             ui.visuals().selection.bg_fill.gamma_multiply(hover * 0.65),
         );
     }
-    paint_icon(
-        ui,
-        glyph,
-        rect.center(),
-        size * 0.59,
-        ui.visuals().text_color(),
-    );
+    let ink = ui.visuals().text_color();
+    let (icon_size, color) = match glyph {
+        Icon::Navigation => {
+            let idle = if ui.visuals().dark_mode { 0.80 } else { 0.86 };
+            let secondary = ui_style::mix(ink, ui.visuals().weak_text_color(), 0.4);
+            (17., ui_style::mix(secondary, ink, hover).gamma_multiply(egui::lerp(idle..=1., hover)))
+        }
+        Icon::Refresh => (size * 0.59, ink.gamma_multiply(0.8 + 0.2 * hover)),
+        _ => (size * 0.59, ink),
+    };
+    paint_icon(ui, glyph, rect.center(), icon_size, color);
     focus_outline(ui, &response);
     response
         .on_hover_text(name)
         .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn theme_key(ui: &mut Ui, theme: InterfaceTheme, selected: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(28., 29.), Sense::click());
-    let label = theme_name(theme);
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
-    });
-    let amount = ui_style::animate(
-        ui.ctx(),
-        response.id.with("press"),
-        response.is_pointer_button_down_on(),
-        ui_style::FEEDBACK,
-    );
-    let key = Rect::from_center_size(rect.center() + vec2(0., amount), vec2(17., 15.));
-    let (face, base) = match theme {
-        InterfaceTheme::Paper => (Color32::from_gray(246), Color32::from_gray(169)),
-        InterfaceTheme::Graphite => (Color32::from_gray(57), Color32::from_gray(27)),
+/// The default follows the preview. Fixed themes keep a neutral interface
+/// while still showing the unmodified artwork.
+pub fn theme_menu(ui: &mut Ui, current: Option<InterfaceTheme>, framed: bool)
+    -> (Response, Option<action75_manager::storage::InterfaceEdit>)
+{
+    let label = |theme| match theme {
+        None => "跟随壁纸",
+        Some(InterfaceTheme::Paper) => "浅色",
+        Some(InterfaceTheme::Graphite) => "深色",
     };
-    ui.painter()
-        .rect_filled(key.translate(vec2(0., (1.7 - amount).max(0.))), 4, base);
-    ui.painter().rect_filled(key, 4, face);
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_stroke(
-            key.expand(3.),
-            6,
-            Stroke::new(1_f32, ui.visuals().weak_text_color()),
-            StrokeKind::Inside,
-        );
-    }
-    response
-        .on_hover_text(label)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-pub fn theme_name(theme: InterfaceTheme) -> &'static str {
-    match theme {
-        InterfaceTheme::Paper => "纸白",
-        InterfaceTheme::Graphite => "石墨灰",
-    }
+    let title = action75_manager::i18n::tr(label(current));
+    let ink = ui.visuals().text_color();
+    let text = ui.painter().layout_no_wrap(title.clone(), FontId::proportional(13.), ink);
+    let width = (text.size().x + 52.).max(if framed { 108. } else { 78. });
+    let (rect, button) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
+    let button = button.on_hover_cursor(egui::CursorIcon::PointingHand);
+    button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), &title));
+    let p = ui.painter();
+    let hovered = ui_style::animate(ui.ctx(), button.id.with("theme"), button.hovered(), 0.14);
+    let wash = if framed { 0.065 } else { 0. };
+    p.rect_filled(rect, 8, ink.gamma_multiply(wash + 0.065 * hovered));
+    let color = match current {
+        None => crate::frost::accent(ui),
+        Some(InterfaceTheme::Paper) => Color32::from_rgb(228, 242, 255),
+        Some(InterfaceTheme::Graphite) => Color32::from_rgb(35, 42, 59),
+    };
+    let left = rect.center().x - text.size().x / 2.;
+    let dot = egui::pos2(left - 12., rect.center().y);
+    p.circle_filled(dot, 5.4, color);
+    p.circle_stroke(dot, 5.4, Stroke::new(0.8_f32, ink.gamma_multiply(0.38)));
+    let start = egui::pos2(left, rect.center().y - text.mesh_bounds.center().y);
+    p.galley_with_override_text_color(start, text, ink.gamma_multiply(0.85));
+    let end = egui::pos2(2. * rect.center().x - left + 12., rect.center().y);
+    p.add(egui::Shape::line(vec![end - vec2(3., 1.5), end + vec2(0., 1.5), end + vec2(3., -1.5)],
+        Stroke::new(1_f32, ink.gamma_multiply(0.75))));
+    focus_outline(ui, &button);
+    let mut choice = None;
+    egui::Popup::menu(&button).show(|ui| {
+        action75_manager::popup_style::menu(ui, |ui| {
+            ui.set_min_width(width.max(118.));
+            for theme in [None, Some(InterfaceTheme::Paper), Some(InterfaceTheme::Graphite)] {
+                let active = theme == current;
+                let text = egui::RichText::new(label(theme)).size(13.);
+                let text = if active { text.color(crate::frost::accent(ui)) } else { text };
+                let key = ui.add_sized([ui.available_width(), 29.], egui::Button::new(text)
+                    .fill(ink.gamma_multiply(if active { 0.08 } else { 0. }))
+                    .corner_radius(7).stroke(Stroke::NONE));
+                if active {
+                    let c = key.rect.left_center() + vec2(11., 0.);
+                    ui.painter().add(egui::Shape::line(vec![c - vec2(4., 0.), c + vec2(-1., 3.), c + vec2(5., -3.)],
+                        Stroke::new(1.25_f32, crate::frost::accent(ui))));
+                }
+                if key.clicked() {
+                    if !active {
+                        use action75_manager::storage::InterfaceEdit;
+                        choice = Some(theme.map_or(InterfaceEdit::FollowWallpaper, InterfaceEdit::Theme));
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    (button, choice)
 }
 
 /// Draw the caption actions in the right-to-left top bar.
@@ -163,7 +199,7 @@ pub fn window_buttons(ui: &mut Ui, maximized: bool) {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
             });
             let pressed = response.is_pointer_button_down_on();
-            let mut color = ui.visuals().text_color();
+            let mut color = ui.visuals().text_color().gamma_multiply(if response.hovered() || pressed { 1. } else { 0.80 });
             if response.hovered() || pressed {
                 let fill = if matches!(icon, Icon::CloseWindow) {
                     color = Color32::WHITE;
@@ -180,7 +216,7 @@ pub fn window_buttons(ui: &mut Ui, maximized: bool) {
                 };
                 ui.painter().rect_filled(rect, 5, fill);
             }
-            paint_icon(ui, icon, rect.center(), 20., color);
+            paint_icon(ui, icon, rect.center(), 18., color);
             focus_outline(ui, &response);
             if response.on_hover_text(label).clicked() {
                 ui.ctx().send_viewport_cmd(command);
@@ -190,254 +226,149 @@ pub fn window_buttons(ui: &mut Ui, maximized: bool) {
 }
 
 pub fn search(ui: &mut Ui, query: &mut String) -> Response {
-    let id = ui.make_persistent_id("wallpaper-search");
-    let expanded = id.with("expanded");
-    let mut open = !query.is_empty() || ui.data(|d| d.get_temp::<bool>(expanded).unwrap_or(false));
-    let shortcut = ui.is_enabled()
-        && !ui.ctx().wants_keyboard_input()
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash));
-    if shortcut {
-        ui.input_mut(|i| {
-            i.events
-                .retain(|e| !matches!(e,egui::Event::Text(t) if t=="/"))
-        });
-    }
-    let (area, _) =
-        ui.allocate_exact_size(vec2(ui.available_width().max(80.), 27.), Sense::hover());
-    let t = ui_style::animate(ui.ctx(), id.with("slide"), open, ui_style::PANEL);
-    let left = egui::lerp((area.right() - 27.)..=area.left(), t);
-    let icon = Rect::from_min_size(egui::pos2(left, area.top()), vec2(27., 27.));
-    let mut button = ui
-        .interact(icon, id.with("icon"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    button.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "搜索壁纸")
-    });
-    paint_icon(
-        ui,
-        Icon::Search,
-        icon.center(),
-        17.,
-        if button.hovered() {
-            ui.visuals().text_color()
-        } else {
-            ui.visuals().weak_text_color()
-        },
-    );
-    if t > 0. {
-        ui.painter().hline(
-            left..=area.right(),
-            area.bottom() - 1.,
-            Stroke::new(
-                1_f32,
-                ui.visuals().weak_text_color().gamma_multiply(t * 0.65),
-            ),
-        );
-    }
-
-    let focus = shortcut || button.clicked();
-    let escaping = open
-        && ui.is_enabled()
-        && (ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id))
-            || !ui.ctx().wants_keyboard_input())
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    let outside = ui.input(|i| {
-        i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !area.contains(p))
-    });
-    if escaping || (outside && query.is_empty()) {
-        if escaping && !query.is_empty() {
-            query.clear();
-            button.mark_changed();
-        }
-        ui.memory_mut(|m| m.surrender_focus(id));
-        open = false;
-    } else if focus {
-        open = true;
-    }
-    ui.data_mut(|d| d.insert_temp(expanded, open));
-    if !open {
-        return button.on_hover_text("按 / 搜索");
-    }
-
-    // Keep the edit alive at full width while its clip and icon slide left.
-    // Give it focus after creation, including the first frame at zero reveal.
-    let field = Rect::from_min_max(area.min + vec2(27., 0.), area.max - vec2(23., 0.));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(field)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    child.set_clip_rect(
-        ui.clip_rect()
-            .intersect(field)
-            .intersect(Rect::from_min_max(
-                egui::pos2(icon.right().min(area.right()), area.top()),
-                area.max,
-            )),
-    );
-    let mut response = child.add_sized(
-        field.size(),
-        egui::TextEdit::singleline(query)
-            .layouter(&mut action75_manager::i18n::editable)
-            .id(id)
-            .frame(false)
-            .hint_text("搜索壁纸"),
-    );
-    if focus {
-        response.request_focus();
-        ui.ctx().request_repaint();
-    }
-    if !query.is_empty() && t > 0.9 {
-        let clear = Rect::from_center_size(
-            egui::pos2(area.right() - 11., area.center().y),
-            vec2(22., 22.),
-        );
-        let reset = ui
-            .interact(clear, id.with("clear"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text("清空搜索");
-        paint_icon(
-            ui,
-            Icon::CloseWindow,
-            clear.center(),
-            13.,
-            ui.visuals().weak_text_color(),
-        );
-        if reset.clicked() {
-            query.clear();
-            response.mark_changed();
-            response.request_focus();
-        }
-    }
-    response
+    let width = ui.available_width().clamp(36., 206.);
+    library_search(ui, query, width)
 }
 
-pub fn preview_button(ui: &mut Ui, shown: bool) -> bool {
-    let width = if action75_manager::i18n::english() { 116. } else { 82. };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
-    let label = if shown {
-        "收起预览"
-    } else {
-        "展开预览"
-    };
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
-    let t = ui_style::animate(
-        ui.ctx(),
-        response.id.with("chevron"),
-        shown,
-        ui_style::PANEL,
+#[derive(Clone, Copy)]
+pub enum GalleryButton {
+    Category(bool),
+    Favorites(bool),
+    Preview(bool),
+    Online,
+}
+
+/// The measured, localized text determines both the hit area and the text position.
+/// Keep the preview chevron and filter indicator inside the same fixed-height row.
+pub fn gallery_button(ui: &mut Ui, label: &str, kind: GalleryButton) -> bool {
+    library_item(ui, label, kind, None).clicked()
+}
+
+pub fn category(ui: &mut Ui, label: &str, active: bool, count: Option<usize>) -> Response {
+    library_item(ui, label, GalleryButton::Category(active), count)
+}
+
+fn library_item(ui: &mut Ui, label: &str, kind: GalleryButton, count: Option<usize>) -> Response {
+    let selected = matches!(kind, GalleryButton::Category(true) | GalleryButton::Favorites(true));
+    let title = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(14.),
+        Color32::WHITE,
     );
-    let color = if response.hovered() {
-        ui.visuals().text_color()
-    } else {
-        ui.visuals().weak_text_color()
-    };
-    let p = rect.left_center() + vec2(10., 0.);
-    let dy = 2. * (2. * t - 1.);
-    ui.painter().add(egui::Shape::line(
-        vec![p + vec2(-5., dy), p - vec2(0., dy), p + vec2(5., dy)],
-        Stroke::new(1.35_f32, color),
+    let icon_width = if matches!(kind, GalleryButton::Category(_)) { 0. } else { 21. };
+    let tally = count.map(|n|ui.painter().layout_no_wrap(
+        n.to_string(),FontId::proportional(12.),Color32::WHITE,
     ));
-    ui.painter().text(
-        p + vec2(14., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.),
-        color,
+    let extra = tally.as_ref().map_or(0., |t| t.size().x + 6.);
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(title.size().x + icon_width + 16. + extra, 32.),
+        Sense::click(),
     );
+    response.widget_info(|| match kind {
+        GalleryButton::Category(_) | GalleryButton::Favorites(_) => {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label)
+        }
+        _ => egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label),
+    });
+    let ink = ui.visuals().text_color();
+    let muted = ui.visuals().weak_text_color();
+    let accent = crate::frost::accent(ui);
+    let segmented = matches!(kind, GalleryButton::Category(_));
+    let color = if segmented {
+        let lit = ui_style::animate(ui.ctx(), response.id.with("ink"), selected, 0.18);
+        ui_style::mix(if response.hovered() { ink } else { muted }, accent, lit)
+    } else if selected {
+        ui_style::mix(ink, accent, 0.45)
+    } else if response.hovered() {
+        ink
+    } else if matches!(kind, GalleryButton::Category(_) | GalleryButton::Favorites(_)) {
+        muted
+    } else {
+        ui_style::mix(ink, muted, 0.22)
+    };
+    let center = rect.left_center() + vec2(14., 0.);
+    let p = ui.painter();
+    let highlight = if segmented { !selected && response.hovered() } else { selected || response.hovered() };
+    let focus = ui_style::animate(ui.ctx(), response.id.with("fill"), highlight, ui_style::FEEDBACK);
+    if focus > 0. {
+        let fill = if selected && !segmented { accent.gamma_multiply(0.17) } else { ink.gamma_multiply(0.06) };
+        p.rect_filled(rect, 9, fill.gamma_multiply(focus));
+    }
+    match kind {
+        GalleryButton::Category(_) => {}
+        GalleryButton::Favorites(_) => {
+            for side in [-1., 1.] {
+                p.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [
+                        center + vec2(0., -3.4),
+                        center + vec2(6.2 * side, -10.1),
+                        center + vec2(11.5 * side, -0.6),
+                        center + vec2(0., 6.2),
+                    ],
+                    false,
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.25_f32, color),
+                ));
+            }
+        }
+        GalleryButton::Online => {
+            let stroke = Stroke::new(1.1_f32, color);
+            p.circle_stroke(center, 7., stroke);
+            p.add(egui::Shape::ellipse_stroke(center, vec2(3.3, 7.), stroke));
+            p.hline((center.x - 7.)..=(center.x + 7.), center.y, stroke);
+        }
+        GalleryButton::Preview(shown) => {
+            let t = ui_style::animate(ui.ctx(), response.id.with("chevron"), shown, ui_style::PANEL);
+            let dy = 2. * (2. * t - 1.);
+            p.add(egui::Shape::line(
+                vec![center + vec2(-4.5, dy), center - vec2(0., dy), center + vec2(4.5, dy)],
+                Stroke::new(1.3_f32, color),
+            ));
+        }
+    }
+    // Match the center of the painted glyphs to the globe, including at
+    // fractional DPI. Line boxes include asymmetric CJK font leading.
+    let origin = rect.left_center() + vec2(8. + icon_width, -title.mesh_bounds.center().y);
+    p.galley_with_override_text_color(origin, title, color);
+    if let Some(tally) = tally {
+        let corner = rect.right_center() - vec2(tally.size().x + 8., tally.mesh_bounds.center().y);
+        p.galley_with_override_text_color(corner, tally, color.gamma_multiply(0.8));
+    }
     focus_outline(ui, &response);
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn favorite_button(
-    ui: &mut Ui,
-    center: Pos2,
-    id: &str,
-    liked: bool,
-    hover: f32,
-    preview: Option<&crate::gallery_previews::Preview>,
-) -> bool {
-    let rect = Rect::from_center_size(center, vec2(26., 24.));
+pub fn favorite_button(ui: &mut Ui, center: Pos2, id: &str, liked: bool, hover: f32) -> bool {
+    let rect = Rect::from_center_size(center, vec2(32., 32.));
     let response = ui.interact(rect, ui.id().with(("favorite", id)), Sense::click());
-    let label = if liked {
-        "取消喜欢"
-    } else {
-        "添加到喜欢"
-    };
+    let label = if liked { "取消喜欢" } else { "添加到喜欢" };
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), liked, label)
     });
     let keyboard_focus = response.has_focus() && !ui.input(|i| i.pointer.has_pointer());
-    let alpha = if keyboard_focus || response.hovered() {
-        1.
-    } else {
-        hover
-    };
-    if alpha <= 0. {
-        return response.clicked();
-    }
-    let dark = ui.visuals().dark_mode;
-    let tint = if dark {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(104, 113, 134)
-    };
-    let glass = Rect::from_center_size(center, vec2(23., 23.));
-    let painter = ui.painter();
-    let strength = if response.hovered() { 0.16 } else { 0.09 };
-    // Keep the icon readable on both light and dark covers.
-    let backing = if dark { Color32::BLACK } else { Color32::WHITE };
-    painter.circle_filled(center, 11.5, backing.gamma_multiply(0.34 * alpha));
-    painter.circle_filled(center, 11.5, tint.gamma_multiply(strength * alpha));
-    if let Some(preview) = preview {
-        let texture = preview.glass.get_or_init(|| {
-            ui.ctx().load_texture(
-                "favorite glass",
-                preview.frost.clone(),
-                egui::TextureOptions::LINEAR,
-            )
-        });
-        painter.add(
-            egui::epaint::RectShape::filled(glass, 12, Color32::WHITE.gamma_multiply(0.48 * alpha))
-                .with_texture(
-                    texture.id(),
-                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
-                ),
-        );
-    }
-    painter.circle_stroke(
-        center,
-        11.5,
-        Stroke::new(0.8_f32, tint.gamma_multiply(0.19 * alpha)),
-    );
-    let color = if liked {
-        if dark {
-            Color32::from_rgb(255, 159, 179)
-        } else {
-            Color32::from_rgb(215, 83, 114)
+    let alpha = if keyboard_focus || response.hovered() { 1. } else { hover };
+    if alpha > 0. {
+        if response.hovered() {
+            ui.painter().rect_filled(rect, 8, Color32::from_white_alpha(20));
         }
-    } else {
-        ui.visuals().text_color()
+        let color = if liked {
+            let accent = crate::frost::accent(ui);
+            if ui.visuals().dark_mode { accent } else {
+                ui_style::mix(Color32::WHITE, accent, 0.4)
+            }
+        } else {
+            Color32::WHITE
+        };
+        let radius = if response.is_pointer_button_down_on() { 5. } else { 5.8 };
+        paint_heart(ui, center, radius, color.gamma_multiply(alpha), liked);
     }
-    .gamma_multiply(
-        alpha
-            * if liked || response.hovered() {
-                0.85
-            } else {
-                0.60
-            },
-    );
-    let radius = if response.is_pointer_button_down_on() {
-        6.
-    } else if response.hovered() {
-        6.6
-    } else {
-        6.2
-    };
+    if keyboard_focus {
+        focus_outline(ui, &response);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+fn paint_heart(ui: &Ui, center: Pos2, radius: f32, color: Color32, liked: bool) {
     // Use finite tangents at the notch and tip to avoid long stroke joins.
     let notch = vec2(0., -0.46);
     let side = vec2(1., -0.31);
@@ -471,13 +402,6 @@ pub fn favorite_button(
         points,
         Stroke::new(1.35_f32, color),
     ));
-    if keyboard_focus {
-        focus_outline(ui, &response);
-    }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label)
-        .clicked()
 }
 
 fn focus_outline(ui: &Ui, response: &Response) {
@@ -508,67 +432,50 @@ pub fn paint_icon(ui: &Ui, icon: Icon, center: Pos2, size: f32, color: Color32) 
     };
     match icon {
         Icon::Navigation => {
-            painter.rect_stroke(
-                Rect::from_min_max(p(2., 4.), p(22., 20.)),
-                2,
-                stroke,
-                StrokeKind::Inside,
+            let stroke = Stroke::new(1.7 * scale, color);
+            painter.add(
+                egui::epaint::RectShape::stroke(
+                    Rect::from_min_max(p(3., 4.), p(21., 20.)),
+                    1,
+                    stroke,
+                    StrokeKind::Middle,
+                )
+                .with_round_to_pixels(false),
             );
-            line([9., 4.], [9., 20.]);
+            painter.line_segment([p(15., 4.), p(15., 20.)], stroke);
         }
         Icon::Library => {
-            path(&[
-                [4., 15.5],
-                [6., 14.6],
-                [8.3, 11.3],
-                [10.5, 10.5],
-                [12.5, 11.3],
-                [15.1, 14.6],
-                [17., 15.5],
-                [20., 15.5],
-            ]);
-            line([6., 19.], [18., 19.]);
-            painter.circle_stroke(p(16.3, 7.8), 1.55 * scale, stroke);
+            for (x, y) in [(3., 3.), (14., 3.), (3., 14.), (14., 14.)] {
+                painter.add(egui::epaint::RectShape::stroke(Rect::from_min_max(p(x, y), p(x + 7., y + 7.)),
+                    1, stroke, StrokeKind::Middle).with_round_to_pixels(false));
+            }
         }
         Icon::Calibration => {
-            for (x, y, dx, dy) in [
-                (4.5, 4.5, 1., 1.),
-                (19.5, 4.5, -1., 1.),
-                (4.5, 19.5, 1., -1.),
-                (19.5, 19.5, -1., -1.),
-            ] {
-                path(&[
-                    [x, y + 3.6 * dy],
-                    [x, y + 1.35 * dy],
-                    [x + 1.35 * dx, y],
-                    [x + 3.6 * dx, y],
-                ]);
+            painter.add(egui::epaint::RectShape::stroke(
+                Rect::from_min_max(p(2., 5.), p(22., 19.)), 3, stroke, StrokeKind::Middle,
+            ).with_round_to_pixels(false));
+            for y in [9., 12.] {
+                for x in [6., 10., 14., 18.] {
+                    painter.circle_filled(p(x, y), 0.92 * scale, color);
+                }
             }
-            painter.circle_filled(p(12., 12.), 1.1 * scale, color);
+            line([8., 15.5], [16., 15.5]);
         }
         Icon::Devices => {
-            path(&[
-                [4., 15.],
-                [4., 7.],
-                [5.5, 5.5],
-                [18.5, 5.5],
-                [20., 7.],
-                [20., 14.],
-                [18.5, 15.5],
-                [9.5, 15.5],
-            ]);
+            painter.add(egui::epaint::RectShape::stroke(Rect::from_min_max(p(3., 4.5), p(21., 16.)),
+                2, stroke, StrokeKind::Middle).with_round_to_pixels(false));
             line([12., 16.], [12., 19.5]);
             line([8.5, 19.5], [15.5, 19.5]);
         }
         Icon::Performance => {
-            path(&[[4.5, 5.], [4.5, 18.5], [20., 18.5]]);
-            path(&[[7.5, 14.], [11., 10.5], [14., 13.], [19.5, 6.5]]);
+            path(&[[3., 3.], [3., 20.], [21., 20.]]);
+            path(&[[6., 14.], [10., 9.], [14., 12.], [21., 4.]]);
         }
         Icon::Settings => {
-            for (x, middle) in [(8., 10.5), (16., 13.5)] {
-                line([x, 4.5], [x, middle - 2.]);
-                line([x, middle + 2.], [x, 19.5]);
-                line([x - 2., middle], [x + 2., middle]);
+            for (x, y) in [(9., 6.), (14., 12.), (7., 18.)] {
+                line([3., y], [x - 2., y]);
+                line([x + 2., y], [21., y]);
+                painter.circle_stroke(p(x, y), 2. * scale, stroke);
             }
         }
         Icon::Search => {
@@ -670,9 +577,9 @@ mod search_tests {
             ]
         };
         assert!(!frame(0., vec![]).2);
-        assert!(!frame(0.1, pointer(165., true)).2);
+        assert!(!frame(0.1, pointer(25., true)).2);
         assert_eq!(
-            frame(0.2, pointer(165., false)),
+            frame(0.2, pointer(25., false)),
             ("".into(), false, true, true)
         );
         assert_eq!(
@@ -685,7 +592,7 @@ mod search_tests {
         frame(1.1, pointer(167., true));
         assert_eq!(
             frame(1.2, pointer(167., false)),
-            ("".into(), true, true, true)
+            ("".into(), true, true, false)
         );
         assert!(!frame(1.3, pointer(310., true)).2);
         frame(1.4, pointer(310., false));

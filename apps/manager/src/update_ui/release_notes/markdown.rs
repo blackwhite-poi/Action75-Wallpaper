@@ -100,7 +100,7 @@ pub(super) fn body(ui: &mut Ui, title: Option<&str>, text: &str, accent: Color32
     if let Some(title) = title {
         label(
             ui,
-            LayoutJob::simple(title.to_owned(), FontId::proportional(20.), ink, 0.),
+            LayoutJob::simple(title.to_owned(), FontId::proportional(16.), ink, 0.),
         );
         ui.add_space(6.);
     }
@@ -109,7 +109,7 @@ pub(super) fn body(ui: &mut Ui, title: Option<&str>, text: &str, accent: Color32
     if text.lines().nth(1024).is_some() {
         label(
             ui,
-            LayoutJob::simple(text.to_owned(), FontId::proportional(15.), ink, 0.),
+            LayoutJob::simple(text.to_owned(), FontId::proportional(13.), ink, 0.),
         );
         return;
     }
@@ -143,15 +143,15 @@ pub(super) fn body(ui: &mut Ui, title: Option<&str>, text: &str, accent: Color32
             gap = false;
         }
         let mut format = TextFormat {
-            font_id: FontId::proportional(15.),
+            font_id: FontId::proportional(13.),
             color: ink,
-            line_height: Some(23.),
+            line_height: Some(21.),
             ..Default::default()
         };
         let indent = match kind {
             Kind::Heading => {
-                format.font_id = FontId::proportional(18.);
-                format.line_height = Some(28.);
+                format.font_id = FontId::proportional(15.);
+                format.line_height = Some(24.);
                 0.
             }
             Kind::Quote => {

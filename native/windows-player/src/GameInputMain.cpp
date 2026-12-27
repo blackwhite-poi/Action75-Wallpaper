@@ -22,23 +22,11 @@ bool elevated() {
            elevation.TokenIsElevated != 0;
 }
 
-PlayerConfig captureMapping() {
-    PlayerConfig config;
-    config.deviceGroup = DeviceGroup;
-    for (std::uint16_t usage = 4; usage <= 0xe7; ++usage)
-        config.keys.push_back({{}, usage, 0, 0});
-    // RawKeyboard derives the firmware Fn event from these two positions.
-    // Only the usages are sent; the ordinary player applies its own mapping.
-    config.keys[0xe4 - 4].code = "ControlRight";
-    config.keys[0xe6 - 4].code = "AltRight";
-    return config;
-}
-
 class Capture {
 public:
     explicit Capture(HANDLE pipe)
-        : pipe_(pipe), keyboard_(captureMapping(), [this](const KeyEvent& edge) {
-            send(edge.down ? Kind::Down : Kind::Up, static_cast<std::uint8_t>(edge.usage));
+        : pipe_(pipe), keyboard_(PlayerConfig::captureMapping(DeviceGroup), [this](const KeyEvent& edge) {
+            send(edge.down ? Kind::Down : Kind::Up, static_cast<std::uint8_t>(edge.usage), edge.messageTime);
         }) {}
 
     ~Capture() {
@@ -89,9 +77,9 @@ public:
     }
 
 private:
-    void send(Kind kind, std::uint8_t usage = 0) {
+    void send(Kind kind, std::uint8_t usage = 0, DWORD messageTime = 0) {
         if (stopping_) return;
-        outgoing_ = {kind, usage};
+        outgoing_ = {kind, usage, 0, messageTime};
         DWORD sent{};
         if (WriteFile(pipe_, &outgoing_, sizeof(outgoing_), &sent, &write_) &&
             sent == sizeof(outgoing_)) return;
@@ -118,6 +106,10 @@ private:
                     self->keyboard_.refreshDevices();
                     self->locked_ = false;
                 }
+            } else if (message == WM_POWERBROADCAST && w == PBT_APMRESUMEAUTOMATIC) {
+                self->keyboard_.resetInput(false);
+                self->keyboard_.refreshDevices();
+                self->send(Kind::Reset);
             } else if (!self->locked_) {
                 self->keyboard_.process(message, w, l);
             }

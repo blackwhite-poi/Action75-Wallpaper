@@ -2,6 +2,7 @@
 
 #include "Dx12Output.h"
 #include "PlayerConfig.h"
+#include "PreviewPipeWriter.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -15,34 +16,29 @@ class PreviewStream {
 public:
   static constexpr unsigned Width = 768, Height = 288, Fps = 30;
 
-  explicit PreviewStream(HANDLE pipe) : pipe_(pipe) {
-    if (GetFileType(pipe_) != FILE_TYPE_PIPE)
-      throw std::runtime_error("Preview requires a pipe on stdout");
+  explicit PreviewStream(HANDLE pipe) : writer_(pipe, WireBytes) {}
+  void requestStop() noexcept { writer_.requestStop(); }
+  bool connected() const noexcept { return writer_.connected(); }
+  bool fenceCommand(std::string_view action, std::chrono::milliseconds budget) {
+    return writer_.fenceCommand(action, budget);
   }
+  void resumeSource(bool changed) { writer_.resumeSource(changed); }
+  void discardPending() { writer_.discardPending(); }
 
-  // A static scene has no render deadline. A null write checks for a closed
-  // reader without adding a byte to the stream or redrawing the wallpaper.
-  bool connected() const noexcept {
-    DWORD sent = 0;
-    return WriteFile(pipe_, "", 0, &sent, nullptr) != FALSE;
-  }
-
-  template<class Output> bool send(Output &output, std::string &error) const {
+  template<class Output> bool send(Output &output, std::string &error) {
     const std::array<std::uint32_t, 2> size = {output.width(), output.height()};
     if (size[0] != Width || size[1] != Height)
       return false;
+    if (!connected()) return false;
     return output.readFrame([&](UINT pitch, BYTE *pixels) {
-      // Little-endian width and height followed by the actual RGBA8 target.
-      // Preserve premultiplied alpha exactly as supplied to the compositor.
-      if (!write(size.data(), sizeof(size)))
-        return false;
       constexpr DWORD stride = Width * 4;
-      if (pitch == stride)
-        return write(pixels, stride * Height);
-      for (unsigned row = 0; row < Height; ++row)
-        if (!write(pixels + row * pitch, stride))
-          return false;
-      return true;
+      if (pitch < stride) return false;
+      // GPU mapping remains on its owning render thread. Copy into the fixed
+      // owned queue before returning/unmapping. A blocked reader can retain
+      // only its in-flight frame and the latest one, never unbounded history.
+      return writer_.submit([&](std::uint8_t* wire) {
+        encodePreviewWire(wire,pixels,size[0],size[1],pitch);
+      });
     }, error);
   }
 
@@ -57,7 +53,7 @@ public:
       throw std::runtime_error("Unknown preview key");
     }
     const auto x = request.at("x").get<float>(), y = request.at("y").get<float>();
-    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1) || mapping.keys.empty())
+    if (!(x >= 0 && x <= 1 && y >= 0 && y <= 1) || mapping.keys().empty())
       throw std::runtime_error("Invalid preview location");
     // Position-based scenes receive the exact click. Key-specific scenes
     // need a real key code too, measured in screen space after calibration.
@@ -65,7 +61,7 @@ public:
       const float dx = (x - k.x) * Width, dy = (y - k.y) * Height;
       return dx * dx + dy * dy;
     };
-    auto nearest = *std::min_element(mapping.keys.begin(), mapping.keys.end(),
+    auto nearest = *std::min_element(mapping.keys().begin(), mapping.keys().end(),
         [&](const KeyMapping &a, const KeyMapping &b) { return distance(a) < distance(b); });
     nearest.x = x;
     nearest.y = y;
@@ -77,17 +73,7 @@ public:
   bool ready = false;
 
 private:
-  HANDLE pipe_;
-  bool write(const void *data, DWORD size) const noexcept {
-    auto *bytes = static_cast<const BYTE *>(data);
-    while (size) {
-      DWORD sent = 0;
-      if (!WriteFile(pipe_, bytes, size, &sent, nullptr) || !sent)
-        return false;
-      size -= sent;
-      bytes += sent;
-    }
-    return true;
-  }
+  static constexpr DWORD WireBytes = 8 + Width * Height * 4;
+  PreviewPipeWriter writer_;
 };
 } // namespace action75

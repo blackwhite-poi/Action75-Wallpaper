@@ -11,13 +11,14 @@ import shutil
 import subprocess
 import tempfile
 
-from release_payload import GAME_INPUT, MANAGER, PLAYER, ROOT, WORKER, digest, version
+from release_payload import DATA_WORKER, GAME_INPUT, MANAGER, PLAYER, ROOT, WORKER, digest, version
 
 
 OUTPUTS = {
     MANAGER: Path("cargo/release") / MANAGER.name,
     PLAYER: Path("native") / PLAYER,
     WORKER: Path("native") / WORKER,
+    DATA_WORKER: Path("native") / DATA_WORKER,
     GAME_INPUT: Path("native") / GAME_INPUT,
 }
 
@@ -53,8 +54,11 @@ INPUTS = (
     "apps/manager/build.rs", "native/windows-player/CMakeLists.txt",
     "native/windows-player/src", "native/windows-player/include",
     "native/windows-player/cmake", "native/windows-player/materials",
+    "examples/native-wallpapers/field-keycap/shaders",
+    "examples/native-wallpapers/surface-scenes/materials",
     "assets/app.ico", "assets/app.png", "assets/ui/action75-display.otf",
     "assets/defaults/fm-calibration.json", "tools/build-player.ps1",
+    "tools/official-wallpaper-trust.json",
 )
 
 
@@ -114,7 +118,7 @@ def validate_receipt(root, receipt, qa_id=None):
     for relative, binary in binaries.items():
         if not binary.is_file() or digest(binary) != build["sha256"][relative.as_posix()]:
             raise ValueError(f"Missing or mismatched build output: {binary}")
-        if relative != WORKER and file_version(binary) != build["version"]:
+        if relative not in (WORKER, DATA_WORKER) and file_version(binary) != build["version"]:
             raise ValueError(f"Wrong executable version: {binary}")
     return build, binaries
 
@@ -148,7 +152,7 @@ def build_release(output, *, root=ROOT, qa_id=None, update_feed=None, cargo=None
         raise ValueError("Release inputs changed during the build")
     for relative, path in OUTPUTS.items():
         binary = output / path
-        if relative != WORKER and file_version(binary) != inputs["version"]:
+        if relative not in (WORKER, DATA_WORKER) and file_version(binary) != inputs["version"]:
             raise ValueError(f"Wrong executable version: {binary}")
     inputs["sha256"] = {relative.as_posix(): digest(output / path) for relative, path in OUTPUTS.items()}
     with tempfile.TemporaryDirectory(prefix=".action75-receipt-", dir=output) as scratch:

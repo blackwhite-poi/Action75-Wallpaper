@@ -61,12 +61,14 @@ impl State {
         }
     }
 }
-/// The checkbox displays the last server-acknowledged requested state, not guard activity.
+/// Show the last server-acknowledged requested state, independent of guard activity.
 pub fn show(ui: &mut egui::Ui, state: &mut State) -> (egui::Response, Option<Request>) {
     let mut value = state.acknowledged;
-    let response = ui.add_enabled(
+    let response = crate::device_page::device_toggle(
+        ui,
         state.supported && state.pending.is_none(),
-        egui::Checkbox::new(&mut value, "防止鼠标移入键盘副屏"),
+        "防止鼠标移入键盘副屏",
+        &mut value,
     );
     let request = if response.changed() {
         state.begin(value)

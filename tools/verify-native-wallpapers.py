@@ -1,6 +1,7 @@
 """Check importable native packs without executing their DLLs."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -8,6 +9,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 
 from release_payload import ROOT, digest, inventory, wallpaper_abi, wallpaper_files
 
@@ -65,6 +67,67 @@ def pe_metadata(dumpbin, path):
             sorted({name.casefold() for name in IMPORT_MODULE.findall(output)}))
 
 
+@contextmanager
+def locked_binary(entry, fingerprint):
+    """Use a Windows read-only, deny-write/delete lease; portable tests use a snapshot."""
+    if os.name != "nt":
+        with tempfile.TemporaryDirectory(prefix="Action75-pe-") as directory:
+            snapshot = Path(directory) / entry.name
+            shutil.copyfile(entry, snapshot)
+            if digest(snapshot) != fingerprint:
+                raise ValueError(f"Entry DLL changed during verification: {entry}")
+            yield snapshot
+        return
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+    import hashlib
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel32.CloseHandle
+    close.argtypes = [wintypes.HANDLE]
+    close.restype = wintypes.BOOL
+    handle = create(str(entry), 0x80000000, 1, None, 3, 0x08000000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        close(handle)
+        raise
+    with os.fdopen(fd, "rb") as lease:
+        if hashlib.file_digest(lease, "sha256").hexdigest() != fingerprint:
+            raise ValueError(f"Entry DLL changed during verification: {entry}")
+        yield entry
+
+
+def inspect_binary(dumpbin, entry, abi, fingerprint, cache):
+    """Share only PE facts for byte-identical DLLs within this verification run.
+
+    Inspect a read-locked Windows file (or portable snapshot) so exports/imports
+    and the ABI2 loader scan describe exact hashed bytes, not a subsequently
+    replaced pathname. Keep the receipt's per-pack tree checks independent.
+    """
+    key = (str(dumpbin), abi, fingerprint)
+    if cache is not None and key in cache:
+        return cache[key]
+    with locked_binary(entry, fingerprint) as snapshot:
+        exports, imports = pe_metadata(dumpbin, snapshot)
+        forbidden = None
+        if abi == 2:
+            binary = snapshot.read_bytes().lower()
+            forbidden = next((symbol for symbol in
+                ("D3D11On12CreateDevice", "D3D11CreateDevice", "d3d11on12.dll", "d3d11.dll")
+                if any(symbol.lower().encode(encoding) in binary for encoding in ("ascii", "utf-16-le"))), None)
+    result = exports, tuple(imports), forbidden
+    if cache is not None:
+        cache[key] = result
+    return result
+
+
 def material_platforms(path):
     # Effekseer 1.80.8 eMCB stores a platform list, authored bytes, then platform chunks.
     data = path.read_bytes()
@@ -89,7 +152,7 @@ def material_platforms(path):
     return sorted(chunks)
 
 
-def check_pack(path, abi, dumpbin, *, declared=None, expected_id=None, baseline=None):
+def check_pack(path, abi, dumpbin, *, declared=None, expected_id=None, baseline=None, inspection_cache=None):
     directory = path.resolve(strict=True)
     manifest = json.loads(package_file(directory, "manifest.json").read_bytes())
     pack_id = manifest["id"]
@@ -121,17 +184,16 @@ def check_pack(path, abi, dumpbin, *, declared=None, expected_id=None, baseline=
         raise ValueError(f"{pack_id}: nested importable manifest in pack")
     if len(assets) != len({name.casefold() for name in assets}):
         raise ValueError(f"{pack_id}: duplicate asset names under Windows filename rules")
-    exports, imports = pe_metadata(dumpbin, entry)
+    binary_sha256 = assets[manifest["entry"]]
+    exports, imports, forbidden = inspect_binary(dumpbin, entry, abi, binary_sha256, inspection_cache)
     if exports.get(ENTRY_POINTS[abi]) != "" or ENTRY_POINTS[3 - abi] in exports:
         raise ValueError(f"{pack_id}: expected the ABI {abi} entry point, found {exports}")
     if abi == 2 and (legacy := [module for module in imports if LEGACY_GRAPHICS.match(module)]):
         raise ValueError(f"{pack_id}: legacy graphics imports: {legacy}")
     materials = {}
     if abi == 2:
-        binary = entry.read_bytes().lower()
-        for symbol in ("D3D11On12CreateDevice", "D3D11CreateDevice", "d3d11on12.dll", "d3d11.dll"):
-            if any(symbol.lower().encode(encoding) in binary for encoding in ("ascii", "utf-16-le")):
-                raise ValueError(f"{pack_id}: DLL contains a legacy graphics loader reference: {symbol}")
+        if forbidden is not None:
+            raise ValueError(f"{pack_id}: DLL contains a legacy graphics loader reference: {forbidden}")
         for name in assets:
             if name.casefold().endswith(".efkmatd"):
                 platforms = material_platforms(package_file(directory, name))
@@ -147,9 +209,11 @@ def check_pack(path, abi, dumpbin, *, declared=None, expected_id=None, baseline=
     ]
     if unexpected:
         raise ValueError(f"{pack_id}: dependencies outside the Windows runtime: {unexpected}")
+    if digest(entry) != binary_sha256:
+        raise ValueError(f"{pack_id}: entry DLL changed during verification")
     result = {"id": pack_id, "package": str(directory), "abi": abi, "renderer": renderer or "d3d11",
-              "entry": manifest["entry"], "exports": sorted(exports), "imports": imports,
-              "binarySha256": digest(entry), "assetsSha256": assets, "materialPlatforms": materials}
+              "entry": manifest["entry"], "exports": sorted(exports), "imports": list(imports),
+              "binarySha256": binary_sha256, "assetsSha256": assets, "materialPlatforms": materials}
     if baseline is not None:
         check_baseline(directory, manifest, assets, baseline)
         result["baseline"] = str(baseline.resolve())
@@ -204,9 +268,10 @@ def main():
     checked = []
     errors = []
     seen = set()
+    inspection_cache = {}
     for path, abi, arguments in entries:
         try:
-            receipt = check_pack(path, abi, dumpbin, **arguments)
+            receipt = check_pack(path, abi, dumpbin, inspection_cache=inspection_cache, **arguments)
             key = (abi, receipt["id"].casefold())
             if key in seen:
                 raise ValueError(f"Duplicate ABI {abi} pack ID: {receipt['id']}")

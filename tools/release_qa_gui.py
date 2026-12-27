@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 import ctypes as C
 from ctypes import wintypes as W
+from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -50,6 +52,7 @@ client_rect = api(USER, "GetClientRect", W.BOOL, W.HWND, C.POINTER(W.RECT))
 window_dpi = api(USER, "GetDpiForWindow", W.UINT, W.HWND)
 thread_dpi = api(USER, "SetThreadDpiAwarenessContext", W.HANDLE, W.HANDLE)
 visible = api(USER, "IsWindowVisible", W.BOOL, W.HWND)
+enabled = api(USER, "IsWindowEnabled", W.BOOL, W.HWND)
 post = api(USER, "PostMessageW", W.BOOL, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
 send_timeout = api(USER, "SendMessageTimeoutW", W.LPARAM, W.HWND, W.UINT,
                    W.WPARAM, W.LPARAM, W.UINT, W.UINT, C.POINTER(C.c_size_t))
@@ -174,6 +177,7 @@ def manager_session(manager, app, *args):
     process = Process()
     try:
         process = spawn_on_desktop([manager, "--root", app, *args], app, "WinSta0\\" + name)
+        process.qa_desktop = desktop
 
         def windows(title, class_name=None):
             def matches(window):
@@ -198,6 +202,112 @@ def manager_session(manager, app, *args):
         close_desktop(desktop)
 
 
+def _control_query(hwnd, message, capacity=0, pointer=0):
+    result = C.c_size_t()
+    checked(send_timeout(hwnd, message, capacity, pointer, 2, 2_000, C.byref(result)))
+    return result.value
+
+
+def _control_text(hwnd):
+    # GetWindowText cannot read the contents of another process's edit.
+    value = C.create_unicode_buffer(65536)
+    _control_query(hwnd, 0x000D, len(value), C.addressof(value))  # WM_GETTEXT
+    return value.value
+
+
+def _verify_license_text(captions, source):
+    expected = source.read_text("utf-8-sig").strip()
+    if not expected or not any(s.replace("\r", "").strip() == expected for s in captions):
+        raise RuntimeError("License page does not display the complete candidate EULA")
+
+
+def verify_setup_agreement(installer, source, qa_id, language):
+    """Exercise the interactive wizard on a private desktop. Never click Next."""
+    if language not in ("english", "chinesesimp") or not re.fullmatch("[a-f0-9]{32}", qa_id):
+        raise ValueError("Invalid language or isolated QA ID")
+    if not installer.name.startswith("Action75-Wallpaper-QA-Setup-"):
+        raise ValueError("Use a private QA installer")
+    name = "Action75ReleaseQA-" + uuid.uuid4().hex
+    desktop = checked(create_desktop(name, None, None, 0, 0x01FF, None))
+    session = Process()
+    session.desktop = "WinSta0\\" + name
+    target = installer.parent / name
+    command = [installer, "/SP-", f"/LANG={language}", "/NORESTART", "/NOCLOSEAPPLICATIONS",
+               "/NOICONS", f"/DIR={target}"]
+    try:
+        with installer_on_desktop(command, installer.parent, session) as setup:
+            wizard = wait_for(lambda: matching_windows(
+                enum_desktop, desktop,
+                lambda w: visible(w) and text_of(window_class, w) == "TWizardForm"
+                and qa_id in text_of(window_title, w)), "license page on the private desktop", 30)[0]
+            try:
+                controls = matching_windows(enum_children, wizard, visible)
+                captions = {hwnd: _control_text(hwnd) for hwnd in controls}
+                _verify_license_text(captions.values(), source)
+                radios = [h for h in controls if text_of(window_class, h) == "TNewRadioButton"]
+                assert len(radios) == 2, [text_of(window_class, h) for h in controls]
+                declined, = [h for h in radios if re.search(r"not accept|不", captions[h])]
+                agree, = [h for h in radios if h != declined]
+                next_button, = [h for h in controls if captions[h].replace("&", "").startswith(("Next", "下一步"))]
+                assert _control_query(declined, 0x00F0) == 1 and not enabled(next_button)
+                checked(post(agree, 0x00F5, 0, 0))
+                wait_for(lambda: enabled(next_button) and _control_query(agree, 0x00F0) == 1,
+                         "accepting the EULA to enable Next")
+                checked(post(declined, 0x00F5, 0, 0))
+                wait_for(lambda: not enabled(next_button) and _control_query(declined, 0x00F0) == 1,
+                         "declining the EULA to block Next again")
+            finally:
+                checked(post(wizard, 0x0010, 0, 0))  # WM_CLOSE
+                def close_prompt():
+                    if wait(setup.handle, 0) == 0:
+                        return True
+                    for dialog in matching_windows(enum_desktop, desktop, lambda w:
+                            visible(w) and text_of(window_class, w) == "#32770"):
+                        post(dialog, 0x0111, 6, 0)  # IDYES on Inno's exit confirmation
+                    return False
+                wait_for(close_prompt, "cancellation of the QA setup wizard")
+            code = wait_for_process(setup, 5)
+            assert code != 0 and not target.exists()
+            return dict(language=language, fullTextVerified=True, defaultDeclined=True,
+                        acceptEnablesNext=True, declineBlocksNext=True, cancelExitCode=code,
+                        installationCreated=False)
+    finally:
+        close_desktop(desktop)
+
+
+def choose_update_agreement(panel, source, *, accept):
+    """Respond only on the manager's private test desktop, never the active one.
+
+    The Inno loader creates a separate process, so the manager's PID filter
+    cannot see this particular dialog.
+    """
+    if not panel.desktop.startswith("WinSta0\\Action75ReleaseQA-"):
+        raise ValueError("An isolated QA desktop is required")
+    labels = {
+        "Action75 Wallpaper - License Agreement": ("I accept the agreement", "Continue update", "Cancel update"),
+        "Action75 Wallpaper - 软件许可协议": ("我同意本协议", "继续更新", "取消更新"),
+    }
+    dialogs = wait_for(lambda: matching_windows(
+        enum_desktop, panel.qa_desktop,
+        lambda hwnd: visible(hwnd) and text_of(window_title, hwnd) in labels),
+        "update license on the private desktop", seconds=45)
+    assert len(dialogs) == 1
+    title = text_of(window_title, dialogs[0])
+    accept_label, continue_label, cancel_label = labels[title]
+
+    children = matching_windows(enum_children, dialogs[0], visible)
+    controls = {_control_text(hwnd): hwnd for hwnd in children}
+    checkbox, proceed, cancel = (controls[label] for label in (accept_label, continue_label, cancel_label))
+    _verify_license_text(controls, source)
+    assert _control_query(checkbox, 0x00F0) == 0 and not enabled(proceed) and enabled(cancel)  # BM_GETCHECK
+    if accept:
+        checked(post(checkbox, 0x00F5, 0, 0))  # BM_CLICK
+        wait_for(lambda: enabled(proceed) and _control_query(checkbox, 0x00F0) == 1,
+                 "agreement checkbox to enable the update")
+    checked(post(proceed if accept else cancel, 0x00F5, 0, 0))
+    return {"accepted": accept, "title": title, "fullTextVerified": True, "initiallyUnchecked": True}
+
+
 def screenshot(manager, app, image, *args):
     with manager_session(manager, app, "--screenshot", str(image), "--exit-after-screenshot", *args) as (process, _):
         if wait(process.handle, 40_000) != 0:
@@ -217,12 +327,29 @@ def per_monitor_coordinates():
         checked(thread_dpi(previous))
 
 
-def import_wallpaper(manager, app, source, published, ready_image, *, click=None):
-    with per_monitor_coordinates(), manager_session(
-        manager, app, "--screenshot-size", "1380", "880", "--screenshot", str(ready_image)
-    ) as (_, windows):
+def import_wallpaper(manager, app, source, published, ready_image, *, click=None,
+                     execution_mode=None, consent_click=None):
+    if execution_mode not in (None, "sandbox", "ordinary"):
+        raise ValueError("Invalid QA execution mode")
+    args = ["--screenshot-size", "1380", "880", "--screenshot", str(ready_image)]
+    modal_image = ready_image.with_name(ready_image.stem + "-execution-choice.png")
+    modal_log = app / "logs/manager.log"
+    if execution_mode:
+        # Capture the gallery independently; the second session will capture
+        # the actual rendered consent modal instead of a static gallery.
+        screenshot(manager, app, ready_image, "--screenshot-size", "1380", "880")
+        args = ["--screenshot-size", "1380", "880", "--screenshot", str(modal_image),
+                "--screenshot-tab", "execution-choice"]
+    with per_monitor_coordinates(), manager_session(manager, app, *args) as (_, windows):
         window = wait_for(lambda: windows("Action75 Wallpaper"), "the test controller")[0]
-        wait_for(ready_image.is_file, "the first gallery frame", seconds=20)
+        if execution_mode:
+            wait_for(lambda: visible(window), "the visible private gallery")
+            time.sleep(2)
+        else:
+            wait_for(ready_image.is_file, "the first gallery frame", seconds=20)
+        prior_log = modal_log.read_bytes() if modal_log.exists() else b""
+        prior_modal_count = prior_log.count(b"external execution choice modal shown source=import")
+        prior_geometry_count = prior_log.count(b"execution-choice screenshot geometry")
         client = W.RECT()
         checked(client_rect(window, C.byref(client)))
         scale = window_dpi(window) / 96
@@ -260,5 +387,46 @@ def import_wallpaper(manager, app, source, published, ready_image, *, click=None
         time.sleep(0.35)
         if pickers():
             checked(post(dialog, 0x0111, 1, 0))
+        if execution_mode:
+            def fresh_modal():
+                return (modal_log.exists() and
+                        modal_log.read_bytes().count(b"external execution choice modal shown source=import")
+                        > prior_modal_count)
+            wait_for(fresh_modal, "the imported revision's actual execution choice", seconds=20)
+            wait_for(modal_image.is_file, "rendered execution choice screenshot", seconds=20)
+            assert not published.exists(), "Unaccepted executable import was already published"
+            # Before pressing an actual button, ensure no executable trial
+            # has launched in this private installation. Do not inspect
+            # command lines belonging to other installations.
+            import psutil
+            for proc in psutil.process_iter(["name"]):
+                if (proc.info["name"] or "").casefold() != "action75native.exe":
+                    continue
+                try:
+                    if not Path(proc.exe()).resolve().is_relative_to(app.resolve()):
+                        continue
+                    assert "--import-trial" not in proc.cmdline(), "Unaccepted executable trial launched"
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            if consent_click is None:
+                # Actual response rect from the opt-in real rendered frame,
+                # not a guessed control ID or application-side approval.
+                matches = re.findall(
+                    rb"execution-choice screenshot geometry sandbox_x_px=(\d+) sandbox_y_px=(\d+) ordinary_x_px=(\d+) ordinary_y_px=(\d+) pixels_per_point=([0-9.]+)",
+                    modal_log.read_bytes())
+                if len(matches) <= prior_geometry_count:
+                    raise RuntimeError(f"Review real modal screenshot {modal_image}; pass --execution-click X Y for {execution_mode}")
+                sx, sy, ox, oy, pixels_per_point = matches[-1]
+                from struct import unpack
+                header = modal_image.read_bytes()[:24]
+                assert header[:8] == b"\x89PNG\r\n\x1a\n", "Screenshot did not contain PNG"
+                width, height = unpack(">II", header[16:24])
+                px, py = map(int, (sx, sy) if execution_mode == "sandbox" else (ox, oy))
+                assert 0 <= px < width and 0 <= py < height, (px, py, width, height)
+                client = W.RECT()
+                checked(client_rect(window, C.byref(client)))
+                assert 0 <= px < client.right and 0 <= py < client.bottom, (px, py)
+                consent_click = (px / scale, py / scale)
+            click_at(*consent_click)
         # A cold DX12 trial alone may take 33 seconds, before publication.
         wait_for(published.is_file, "the imported wallpaper manifest", seconds=45)

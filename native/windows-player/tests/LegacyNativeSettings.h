@@ -29,7 +29,7 @@ public:
     store.registerPack(id, pack, pack / "settings.json", "native");
     if (!store.hasSchema(id))
       throw std::runtime_error(store.schemaError(id));
-    auto rendererSchema = store.current(id).schema;
+    auto rendererSchema = store.current(id).schema();
     // D3D11 regression tests use renderer bindings and playback controls.
     // Layer opacity belongs to the native plugin.
     for (auto &group : rendererSchema.at("groups")) {

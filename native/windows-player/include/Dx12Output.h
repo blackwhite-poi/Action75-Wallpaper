@@ -1,5 +1,6 @@
 #pragma once
 #include "NativeRenderer.h"
+#include "FrameHandoff.h"
 #include <d3d12.h>
 #include <dcomp.h>
 #include <dxgi1_6.h>
@@ -28,6 +29,12 @@ public:
                   std::string &error);
   bool initializeComposition(HWND window, unsigned w, unsigned h, GpuPreference preference,
                              std::string &error, const LUID *excluded = nullptr);
+  enum class Setup { Ready, UnsupportedAdapter, SurfaceFailure, Failed };
+  Setup initializeCompositionChain(LUID adapter, HANDLE surface, unsigned w, unsigned h,
+                                   bool premultiplied, std::string &error,
+                                   ID3D12CommandQueue *previousQueue = nullptr);
+  // Called only on the owning player thread, before preparing the next scene.
+  Microsoft::WRL::ComPtr<ID3D12CommandQueue> reusableCompositionQueue() const noexcept;
   bool retargetComposition(HWND window, std::string &error);
   bool attachSharedWindow(HWND window, std::string &error, bool failAfterBinding = false);
   bool composes() const { return composition_ != nullptr; }
@@ -36,14 +43,18 @@ public:
   bool alternateAdapter() const { return alternateAdapter_; }
   std::shared_ptr<Dx12CompositionSurface> makeCompositionSurface(std::string &error);
   bool showComposition(const std::shared_ptr<Dx12CompositionSurface> &surface, std::string &error);
-  void recordCompositionPresent(HRESULT presented) { compositionPresent_ = presented; }
+  // A completed copy is never a submission. Only the currently attached
+  // scene may queue a frame, and present() consumes this lease exactly once.
+  bool queueComposition(const std::shared_ptr<Dx12Output> &frame, std::string &error);
   void clearComposition() noexcept;
   bool resize(unsigned w, unsigned h, std::string &error);
   bool copyFrame(ID3D12Resource *surface, ID3D12Fence *handoff, UINT64 workerDone,
-                 std::string &error);
+                 std::string &error, bool discard = false);
+  FrameHandoff pollFrame(ID3D12Resource *surface, ID3D12Fence *handoff, UINT64 workerDone,
+                         std::string &error, bool discard = false);
   bool saveFrame(const std::filesystem::path &path, std::string &error);
   bool readFrame(const FrameReader &read, std::string &error);
-  HRESULT present();
+  HRESULT present(const SubmitFrame &submit = submitFrameNow);
   ID3D12Device *device() const { return device_.Get(); }
   bool deviceLost() const { return device_ && FAILED(device_->GetDeviceRemovedReason()); }
   unsigned width = 0, height = 0;
@@ -54,7 +65,10 @@ public:
 
 private:
   template <class T> using Ptr = Microsoft::WRL::ComPtr<T>;
-  struct Readback;
+  friend struct Dx12OutputTestAccess;
+  struct Retirement;
+  static constexpr unsigned maxQueues_ = 16;
+  std::unique_ptr<Retirement> retirement_;
   Ptr<ID3D12Device> device_;
   Ptr<ID3D12CommandQueue> queue_;
   Ptr<ID3D12CommandAllocator> allocator_;
@@ -70,14 +84,22 @@ private:
   std::shared_ptr<Dx12CompositionSurface> shownSurface_;
   LUID compositionAdapter_{};
   bool alternateAdapter_ = false;
-  HRESULT compositionPresent_ = S_OK;
-  std::unique_ptr<Readback> readback_;
-  std::unique_ptr<Readback> cachedReadback_;
+  HANDLE boundSurface_ = nullptr; // Identity only. The owning Dx12CompositionSurface keeps it alive.
+  std::weak_ptr<Dx12Output> readyComposition_;
+  void initializeQueue(IDXGIAdapter1 *adapter, ID3D12CommandQueue *previousQueue = nullptr);
+  bool readTarget(const FrameReader &read, std::string &error);
+  bool copyReady_ = false;
+  Ptr<ID3D12Resource> readback_;
+  bool signalFailed_ = false;
   UINT64 submitted_ = 0;
   HANDLE event_ = nullptr;
-  void begin();
-  void submit(ID3D12Fence *handoff = nullptr, UINT64 value = 0,
-              std::unique_ptr<Readback> readback = {});
+  // Before resetting or replacing in-flight references, callers must have
+  // observed submitted_ on completion_ for every non-discarded GPU copy.
+  void resetCompletedCommands();
+  enum class WaitMode { Block, Poll };
+  FrameHandoff transferFrame(ID3D12Resource *surface, ID3D12Fence *handoff, UINT64 workerDone,
+                             bool discard, WaitMode mode);
+  void submit(ID3D12Fence *handoff = nullptr, UINT64 value = 0);
   ID3D12Resource *target();
 };
 
@@ -119,7 +141,10 @@ public:
     return dx12_ ? dx12_->width != 0 : NativeRenderer::hasRenderTarget();
   }
   bool deviceLost() const { return dx12_ ? dx12_->deviceLost() : NativeRenderer::deviceLost(); }
-  bool present(std::string &error);
+  bool present(std::string &error, const SubmitFrame &submit);
+  bool hasWindowPresentation() const {
+    return dx12_ ? dx12_->hasWindowPresentation() : desktopChain_ != nullptr || NativeRenderer::hasWindowPresentation();
+  }
   HRESULT lastPresentResult() const {
     return dx12_ || desktopChain_ ? result_ : NativeRenderer::lastPresentResult();
   }

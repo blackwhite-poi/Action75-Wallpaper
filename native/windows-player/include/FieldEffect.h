@@ -1,5 +1,6 @@
 #pragma once
 #include "ProceduralBackground.h"
+#include "FieldArcTargets.h"
 #include <d3d11.h>
 #include <wrl/client.h>
 
@@ -9,7 +10,7 @@ namespace action75 {
 class FieldEffect {
 public:
  bool load(ID3D11Device*,const std::filesystem::path& layout,unsigned theme,std::string& error);
- static void releaseDevicePrograms(ID3D11Device*) noexcept;
+ static std::filesystem::path wordmarkAsset(const std::filesystem::path& layout){return layout.parent_path()/L"wordmark.png";}
  void configure(const PackAppearance&);
  bool push(double now,float x,float y);
  void clear();
@@ -46,6 +47,7 @@ private:
  std::array<Hit,24> hits_{};
  std::array<Arc,32> arcs_{};
  std::vector<std::array<float,2>> centers_;
+ std::vector<FieldArcTarget> arcTargets_;
  std::vector<EffectRgb> paletteColors_;
  bool paletteDirty_=true,reset_=true;
  float lifetime_=3,turbulence_=.9f,propagation_=1,brightness_=1.4f,intensity_=1,scale_=1,speed_=.6f;

@@ -1,4 +1,5 @@
 #include "FramePacer.h"
+#include "FrameCommit.h"
 #include <chrono>
 #include <iomanip>
 #include <iostream>
@@ -140,9 +141,141 @@ void inputRateCap() {
  check(!pacer.plan(now+20ms,true,false,true).due,"idle did not reduce cadence");
 }
 
+// Unlike a synchronous draw, an async continuation always looks dirty
+// because FrameCommit::needed() includes the frame in flight. It must not
+// pay another full frame period starting from the completion timestamp.
+void asynchronousFrames() {
+    for (const auto delay : {1ms, 3ms, 6ms, 10ms, 15ms}) {
+        FramePacer pacer;
+        action75::FrameCommit frame;
+        FramePacer::Time now{};
+        const auto period = FramePacer::period(60);
+        unsigned completed = 0;
+        while (now.time_since_epoch() < 10s) {
+            const auto plan = pacer.plan(now, true, frame.needed(), true);
+            if (!plan.due) {
+                check(plan.timed && plan.remaining > 0ns, "lost async frame deadline");
+                now += plan.remaining + 250us;
+                continue;
+            }
+            pacer.startFrame(now, frame.needed());
+            frame.begin();
+            now += delay;
+            check(frame.needed() && frame.canSubmit(), "missing active delayed frame");
+            check(frame.complete(action75::FrameCommit::Result::Accepted), "delayed frame not accepted");
+            pacer.finishFrame(60, true);
+            ++completed;
+            const auto next = pacer.plan(now, true, frame.needed(), true);
+            check(next.timed && next.remaining + delay <= period, "async wait added to the frame period");
+        }
+        check(completed == 600, "async frame pacing drifted under jitter");
+    }
+    FramePacer pacer;
+    FramePacer::Time start{};
+    pacer.startFrame(start, true);
+    pacer.finishFrame(60, true);
+    check(pacer.plan(start + 6ms, true, false, true, 70ms).remaining == 64ms,
+          "delayed frame changed the plugin interval");
+    check(pacer.plan(start + 32ms, true, false, true).due, "over-budget async frame waited twice");
+    pacer.startFrame(start + 32ms, false);
+    pacer.finishFrame(60, true);
+    check(pacer.plan(start + 32ms, true, false, true).remaining == FramePacer::period(60),
+          "over-budget frame caused a catch-up burst");
+    // A revoked frame has no finish. The replacement owns its own clock.
+    pacer.startFrame(start + 50ms, false);
+    pacer.reset();
+    pacer.startFrame(start + 2s, true);
+    pacer.finishFrame(60, true);
+    check(!pacer.plan(start + 2s, true, false, true).due, "replacement inherited stale frame timing");
+}
+
+void completionWake() {
+    FramePacer pacer;
+    FramePacer::Time now{};
+    pacer.rendered(now, 60, true);
+    pacer.servicedPendingWork(now, true);
+    const auto pending = [&](auto at, bool event) {
+        return pacer.plan(at, true, true, true, {}, true, event);
+    };
+    check(pending(now, true).remaining == 8ms, "event wait kept the fast poll");
+    check(pending(now, false).remaining == 1ms, "poll fallback delayed a keyed mutex");
+    for (auto elapsed = 0us; elapsed < 8ms; elapsed += 100us)
+        check(pending(now + elapsed, true).remaining == 8ms - elapsed, "message wake moved the watchdog");
+    check(pending(now + 8ms, true).due, "lost completion signal blocked timeout recovery");
+    pacer.servicedPendingWork(now + 8ms, true);
+    pacer.completionSignaled();
+    check(pending(now + 8100us, true).due, "signaled reply waited for the watchdog");
+    pacer.servicedPendingWork(now + 8100us, true);
+    check(!pending(now + 8200us, false).due, "reply bypassed the next GPU poll throttle");
+    pacer.servicedPendingWork(now + 9100us, false);
+    check(pacer.plan(now + 9100us, true, false, true).remaining == FramePacer::period(60) - 9100us,
+          "notification restarted the animation clock");
+    check(!pacer.plan(now + 9100us, true, false, false).timed, "notification leaked a static timer");
+}
+
+// Real Player uses this same plan for pending callback, mutex and fence
+// service. Model a frame whose worker/GPU cannot finish for 1.4ms, then a
+// long fault, callback-only drain and static idle. No artificial early frame.
+void pendingServiceCadence() {
+    for (unsigned fps : {30u, 60u, 120u}) {
+        FramePacer pacer;
+        FramePacer::Time now{};
+        Timing starts, completed;
+        bool pending = false;
+        FramePacer::Time ready{};
+        unsigned polls = 0;
+        const auto end = now + 10s;
+        while (now < end) {
+            const auto plan = pacer.plan(now,true,false,true,1ms,pending);
+            if (!plan.due) { check(plan.timed,"lost pending or animation deadline"); now+=plan.remaining; continue; }
+            if (!pending) {
+                starts.add(now);
+                pending = true;
+                ready = now+1400us;
+            } else if (now >= ready) {
+                pending = false;
+                completed.add(now);
+                pacer.rendered(now,fps,true);
+            } else {
+                ++polls;
+            }
+            pacer.servicedPendingWork(now,pending);
+            // A duplicate IPC wake before the deadline must not poll again.
+            if (pending) check(!pacer.plan(now+100us,true,true,true,{},true).due,
+                               "message flood bypassed pending service throttle");
+        }
+        check(completed.count >= fps*10-2 && completed.count <= fps*10+1,
+              "pending completion consumed a full animation deadline");
+        const auto nominal=duration<double,std::milli>(FramePacer::period(fps)).count();
+        check(starts.gapMinMs+0.001>=nominal-2.0,"pending service started early frame");
+        check(completed.gapMaxMs<=nominal+2.1,"pending service introduced frame-period loss");
+        check(polls<=starts.count*2,"unexpected busy polling");
+    }
+    FramePacer pacer;
+    FramePacer::Time now{};
+    pacer.rendered(now,60,true);
+    unsigned polls=0;
+    while(now<500ms+FramePacer::Time{}) {
+        const auto p=pacer.plan(now,true,false,true,{},true);
+        if(p.due){++polls;pacer.servicedPendingWork(now,true);}
+        else now+=p.remaining;
+    }
+    check(polls==500,"500ms fault did not yield between bounded service polls");
+    // Draining suspended work leaves no periodic wake. The same operation
+    // can resume instantly once a genuine input or settings invalidation arrives.
+    pacer.servicedPendingWork(now,false);pacer.reset();
+    auto idle=pacer.plan(now+10s,true,false,false,{},false);
+    check(!idle.due&&!idle.timed,"pending drain left static idle polling");
+    check(pacer.plan(now+10s,true,true,false,{},false).due,"input did not wake idle frame");
+    check(pacer.plan(now+10s,true,false,true,{},true).due,"first pending service not immediate");
+}
+
 int main() {
     try {
         edges();
+        asynchronousFrames();
+        completionWake();
+        pendingServiceCadence();
         inputRateCap();
         std::cout<<"scenario,fps,frames,shortest_gap_ms,longest_gap_ms,last_ms\n";
         for(unsigned fps:{30,60,120}) {

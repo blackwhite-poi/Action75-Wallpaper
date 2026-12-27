@@ -1,4 +1,5 @@
 #include "NativeRenderer.h"
+#include "LiveFrames.h"
 #include "SpriteBurst.h"
 #include <wincodec.h>
 #include <objbase.h>
@@ -135,6 +136,79 @@ int main() {
       try {run();++passed;std::cout<<"PASS "<<name<<'\n';}
       catch(const std::exception& failure) {throw std::runtime_error(std::string(name)+": "+failure.what());}
     };
+    test("only detached first-frame validation reuses the offscreen target",[&] {
+      auto *const original=renderer.outputTexture();
+      std::string issue;
+      require(renderer.validateDetachedFrame([&] {
+        require(renderer.outputTexture()==original,"Detached validation allocated another render target");
+        renderer.beginFrame();return true;
+      },issue),"Detached validation failed");
+      require(renderer.validateFrame([&] {
+        require(renderer.outputTexture()!=original,"Live validation could overwrite the previous frame");
+        renderer.beginFrame();return true;
+      },issue) && renderer.outputTexture()==original,"Live validation did not restore the target");
+      require(!renderer.validateDetachedFrame([] {return false;},issue) && !issue.empty() &&
+              renderer.outputTexture()==original,"Failed validation lost its error or target");
+    });
+    test("idle DX11 preview preserves pixels across renewals and resumes on the same lease",[&] {
+      action75::LiveFrames preview;
+      const auto name=preview.open("demo",9);
+      const auto epoch=preview.epoch();
+      const auto map=OpenFileMappingW(FILE_MAP_READ,FALSE,name.c_str());
+      require(map,"No shared preview");
+      auto view=static_cast<const DWORD *>(MapViewOfFile(map,FILE_MAP_READ,0,0,0));
+      CloseHandle(map);
+      require(view,"Cannot read shared preview");
+      using Preview=action75::PreviewPixels;
+      const auto checkFrame=[&](unsigned sequence,const Pixels& expected) {
+        require(preview.active("demo") && preview.matches(name) && preview.epoch()==epoch &&
+                view[0]==sequence,"Static preview lost its lease or sequence");
+        // Each quadrant is solid, so its center is unchanged by the preview downsampling.
+        for(unsigned y:{1u,3u}) for(unsigned x:{1u,3u}) {
+          const auto src=(y*Height/4)*Width+x*Width/4;
+          const auto dst=(y*Preview::Height/4)*Preview::Width+x*Preview::Width/4;
+          require(std::memcmp(view+1+dst,expected.data()+4*src,4)==0,"Stale or damaged preview RGBA");
+        }
+      };
+      for(unsigned n=1;n<=2;++n) {
+        load(n==1 ? whiteFile : colorFile);
+        renderer.beginFrame();
+        const auto start=std::chrono::steady_clock::now();
+        const auto copiedAt=GetTickCount64();
+        require(preview.beginFrame(),"Preview was not ready for the next frame");
+        preview.copy(renderer.context(),renderer.outputTexture(),n==1);
+        require(!preview.releaseIdleReadback(GetTickCount64()),"Released provisional readback");
+        preview.complete(S_OK,n);
+        require(!preview.releaseIdleReadback(GetTickCount64()),"Released pending readback");
+        if(n==2) checkFrame(1,white);
+        renderer.context()->Flush();
+        while(view[0]!=n && GetTickCount64()<copiedAt+2000) {
+          preview.poll();
+          if(view[0]!=n) Sleep(1);
+        }
+        const auto elapsed=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start);
+        checkFrame(n,n==1 ? white : source);
+        require(!preview.releaseIdleReadback(GetTickCount64()),"Preview grace period lost");
+        if(n==2) {
+          std::cout<<"DX11 WARP preview resume to publication (ms) "<<elapsed.count()<<'\n';
+          break;
+        }
+        // Keep the reader connected past the original two-second lease. The
+        // player's 500 ms maintenance tick should recycle only the staging copy.
+        bool released=false;
+        for(unsigned tick=0;tick<6 && !released;++tick) {
+          Sleep(500);
+          require(preview.open("demo",9)==name,"Renewal replaced the static preview mapping");
+          preview.poll();
+          const auto now=GetTickCount64();
+          released=preview.releaseIdleReadback(now);
+          require(!released || now>=copiedAt+2000,"Preview staging released too early");
+          checkFrame(1,white);
+        }
+        require(released && !preview.releaseIdleReadback(GetTickCount64()),"Expected a single idle release");
+      }
+      UnmapViewOfFile(view);
+    });
     load(colorFile);renderer.beginFrame();const auto baseline=capture(renderer);
     test("default neutral preserves original PNG bytes and opaque-copy path",[&] {
       require(renderer.usingBackdropCopy(),"Default neutral no longer uses opaque-copy fast path");

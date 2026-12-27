@@ -31,6 +31,24 @@ int main() {
     require(guard.waitMilliseconds(now + 20s) == 50,
             "static/hidden period retained an expired pending deadline");
 
+    // A redraw flood cannot bypass occlusion pacing. Outstanding worker
+    // operations must remain serviceable even when the window is covered.
+    FramePacer covered;
+    covered.occluded(now);
+    for (auto step = 0ms; step < 100ms; step += 1ms) {
+      const auto plan = covered.plan(now + step, true, true, true);
+      require(!plan.due && plan.timed && plan.remaining == 100ms - step,
+              "repeated invalidation bypassed or prolonged occlusion");
+      require(covered.plan(now + step, true, true, true, {}, true).due,
+              "occlusion delayed an outstanding worker callback");
+    }
+    require(!covered.plan(now + 10ms, false, true, true).timed &&
+            !covered.plan(now + 10ms, true, false, false).timed, "hidden or idle scene kept polling");
+    require(covered.plan(now + 100ms, true, true, false).due, "lost the pending occluded redraw");
+    covered.occluded(now + 101ms);
+    covered.reset();
+    require(covered.plan(now + 102ms, true, true, false).due, "new output inherited the old delay");
+
     // Missing DXGI signals and recurring messages still honor the selected
     // render cap after the single bounded recovery interval.
     for (unsigned fps : {30u, 60u, 120u}) {

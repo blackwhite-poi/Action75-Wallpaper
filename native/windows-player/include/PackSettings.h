@@ -70,13 +70,26 @@ struct PackAppearance {
 struct VariantPlayback;
 struct PackSettingsCandidate {
   std::string id;
-  nlohmann::json schema, values;
+  nlohmann::json values;
   std::uint64_t revision=1;
   bool stored=false;
   std::shared_ptr<const VariantPlayback> playback;
   bool authorValues=false;
   // Set only by an explicit reset that could not load the saved profile.
   std::filesystem::path recoveryBackup;
+  // The immutable validated document may outlive the store's expanded-schema
+  // cache. Candidate values are still independent, editable JSON objects.
+  const nlohmann::json& schema() const & noexcept;
+  // A temporary candidate cannot leave callers with a dangling schema reference.
+  nlohmann::json schema() const && { return static_cast<const PackSettingsCandidate&>(*this).schema(); }
+  bool sameSchema(const PackSettingsCandidate& other) const {
+    return schema_==other.schema_ || schema()==other.schema();
+  }
+private:
+  friend class PackSettingsStore;
+  struct Schema;
+  std::shared_ptr<const Schema> schema_;
+  std::size_t compactSchemaBytes() const;
 };
 
 // Schemas and profiles are read only at discovery/explicit settings operations.
@@ -90,6 +103,13 @@ public:
     bool authorValues;
   };
   using CatalogSchemas = std::unordered_map<std::string, SchemaStamp>;
+  // Missing and empty files are different. Keep a fixed-size fingerprint
+  // instead of a second full copy of every profile visited in the gallery.
+#ifdef _WIN32
+  using ProfileSnapshot = std::optional<std::array<unsigned char,32>>;
+#else
+  using ProfileSnapshot = std::optional<std::string>;
+#endif
 
   explicit PackSettingsStore(std::filesystem::path stateDirectory);
   void registerPack(const std::string& id, const std::filesystem::path& directory,
@@ -104,6 +124,9 @@ public:
   bool hasSchema(const std::string& id) const;
   std::string schemaError(const std::string& id) const;
   PackSettingsCandidate current(const std::string& id);
+  ProfileSnapshot profileSnapshot(const std::string& id) const;
+  bool verifyProfileSnapshot(const std::string& id, const ProfileSnapshot& expected,
+                             std::optional<std::uint64_t> issuedRevision = std::nullopt);
   PackSettingsCandidate previewRegistration(const std::string& id, const std::filesystem::path& directory,
                                            const std::filesystem::path& schemaFile, std::string_view kind) const;
   PackSettingsCandidate prepare(const std::string& id, const nlohmann::json& patch,
@@ -122,7 +145,6 @@ private:
     std::filesystem::file_time_type schemaTime{};
     std::uintmax_t schemaBytes=0;
     std::string schemaSource;
-    std::optional<std::size_t> compactSchemaBytes;
     nlohmann::json defaults=nlohmann::json::object();
     std::shared_ptr<const VariantPlayback> playback;
     std::string error;
@@ -131,14 +153,25 @@ private:
     bool loaded=false;
     bool backupBeforeWrite=false;
     std::uint64_t persistedRevision=0;
-    std::uint64_t revisionFloor=1;
+    ProfileSnapshot disk;
+    // No valid successor exists after a conflict at UINT64_MAX.
+    std::optional<std::uint64_t> revisionFloor=1;
+    std::uint64_t minimumRevision() const;
+    void invalidateProfile(std::optional<std::uint64_t> issuedRevision);
   };
-  const nlohmann::json& materializeSchema(const std::string& id, Entry& item);
+  std::optional<Entry> replacementFor(const std::string& id, const std::filesystem::path& directory,
+                                      const std::filesystem::path& file, std::string_view kind, bool expand) const;
+  void materializeSchema(const std::string& id, Entry& item);
+  PackSettingsCandidate defaultsCandidate(const std::string& id, Entry& item);
   Entry& entry(const std::string& id);
   const Entry& entry(const std::string& id) const;
   std::filesystem::path profileFile(const std::string& id) const;
+  // Windows profile filenames are case-insensitive, but public lookups
+  // still require the registered spelling. Fold only for collision indexing.
+  struct PackIdHash { std::size_t operator()(const std::string&) const noexcept; };
+  struct PackIdEqual { bool operator()(const std::string&,const std::string&) const noexcept; };
   std::filesystem::path stateDirectory_;
-  std::unordered_map<std::string,Entry> entries_;
+  std::unordered_map<std::string,Entry,PackIdHash,PackIdEqual> entries_;
   std::string expandedId_;
 };
 }

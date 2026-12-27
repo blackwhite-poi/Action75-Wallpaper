@@ -1,16 +1,26 @@
 use action75_manager::Settings;
-use eframe::egui::{self, Align2, Color32, FontId, Id, Pos2, Rect, Sense, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, vec2};
+#[cfg(test)]
+use eframe::egui::{Id, Rect};
+use serde::Deserialize;
 use serde_json::Value;
+#[cfg(test)]
 use std::collections::BTreeMap;
 
 #[derive(Default)]
 pub struct Trace {
     pub changed: bool,
+    #[cfg(test)]
     pub combo: Option<Rect>,
+    #[cfg(test)]
     pub rows: BTreeMap<String, Rect>,
+    #[cfg(test)]
     pub row_colors: BTreeMap<String, Vec<Rect>>,
+    #[cfg(test)]
     pub editors: Vec<Rect>,
+    #[cfg(test)]
     pub popup_ids: Vec<Id>,
+    #[cfg(test)]
     pub start_custom: Option<Rect>,
 }
 
@@ -19,7 +29,7 @@ fn colors(value: &Value) -> Vec<[u8; 3]> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|v| serde_json::from_value::<[u8; 3]>(v.clone()).ok())
+        .filter_map(|v| <[u8; 3]>::deserialize(v).ok())
         .take(9)
         .collect()
 }
@@ -44,7 +54,7 @@ pub fn show_with_limit(
         .unwrap_or("选择配色");
     let mut selected = None;
     ui.spacing_mut().button_padding.y = 3.;
-    let combo = egui::ComboBox::from_id_salt("effect-palette")
+    let _combo = egui::ComboBox::from_id_salt("effect-palette")
         .width(panel_width.min(218.))
         .wrap_mode(egui::TextWrapMode::Truncate)
         .selected_text(name)
@@ -55,15 +65,16 @@ pub fn show_with_limit(
                 let Some(id) = p["id"].as_str() else { continue };
                 let name = action75_manager::i18n::display(p, "name", "nameEn").unwrap_or(id);
                 let cs = if id == "custom" {
-                    settings.palette_colors.clone()
+                    &settings.palette_colors
                 } else {
-                    colors(&p["colors"])
+                    &colors(&p["colors"])
                 };
                 ui.push_id(("preset-row", id), |ui| {
                     let (rect, response) = ui.allocate_exact_size(
                         vec2(ui.available_width().max(218.), 28.),
                         Sense::click(),
                     );
+                    #[cfg(test)]
                     trace.rows.insert(id.into(), rect);
                     if response.hovered() || settings.palette == id {
                         ui.painter()
@@ -77,6 +88,7 @@ pub fn show_with_limit(
                         ui.visuals().text_color(),
                     );
                     let count = cs.len();
+                    #[cfg(test)]
                     let mut circles = Vec::new();
                     for (i, c) in cs.iter().enumerate() {
                         let center = Pos2::new(
@@ -88,8 +100,10 @@ pub fn show_with_limit(
                             4.5,
                             Color32::from_rgb(c[0], c[1], c[2]),
                         );
+                        #[cfg(test)]
                         circles.push(Rect::from_center_size(center, vec2(10., 10.)));
                     }
+                    #[cfg(test)]
                     trace.row_colors.insert(id.into(), circles);
                     if response.clicked() {
                         selected = Some(id.to_owned());
@@ -98,7 +112,8 @@ pub fn show_with_limit(
                 });
             }
         });
-    trace.combo = Some(combo.response.rect);
+    #[cfg(test)]
+    { trace.combo = Some(_combo.response.rect); }
     if let Some(id) = selected {
         settings.palette = id;
         trace.changed = true;
@@ -115,7 +130,8 @@ pub fn show_with_limit(
         let r = ui
             .button("自选颜色…")
             .on_hover_text("打开颜色编辑器，自由搭配喷溅颜色");
-        trace.start_custom = Some(r.rect);
+        #[cfg(test)]
+        { trace.start_custom = Some(r.rect); }
         if r.clicked() {
             settings.palette = "custom".into();
             editable = settings.palette_colors.clone();
@@ -144,10 +160,14 @@ pub fn show_with_limit(
                     for (column, color) in chunk.iter_mut().enumerate() {
                         let index = row * columns + column;
                         ui.push_id(index, |ui| {
+                            #[cfg(test)]
                             let popup_id = ui.auto_id_with("popup");
                             let response = ui.color_edit_button_srgb(color);
-                            trace.editors.push(response.rect);
-                            trace.popup_ids.push(popup_id);
+                            #[cfg(test)]
+                            {
+                                trace.editors.push(response.rect);
+                                trace.popup_ids.push(popup_id);
+                            }
                             if response.clicked() || response.changed() {
                                 edited = true;
                             }

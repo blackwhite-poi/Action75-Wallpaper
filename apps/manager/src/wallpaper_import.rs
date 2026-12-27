@@ -18,7 +18,7 @@ use std::{
         io::AsRawHandle,
     },
     path::{Component, Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
@@ -41,6 +41,7 @@ const MAX_DEPTH: usize = 12;
 pub enum Preparation {
     Installed(Receipt),
     Ready(Box<PreparedImport>),
+    PolicyRequired(Box<PreparedImport>, crate::execution_policy::Descriptor),
 }
 
 pub struct Receipt {
@@ -60,6 +61,28 @@ struct Installed {
 }
 
 impl Installed {
+    fn publish_manifest(&self, source: &Path, mut wait: impl FnMut(Duration)) -> Result<(), String> {
+        let target = self.directory.join("manifest.json");
+        let mut delays = [10, 20, 40, 80].into_iter();
+        loop {
+            // Keep the import lock. An external editor can still change the wrapper
+            // during backoff, even without changing its revision field.
+            if read_small(&self.directory, &target)? != self.before {
+                return Err("壁纸库在确认期间发生变化，请重新导入".into());
+            }
+            let Err(error) = crate::atomic_replace_io(source, &target) else {
+                return Ok(());
+            };
+            if matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                && let Some(ms) = delays.next()
+            {
+                wait(Duration::from_millis(ms));
+            } else {
+                return Err(format!("无法替换清单，旧版本仍可使用。{error}"));
+            }
+        }
+    }
+
     fn display_name(&self) -> &str {
         if crate::i18n::english() {
             self.name_en.as_deref().unwrap_or(&self.name)
@@ -85,6 +108,8 @@ pub struct PreparedImport {
     id: String,
     name: String,
     existing: Option<Installed>,
+    trial_verified: bool,
+    execution_policy: Option<crate::execution_policy::Descriptor>,
 }
 
 struct Stage {
@@ -124,8 +149,8 @@ fn deletion_target(root: &Path, id: &str, path: &Path) -> Result<(), String> {
     let configured = crate::storage::Preferences::load_checked(root)?.wallpapers(root);
     let in_library = crate::wallpaper_library::sources(root, configured)
         .into_iter()
-        .any(|(dir, bundled)| {
-            (!bundled || crate::wallpaper_library::bundled_id(id))
+        .any(|(dir, source)| {
+            source.allows(id)
                 && dir
                     .canonicalize()
                     .is_ok_and(|dir| target.parent() == Some(&dir))
@@ -791,10 +816,9 @@ fn find_installed(root: &Path, library: &Path, id: &str) -> Result<Option<Instal
 
 fn find_installed_checked(root: &Path, library: &Path, id: &str, cancel: Cancellation<'_>) -> Result<Option<Installed>, String> {
     let mut scanned = Vec::new();
-    let mut matches = Vec::new();
-    let bundled_root = fs::canonicalize(root.join("wallpapers-native")).ok();
-    for (folder, bundled_only) in wallpaper_library::sources(root, library.to_owned()) {
-        if bundled_only && !wallpaper_library::bundled_id(id) {
+    let mut matches = wallpaper_library::Candidates::default();
+    for (folder, source) in wallpaper_library::sources(root, library.to_owned()) {
+        if !source.allows(id) {
             continue;
         }
         let Ok(folder) = fs::canonicalize(folder) else {
@@ -809,12 +833,11 @@ fn find_installed_checked(root: &Path, library: &Path, id: &str, cancel: Cancell
             Err(error) if is_library => return Err(path_error("无法检查壁纸库", &folder, error)),
             Err(_) => continue,
         };
-        let from_bundled_root = bundled_root.as_deref() == Some(folder.as_path());
         scanned.push(folder);
         for entry in entries.flatten() {
             cancel.check()?;
             let dir = entry.path();
-            if bundled_only
+            if source == wallpaper_library::Library::BundledOnly
                 && !dir
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -849,15 +872,15 @@ fn find_installed_checked(root: &Path, library: &Path, id: &str, cancel: Cancell
             else {
                 continue;
             };
-            let bundled = from_bundled_root && wallpaper_library::bundled_manifest(&dir, &value);
-            if bundled_only && !bundled {
+            let Some(candidate) = source.candidate(root, &directory, &value) else {
                 continue;
-            }
+            };
             let revision = value[REVISION]
                 .as_str()
                 .filter(|r| valid_revision(r))
                 .map(str::to_owned);
-            matches.push((
+            matches.consider(
+                candidate,
                 Installed {
                     directory,
                     before,
@@ -866,29 +889,13 @@ fn find_installed_checked(root: &Path, library: &Path, id: &str, cancel: Cancell
                     name_en: crate::i18n::authored(&value, "nameEn").map(str::to_owned),
                     revision,
                 },
-                bundled,
-            ));
+            );
         }
     }
-    if matches.len() > 1 {
-        if let Some(bundled) = matches.iter().position(|(_, bundled)| *bundled) {
-            let mut managed = matches
-                .iter()
-                .enumerate()
-                .filter_map(|(index, (entry, _))| entry.revision.is_some().then_some(index));
-            let legacy = matches.iter().position(|(entry, stock)| {
-                !stock && parse_manifest(&entry.before).is_ok_and(|m| {
-                    wallpaper_library::legacy_import(root, &entry.directory, &entry.id, m["abi"] == 2)
-                })
-            });
-            let winner = managed.next().or(legacy).unwrap_or(bundled);
-            if managed.next().is_none() {
-                return Ok(Some(matches.swap_remove(winner).0));
-            }
-        }
-        return Err(format!("壁纸库中已有多个 ID 为 {id} 的包，请先解决冲突"));
-    }
-    Ok(matches.pop().map(|(entry, _)| entry))
+    Ok(matches.for_import()?.map(|(id, mut entry)| {
+        entry.id = id;
+        entry
+    }))
 }
 
 fn library_at(root: &Path) -> Result<PathBuf, String> {
@@ -898,7 +905,7 @@ fn library_at(root: &Path) -> Result<PathBuf, String> {
 }
 
 pub fn prepare(root: &Path, source: &Path) -> Result<Preparation, String> {
-    prepare_with_trial(root, source, PreparedImport::verify_trial)
+    complete_preparation(prepare_staged(root, source, Cancellation::default())?, None)
 }
 
 pub fn prepare_cancellable(
@@ -908,10 +915,8 @@ pub fn prepare_cancellable(
 ) -> Result<Preparation, String> {
     let flag = Cancellation(Some(cancel));
     flag.check()?;
-    let result = prepare_checked(root, source, flag, |pack| {
-        flag.check()?;
-        pack.verify_trial_cancellable(Some(cancel))
-    });
+    let result = prepare_staged(root, source, flag)
+        .and_then(|prepared| complete_preparation(prepared, Some(cancel)));
     // An IO error racing a requested stop must not mask the cancellation.
     flag.check()?;
     result
@@ -952,19 +957,24 @@ fn author_source(
     Ok((snapshot, bytes, author))
 }
 
+#[cfg(test)]
 fn prepare_with_trial(
     root: &Path,
     source: &Path,
     verify: impl FnOnce(&PreparedImport) -> Result<(), String>,
 ) -> Result<Preparation, String> {
-    prepare_checked(root, source, Cancellation::default(), verify)
+    let mut preparation = prepare_staged(root, source, Cancellation::default())?;
+    if let Preparation::Ready(pack) = &mut preparation {
+        verify(pack)?;
+        pack.trial_verified = true;
+    }
+    Ok(preparation)
 }
 
-fn prepare_checked(
+fn prepare_staged(
     root: &Path,
     source: &Path,
     cancel: Cancellation<'_>,
-    verify: impl FnOnce(&PreparedImport) -> Result<(), String>,
 ) -> Result<Preparation, String> {
     let source = plain_directory(source)?;
     let manifest_path = source.join("manifest.json");
@@ -1062,14 +1072,81 @@ fn prepare_checked(
         id,
         name,
         existing,
+        trial_verified: false,
+        execution_policy: None,
     });
-    verify(&prepared)?;
     Ok(Preparation::Ready(prepared))
 }
 
+fn complete_preparation(
+    prepared: Preparation,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Preparation, String> {
+    complete_preparation_with(prepared, cancel,
+        |pack| {
+            if pack.manifest["kind"] == "native" {
+                trial::require_native_worker(&crate::player(&pack.root))?;
+            } else {
+                trial::require_data_worker(&crate::player(&pack.root))?;
+            }
+            pack.inspect_execution_policy(cancel)
+        },
+        |pack, cancel| pack.verify_trial_cancellable(cancel))
+}
+
+// Inspect the original staged author tree before the trial callback can run.
+// No caller can publish a pack that was returned to await mode selection.
+fn complete_preparation_with(
+    prepared: Preparation,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    inspect: impl FnOnce(&PreparedImport) -> Result<crate::execution_policy::Descriptor, String>,
+    trial: impl FnOnce(&PreparedImport, Option<&std::sync::atomic::AtomicBool>) -> Result<(), String>,
+) -> Result<Preparation, String> {
+    let Preparation::Ready(mut pack) = prepared else { return Ok(prepared); };
+    pack.trial_verified = false;
+    Cancellation(cancel).check()?;
+    let policy = inspect(&pack)?;
+    Cancellation(cancel).check()?;
+    if policy.requires_choice() {
+        return Ok(Preparation::PolicyRequired(pack, policy));
+    }
+    pack.execution_policy = Some(policy);
+    trial(&pack, cancel)?;
+    Cancellation(cancel).check()?;
+    pack.trial_verified = true;
+    Ok(Preparation::Ready(pack))
+}
+
 impl PreparedImport {
-    fn verify_trial(&self) -> Result<(), String> {
-        self.verify_trial_cancellable(None)
+    fn inspect_execution_policy(&self, cancel: Option<&std::sync::atomic::AtomicBool>)
+        -> Result<crate::execution_policy::Descriptor, String> {
+        use crate::execution_policy::*;
+        let reply = offline_command_cancellable(&self.root, get_request(&self.id, Some(&self.stage.directory)), cancel)?;
+        decode(&self.id, reply)
+    }
+
+    pub fn approve_and_trial(
+        mut self: Box<Self>,
+        policy: crate::execution_policy::Descriptor,
+        mode: crate::execution_policy::Mode,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Preparation, String> {
+        use crate::execution_policy::*;
+        Cancellation(cancel).check()?;
+        // An old consent modal is not authority for bytes modified during the dialog.
+        let current = self.inspect_execution_policy(cancel)?;
+        if !policy.requires_choice() || !current.same_revision(&policy) {
+            return Err("壁纸版本或执行方式已变化，请重新确认".into());
+        }
+        Cancellation(cancel).check()?;
+        let request = set_request(&policy, mode, Some(&self.stage.directory))?;
+        let approved = confirm_choice(&policy, mode, offline_command_cancellable(&self.root, request, cancel)?)?;
+        Cancellation(cancel).check()?;
+        self.execution_policy = Some(approved);
+        self.verify_trial_cancellable(cancel)?;
+        Cancellation(cancel).check()?;
+        self.trial_verified = true;
+        Ok(Preparation::Ready(self))
     }
 
     fn verify_trial_cancellable(
@@ -1088,6 +1165,7 @@ impl PreparedImport {
         let child = trial::run(
             &crate::player(&self.root),
             &stage.directory,
+            &self.root,
             &stage.revision,
             kind,
             (self.manifest["renderer"] == "d3d12" || self.manifest["kind"] == "video")
@@ -1135,11 +1213,36 @@ impl PreparedImport {
                 .map(str::to_owned)
                 .unwrap_or_else(|| "壁纸试播进程提前退出，请检查效果文件和素材".into()));
         }
-        if native && child.processes < 2 {
-            return Err("原生壁纸试播需要由隔离 Worker 完成".into());
+        if native {
+            if child.processes < 2 {
+                return Err("原生壁纸试播需要由独立 Worker 完成".into());
+            }
+            if let Some(policy) = &self.execution_policy {
+                use crate::execution_policy::{Capability, Decision};
+                let expected = match (policy.capability, policy.decision) {
+                    (Capability::Builtin, Decision::Ordinary) => "builtin",
+                    (Capability::Official, Decision::Ordinary) => "official",
+                    (Capability::ExternalExecutable, Decision::Ordinary) => "ordinary",
+                    (Capability::ExternalExecutable, Decision::Sandbox) => "sandbox",
+                    _ => return Err("请选择壁纸执行模式".into()),
+                };
+                if result.as_ref().and_then(|r| r["nativeExecutionMode"].as_str()) != Some(expected) {
+                    return Err("壁纸试播的实际执行方式与选择不一致".into());
+                }
+            }
+        } else if result.as_ref().is_none_or(|r| !verified_data_trial(r, child.pid, child.processes)) {
+            return Err("普通壁纸试播需要由独立普通权限渲染进程完成".into());
         }
         Ok(())
     }
+}
+
+fn verified_data_trial(report: &Value, player_pid: u32, processes: u32) -> bool {
+    let Some(pid) = report["dataRendererPid"].as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .filter(|pid| *pid != 0 && *pid != player_pid) else { return false; };
+    processes == 2 && report["dataExecutionMode"] == "ordinary"
+        && report["nativeWorkerPid"] == pid
 }
 
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
@@ -1176,7 +1279,18 @@ impl PreparedImport {
         crate::i18n::display(&self.manifest, "name", "nameEn").unwrap_or(&self.name)
     }
 
-    pub fn publish(mut self) -> Result<Receipt, String> {
+    pub fn publish(self) -> Result<Receipt, String> {
+        self.publish_with_wait(std::thread::sleep)
+    }
+
+    fn publish_with_wait(mut self, wait: impl FnMut(Duration)) -> Result<Receipt, String> {
+        if !self.trial_verified { return Err("请选择壁纸执行模式并完成试播后再导入".into()); }
+        if let Some(policy) = &self.execution_policy {
+            let current = self.inspect_execution_policy(None)?;
+            if !current.same_revision(policy) || current.decision != policy.decision {
+                return Err("壁纸版本或执行方式已变化，请重新确认".into());
+            }
+        }
         if library_at(&self.root)? != self.library
             || find_installed(&self.root, &self.library, &self.id)? != self.existing
         {
@@ -1211,11 +1325,9 @@ impl PreparedImport {
             let manifest = self.stage.directory.join("publish.json");
             write_json(&manifest, &self.manifest)?;
             move_directory(&self.package, &new)?;
-            if let Err(error) =
-                crate::atomic_replace(&manifest, &existing.directory.join("manifest.json"))
-            {
+            if let Err(error) = existing.publish_manifest(&manifest, wait) {
                 remove_owned_directory(&versions, &new);
-                return Err(format!("无法替换清单，旧版本仍可使用。{error}"));
+                return Err(error);
             }
             revisions::after_publish(&self.root, &self.stage, existing, &versions);
         } else {
@@ -1354,7 +1466,18 @@ mod wallpaper_library_regression {
     fn ready(preparation: Preparation) -> Box<PreparedImport> {
         match preparation {
             Preparation::Ready(pack) => pack,
-            Preparation::Installed(_) => panic!("expected a staged import"),
+            Preparation::Installed(_) | Preparation::PolicyRequired(_, _) => panic!("expected a verified staged import"),
+        }
+    }
+
+    fn consented_fixture_trial(
+        preparation: Preparation,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Preparation, String> {
+        match preparation {
+            Preparation::PolicyRequired(pack, policy) => pack.approve_and_trial(
+                policy, crate::execution_policy::Mode::Sandbox, cancel),
+            other => Ok(other),
         }
     }
 
@@ -1392,6 +1515,38 @@ mod wallpaper_library_regression {
         });
         write_json(&directory.join("manifest.json"), &manifest).unwrap();
         manifest
+    }
+
+    #[test]
+    fn passive_trial_requires_separate_ordinary_data_worker() {
+        let report = json!({"dataRendererPid":42,"nativeWorkerPid":42,"dataExecutionMode":"ordinary"});
+        assert!(verified_data_trial(&report, 10, 2));
+        assert!(!verified_data_trial(&report, 42, 2));
+        assert!(!verified_data_trial(&report, 10, 1));
+        assert!(!verified_data_trial(&report, 10, 3));
+        let mut invalid = report.clone(); invalid["dataExecutionMode"] = json!("sandbox");
+        assert!(!verified_data_trial(&invalid, 10, 2));
+        invalid = report; invalid["nativeWorkerPid"] = json!(8);
+        assert!(!verified_data_trial(&invalid, 10, 2));
+    }
+
+    #[test]
+    fn staged_external_requires_choice_before_trial_or_publication() {
+        use crate::execution_policy::*;
+        let fixture = Fixture::new();
+        let runtime = fixture.root.join("runtime");
+        let author = fixture.root.join("author");
+        native_author(&author);
+        let stage = prepare_staged(&runtime, &author, Cancellation::default()).unwrap();
+        let policy = Descriptor { pack_id:"native-author".into(), revision:"stage-one".into(),
+            revision_digest:"1".repeat(64), capability:Capability::ExternalExecutable,
+            decision:Decision::NeedsDecision, reason:String::new() };
+        let pending = complete_preparation_with(stage, None,
+            |_| Ok(policy.clone()), |_, _| panic!("trial before consent")).unwrap();
+        let Preparation::PolicyRequired(pack, returned) = pending else { panic!("no choice offered") };
+        assert_eq!(returned, policy);
+        assert!(pack.publish().is_err());
+        assert!(!runtime.join("wallpapers-native/native-author").exists());
     }
 
     #[test]
@@ -1579,7 +1734,7 @@ mod wallpaper_library_regression {
         .unwrap();
         fs::write(author.join("slow-trial.json"), b"{}").unwrap();
         let start = Instant::now();
-        let receipt = ready(prepare(&runtime, &author).unwrap()).publish().unwrap();
+        let receipt = ready(consented_fixture_trial(prepare(&runtime, &author).unwrap(), None).unwrap()).publish().unwrap();
         assert!(start.elapsed() >= Duration::from_secs(16));
         let installed = runtime.join("wallpapers-native").join(receipt.id);
         let revision = published_revision(&installed);
@@ -1593,11 +1748,12 @@ mod wallpaper_library_regression {
                 cancel.store(true, Ordering::Relaxed);
             });
             prepare_cancellable(&runtime, &author, &cancel)
+                .and_then(|p| consented_fixture_trial(p, Some(&cancel)))
                 .err().expect("cancelled trial must not publish")
         });
         assert!(start.elapsed() < Duration::from_secs(6) && error.contains("已取消"), "{error}");
         let start = Instant::now();
-        let error = prepare(&runtime, &author).err().expect("hung trial must fail");
+        let error = prepare(&runtime, &author).and_then(|p| consented_fixture_trial(p, None)).err().expect("hung trial must fail");
         assert!(error.contains("deadline_ms=15000") && error.contains("operation=Initialize"), "{error}");
         assert!(start.elapsed() < Duration::from_secs(25));
         assert_eq!(published_revision(&installed), revision);
@@ -1634,7 +1790,7 @@ mod wallpaper_library_regression {
             author.join(NATIVE_ENTRY),
         )
         .unwrap();
-        let receipt = ready(prepare(&runtime, &author).unwrap())
+        let receipt = ready(consented_fixture_trial(prepare(&runtime, &author).unwrap(), None).unwrap())
             .publish()
             .unwrap();
         let installed = runtime.join("wallpapers-native").join(receipt.id);
@@ -1688,6 +1844,13 @@ mod wallpaper_library_regression {
                     return Err("test player startup timed out".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let policy = crate::execution_policy::decode("native-author",
+                request(crate::execution_policy::get_request("native-author", None))?)?;
+            if policy.requires_choice() {
+                let mode = crate::execution_policy::Mode::Sandbox;
+                crate::execution_policy::confirm_choice(&policy, mode,
+                    request(crate::execution_policy::set_request(&policy, mode, None)?)?)?;
             }
             let status = request(json!({"action":"selectPack","id":"native-author"}))?;
             if status["packId"] != "native-author" {
@@ -2215,6 +2378,196 @@ mod wallpaper_library_regression {
     }
 
     #[test]
+    fn wallpaper_sources_agree_on_catalogue_and_import_lookup() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../native/windows-player/tests/wallpaper_sources.json"
+        ))
+        .unwrap();
+        let cases = cases.as_array().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let fixture = Fixture::new();
+            let root = &fixture.root;
+            let library = root.join(case["library"].as_str().unwrap_or("custom"));
+            fs::create_dir_all(&library).unwrap();
+            let label = case["case"].as_str().unwrap();
+            let mut originals = Vec::new();
+            for (relative, value) in case["files"].as_object().unwrap() {
+                let path = root.join(relative);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                match value.as_str() {
+                    Some(text) => fs::write(&path, text).unwrap(),
+                    None => write_json(&path, value).unwrap(),
+                }
+                originals.push((path.clone(), fs::read(path).unwrap()));
+            }
+            crate::storage::Preferences {
+                wallpaper_dir: library.to_str().unwrap().to_owned(),
+                ..Default::default()
+            }
+            .save(root)
+            .unwrap();
+            let expected = root.join(case["path"].as_str().unwrap());
+            let id = case["id"].as_str().unwrap();
+            let rows = crate::local_packs(root);
+            assert_eq!(rows.len(), 1, "{label}");
+            assert_eq!(rows[0]["id"], id, "{label}");
+            let supported = case["supported"].as_bool().unwrap_or(true);
+            assert_eq!(rows[0]["supported"], supported, "{label}");
+            assert_eq!(Path::new(rows[0]["path"].as_str().unwrap()), expected, "{label}");
+            let incoming = id.to_ascii_lowercase();
+            let installed = find_installed(root, &library.canonicalize().unwrap(), &incoming);
+            let reason = if case["conflict"] == true {
+                assert!(installed.is_err(), "{label}");
+                "请先解决冲突"
+            } else {
+                let installed = installed.unwrap().unwrap();
+                assert_eq!(installed.id, id, "{label}");
+                assert_eq!(installed.directory, expected.canonicalize().unwrap(), "{label}");
+                "已用于内置壁纸或原有目录中的壁纸"
+            };
+
+            // Being readable doesn't authorize replacing a historical revision,
+            // an unmanaged copy or either side of an unresolved conflict.
+            let source = root.join("incoming");
+            author(&source, &incoming, "Replacement");
+            let result = prepare_with_trial(root, &source, |_| panic!("{label}: unexpected trial"));
+            let error = result.err().expect("protected wallpaper must reject import");
+            assert!(error.contains(reason), "{label}: {error}");
+            for (path, before) in originals {
+                assert_eq!(fs::read(path).unwrap(), before, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn wallpaper_sources_keep_a_lone_broken_revision_visible_but_unavailable() {
+        let fixture = Fixture::new();
+        let dir = fixture.root.join("data/native-wallpapers/AfterImage");
+        fs::create_dir_all(&dir).unwrap();
+        for manifest in [
+            json!({"version":1,"kind":"native","abi":1,"entry":"absent.dll","settings":"settings.json"}),
+            json!({"version":2,"kind":"fireworks"}),
+        ] {
+            let mut broken = manifest;
+            broken["id"] = json!("AfterImage");
+            broken["name"] = json!("Broken");
+            broken[REVISION] = json!(format!("v-{}", "1".repeat(40)));
+            write_json(&dir.join("manifest.json"), &broken).unwrap();
+            let rows = crate::local_packs(&fixture.root);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["id"], "AfterImage");
+            assert_eq!(rows[0]["supported"], false);
+            assert_eq!(Path::new(rows[0]["path"].as_str().unwrap()), dir);
+        }
+    }
+
+    fn blocked_publication(root: &Path) -> (Box<PreparedImport>, PathBuf, Option<File>) {
+        let source = root.join("incoming");
+        author(&source, "sample", "Current");
+        ready(prepare_with_trial(root, &source, |_| Ok(())).unwrap())
+            .publish()
+            .unwrap();
+        author(&source, "sample", "Replacement");
+        let pending = ready(prepare_with_trial(root, &source, |_| Ok(())).unwrap());
+        let manifest = root.join("wallpapers-native/sample/manifest.json");
+        let reader = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&manifest)
+            .unwrap();
+        (pending, manifest, Some(reader))
+    }
+
+    #[test]
+    fn publication_waits_for_a_reader_and_installs_the_prepared_revision() {
+        let fixture = Fixture::new();
+        let (pending, manifest, mut reader) = blocked_publication(&fixture.root);
+        let revision = pending.stage.revision.clone();
+        let receipt = pending
+            .publish_with_wait(|_| drop(reader.take().expect("unexpected second wait")))
+            .unwrap();
+        assert!(reader.is_none());
+        assert!(receipt.updated);
+        assert_eq!(published_revision(manifest.parent().unwrap()), revision);
+    }
+
+    #[test]
+    fn publication_preserves_a_competing_update_during_backoff() {
+        let fixture = Fixture::new();
+        let (pending, manifest, mut reader) = blocked_publication(&fixture.root);
+        let rejected = manifest.parent().unwrap().join(VERSIONS).join(&pending.stage.revision);
+        let mut other = parse_manifest(&fs::read(&manifest).unwrap()).unwrap();
+        other["name"] = json!("Another author");
+        let bytes = serde_json::to_vec(&other).unwrap();
+        let result = pending.publish_with_wait(|_| {
+            drop(reader.take().unwrap());
+            fs::write(&manifest, &bytes).unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        assert!(!rejected.exists());
+    }
+
+    #[test]
+    fn publication_stops_if_the_staged_file_disappears_or_the_target_cannot_be_verified() {
+        for exclusive in [false, true] {
+            let fixture = Fixture::new();
+            let (pending, manifest, mut reader) = blocked_publication(&fixture.root);
+            let before = fs::read(&manifest).unwrap();
+            let staged = pending.stage.directory.join("publish.json");
+            let mut lock = None;
+            let result = pending.publish_with_wait(|_| {
+                drop(reader.take().expect("unexpected retry after terminal error"));
+                if exclusive {
+                    lock = Some(OpenOptions::new().read(true).share_mode(0).open(&manifest).unwrap());
+                } else {
+                    fs::remove_file(&staged).unwrap();
+                }
+            });
+            drop(lock);
+            assert!(reader.is_none());
+            assert!(result.is_err());
+            assert_eq!(fs::read(&manifest).unwrap(), before);
+            assert_eq!(fs::read_dir(manifest.parent().unwrap().join(VERSIONS)).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn publication_rejects_a_second_managed_copy_that_appears_after_confirmation() {
+        let fixture = Fixture::new();
+        let root = &fixture.root;
+        let library = root.join("custom");
+        crate::storage::Preferences {
+            wallpaper_dir: library.to_str().unwrap().to_owned(),
+            ..Default::default()
+        }
+        .save(root)
+        .unwrap();
+        let source = root.join("incoming");
+        author(&source, "AfterImage", "Current");
+        ready(prepare_with_trial(root, &source, |_| Ok(())).unwrap())
+            .publish()
+            .unwrap();
+        let current = library.join("AfterImage");
+        let bundled = root.join("wallpapers-native/afterimage");
+        author(&bundled, "afterimage", "Upgrade");
+        author(&source, "afterimage", "Replacement");
+        let prepared = ready(prepare_with_trial(root, &source, |_| Ok(())).unwrap());
+        assert_eq!(prepared.update_names(), Some(("Current", "Replacement")));
+
+        let historical = root.join("data/native-wallpapers/AFTERIMAGE");
+        fs::create_dir_all(&historical).unwrap();
+        fs::copy(current.join("manifest.json"), historical.join("manifest.json")).unwrap();
+        let manifests = [&current, &historical, &bundled].map(|dir| dir.join("manifest.json"));
+        let before = manifests.each_ref().map(|path| fs::read(path).unwrap());
+        let error = prepared.publish().err().expect("duplicate must block publication");
+        assert!(error.contains("请先解决冲突"), "{error}");
+        assert_eq!(manifests.map(|path| fs::read(path).unwrap()), before);
+        assert_eq!(fs::read_dir(current.join(VERSIONS)).unwrap().count(), 1);
+    }
+
+    #[test]
     fn bundled_id_conflicts_resolve_to_stock_or_the_managed_author() {
         let fixture = Fixture::new();
         let library = fixture.root.join("custom");
@@ -2247,8 +2600,8 @@ mod wallpaper_library_regression {
         let flat = find_installed(&fixture.root, &library, "cw-snow").unwrap().unwrap();
         assert_eq!(flat.directory, library.join("cw-snow"));
         fs::write(library.join("cw-snow/LICENSE.txt"), "bundled").unwrap();
-        let stock = find_installed(&fixture.root, &library, "cw-snow").unwrap().unwrap();
-        assert_eq!(stock.directory, fs::canonicalize(shipped.join("cw-snow")).unwrap());
+        let edited = find_installed(&fixture.root, &library, "cw-snow").unwrap().unwrap();
+        assert_eq!(edited.directory, library.join("cw-snow"));
 
         let custom = library.join("afterimage/manifest.json");
         let mut managed = parse_manifest(&fs::read(&custom).unwrap()).unwrap();

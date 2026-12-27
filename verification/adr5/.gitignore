@@ -1,0 +1,4 @@
+.toolchain/
+__pycache__/
+*.olean
+*.ilean

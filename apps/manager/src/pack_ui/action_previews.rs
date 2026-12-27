@@ -117,23 +117,24 @@ pub(super) fn viewer(ctx: &egui::Context, id: Id) {
         ));
     }
     let preview_width = (ctx.content_rect().width() - 80.).clamp(120., 440.);
-    let modal = egui::Modal::new(id)
-        .frame(egui::Frame::popup(&ctx.style()).inner_margin(18))
-        .show(ctx, |ui| {
-            ui.set_width(preview_width);
-            ui.label(egui::RichText::new(&preview.name).size(20.).strong());
-            ui.add_space(8.);
-            ui.add(
-                egui::Image::from_texture((
-                    preview.texture.id(),
-                    Vec2::new(preview_width, preview_width * 9. / 16.),
-                ))
-                .uv(tile(frame, CLIP_COLUMNS, CLIP_ROWS)),
-            );
-            ui.add_space(8.);
-            ui.horizontal(|ui| (ui.button("重播").clicked(), ui.button("关闭").clicked()))
-                .inner
-        });
+    let modal = action75_manager::popup_style::show(ctx, id, |ui| {
+        ui.set_width(preview_width);
+        ui.heading(&preview.name);
+        ui.add_space(8.);
+        ui.add(
+            egui::Image::from_texture((
+                preview.texture.id(),
+                Vec2::new(preview_width, preview_width * 9. / 16.),
+            ))
+            .uv(tile(frame, CLIP_COLUMNS, CLIP_ROWS)),
+        );
+        ui.add_space(8.);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let close = ui.button("关闭").clicked();
+            (ui.button("重播").clicked(), close)
+        })
+        .inner
+    });
     if modal.inner.1 || modal.should_close() {
         ctx.data_mut(|data| data.remove::<Preview>(id));
     } else if modal.inner.0 {

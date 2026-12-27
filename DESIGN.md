@@ -2,35 +2,37 @@
 name: ACTION75
 description: A native Windows wallpaper library shaped by the ACTION75 case.
 colors:
-  paper-highlight: "#f5f5f5"
-  paper-ground: "#e6e6e6"
-  paper-shade: "#c9c9c9"
-  paper-ink: "#202020"
-  paper-muted: "#4f4f4f"
-  paper-face: "#f9f9f9"
-  paper-edge: "#b5b5b5"
-  paper-selection: "#d3d3d3"
-  paper-trace: "#292929"
-  graphite-highlight: "#333333"
-  graphite-ground: "#1c1c1c"
-  graphite-shade: "#101010"
-  graphite-ink: "#f0f0f0"
-  graphite-muted: "#c0c0c0"
-  graphite-face: "#393939"
-  graphite-edge: "#686868"
-  graphite-selection: "#4e4e4e"
-  graphite-trace: "#e5e5e5"
+  paper-highlight: "#c4e3fa"
+  paper-ground: "#e1ebf8"
+  paper-shade: "#efdcd2"
+  paper-ink: "#162a3e"
+  paper-muted: "#3d536b"
+  paper-face: "#f9fcff"
+  paper-edge: "#b5cadd"
+  paper-selection: "#b2dbf9"
+  paper-trace: "#427092"
+  graphite-highlight: "#626fa6"
+  graphite-ground: "#0e1120"
+  graphite-shade: "#8d6858"
+  graphite-ink: "#f2f2f8"
+  graphite-muted: "#c1c4d6"
+  graphite-face: "#272b3c"
+  graphite-edge: "#474c63"
+  graphite-selection: "#3c4a69"
+  graphite-trace: "#97a1cd"
+  paper-accent: "#255184"
+  graphite-accent: "#b9d3f9"
   paper-error: "#99312a"
   graphite-error: "#f8a49b"
 typography:
   display:
-    fontFamily: "Action75 Display, Microsoft YaHei, sans-serif"
+    fontFamily: "Microsoft YaHei, sans-serif, Action75 Display"
     fontSize: "36px"
   headline:
-    fontFamily: "Action75 Display, Microsoft YaHei, sans-serif"
+    fontFamily: "Microsoft YaHei, sans-serif, Action75 Display"
     fontSize: "31px"
   title:
-    fontFamily: "Action75 Display, Microsoft YaHei, sans-serif"
+    fontFamily: "Microsoft YaHei, sans-serif, Action75 Display"
     fontSize: "27px"
   body:
     fontFamily: "Microsoft YaHei, sans-serif"
@@ -43,12 +45,12 @@ typography:
     fontSize: "12px"
   wordmark:
     fontFamily: "Microsoft YaHei, sans-serif"
-    fontSize: "13px"
-    letterSpacing: "2.2px"
+    fontSize: "15px"
+    letterSpacing: "0.4px"
 rounded:
-  preview: "3px"
-  control: "5px"
-  theme-key: "4px"
+  preview: "12px"
+  control: "9px"
+  theme-key: "12px"
 spacing:
   control-gap-x: "9px"
   control-gap-y: "8px"
@@ -69,10 +71,10 @@ components:
     textColor: "{colors.graphite-ink}"
   search:
     typography: "{typography.body}"
-    width: "110px"
+    width: "26%"
   navigation:
     typography: "{typography.label}"
-    width: "122px"
+    width: "86px"
   preview:
     rounded: "{rounded.preview}"
     typography: "{typography.label}"
@@ -89,54 +91,34 @@ components:
     typography: "{typography.body}"
 ---
 
-# Design System: ACTION75
+# ACTION75 design system
 
-## Overview
+## Surface and contrast
 
-**Creative North Star: "外壳刻线"**
+A continuous gradient spans the window. Sample the preview perimeter for the ground and the colored highlights for reflected light. Start with the cover and refresh from a resting frame when the preset settles. A manually chosen solid background takes precedence. Keep the ink stable during playback. Restore the saved theme as the preview closes.
 
-A continuous surface carries the contours of the ACTION75 case across the navigation, wallpaper wall, and inspector. Paper and Graphite share the same geometry and use a neutral palette so the wallpaper artwork remains the focus.
+Extend light from the visible preview into the library and inspector. Blur a 48 × 18 sample of the same frame, with premultiplied alpha. Reflect the colors at the inspector seam and let them fade toward the far edge. The warm and cool areas should be recognizable without revealing outlines or text from the wallpaper. Bound strong flashes independently of the ink palette. Keep the projection fixed during drawer travel and release the live light map on collapse. The glass uses a soft upper reflection and a stationary grain at physical pixel scale. The detached rail remains 96% opaque.
 
-Open-line icons and a horizontal wash mark the active page. The wall uses real wallpaper artwork at the display’s 8:3 ratio, and the right inspector keeps live controls within reach.
+The library, inspector and page surfaces share one translucent layer each. Fade the fine edge highlight away from the lit corners. Let the local gradient show through idle fields. Keep text on a solid background in floating dialogs. The full-height navigation rail and body have separate rounded silhouettes. Their shared shadow sits behind the native window and passes through clicks. Keep the middle of the gap completely transparent. Use the Windows backdrop only while maximized, since it fills the entire rectangular bounds. Hide the shadow when minimized or maximized.
 
-- One case surface across the full workspace.
-- Real wallpaper artwork in its original proportions.
-- An adjustable inspector with separate foreground and background controls.
-
-## Colors
-
-Paper (纸白) is the default. Graphite (石墨灰) reverses the contrast with light ink over a dark ground. Each theme has a highlight, ground, and shade for the case surface, with separate ink for text and open-line icons. Use muted ink for secondary labels, the control face and edge for editable surfaces, and selection tones for native control states. Artwork and palette swatches carry pack colors. Error text uses the theme’s dedicated red.
-
-## Typography
-
-Use the embedded Action75 Display font for page and inspector headings. Its SIL Open Font License 1.1 is in `Licenses/Action75Display-OFL.txt`. Microsoft YaHei supplies body text and display fallback glyphs when available, followed by egui’s proportional fallback. The tracked ACTION75 label uses the body family. Use smaller labels for parameter values and status.
+The stored theme keys paper and graphite correspond to 冰蓝 and 夜蓝. Use the accent for active tabs, focused controls and the play indicator. Reserve red for errors. Use the system sans family for Chinese and English. Action75 Display remains a fallback with its license in Licenses/Action75Display-OFL.txt.
 
 ## Layout
 
-All lengths in the tokens represent egui logical units. The default window is 1380×880, with a 1080×680 minimum. The chrome has a 50-unit top bar and a 122-unit navigation rail. Below 760 units of viewport height, vertical spacing tightens and the library heading uses 33 units.
+Measurements use egui logical units. At the 1080 × 680 minimum, the title bar is 50 units high. Search expands beside the library filters. Pressing / outside an editor focuses it. Escape clears the query. Refresh, connection state, theme selectors, and window controls stay on the right.
 
-The wallpaper wall uses three columns, dropping to two below 536 units of available gallery width. The gap narrows below 650 units. Gallery drawing is limited to visible rows. The right inspector defaults to 262 units, with a 224–400 range and a window-dependent cap that reserves room for the wall. Gallery and inspector scroll independently. The inspector remembers its open state and width.
+The left column reserves 74 units for the rail and 18 for the gap. Center the five navigation targets vertically with 112 logical pixels between centers and about 58 pixels of clear space between buttons. The Devices icon stays at the midpoint. The glass selection, focus ring and click targets share the same positions. Keep keyboard focus visible independently of the sliding square and its short vertical marker.
 
-## Elevation & Depth
+The library and inspector scroll independently. Preserve the inspector width and open state. Align parameter values to the right above silver slider tracks. Light only the active slider. Underline the active library category and inspector tab. Wrap filters before hiding any actions. Keep the search button available for filtering all parameters.
 
-A single mesh carries the highlight, ground and lower-right shade across the full viewport. Low-opacity case contours follow continuous paths behind all regions. A fine grip marks the inspector edge. Native popups and modals keep their egui surfaces. The two theme keys use a small offset base for press feedback.
+The wall presents 8:3 artwork with twelve-unit corners. A sound wave beside the caption marks confirmed playback. Keep hover free of descriptive overlays. Load visible rows and the current preview cover. Clicking a preset swatch opens its color picker and switches to a custom palette.
 
-## Shapes
+Settings and the tray open the same local diagnostics view. Show connection and playback status before offering a local report.
 
-Keep contours long and low-contrast with curved changes of direction and short ticks. Navigation icons are open strokes with rounded joins. Controls have small corners. Wallpaper images use a three-unit corner radius and a separate focus outline. Inspector sliders have a two-unit rail and a compact rounded rectangular handle.
+## Motion
 
-## Components
-
-- **Navigation and theme.** Center each open-line icon above its label. The selected row has a horizontal wash with a rounded left edge that fades into the shared surface. Show a focus outline for keyboard navigation. Connection status and refresh sit at the bottom of the rail. Paper and Graphite keycaps sit at the top right.
-- **Search.** Place the open magnifying glass and `/` shortcut beside the single-line field. Either pressing `/` outside text input or clicking the shortcut focuses the field and reveals its underline.
-- **Wallpaper wall.** Draw cached wallpaper artwork at 8:3, with captions below the images and a dot beside the current wallpaper. Hover adds a subtle wash without moving the artwork. A single click activates a wallpaper when the player is connected.
-- **Inspector.** Use the current wallpaper name above the controls and keep playback in the footer. Resize from the left grip and reopen with the chevron near search. Show basic foreground and background controls with independent advanced disclosures wherever the pack defines them. Sliders place labels and current values above the track.
-- **Palette.** Show names and swatches in the preset dropdown. Clicking a preset swatch opens its color picker and converts the palette to custom. Swatches wrap as the inspector narrows. Add and remove controls appear in custom mode.
-- **Motion.** Hover and active markers use 130 ms, page changes and the inspector title and controls use 170 ms, theme changes use 200 ms, and the inspector reveal uses 220 ms. Ease out and settle. When Windows Animation effects is off, apply changes immediately.
-
-## Do's and Don'ts
-
-- **Do** preserve preview proportions and use the caption dot to mark the current wallpaper.
-- **Do** keep the case traces continuous and leave controls and previews legible.
-- **Do** keep parameter values visible and foreground and background controls independent.
-- **Do** keep labels functional and respect Windows Animation effects.
+- The navigation marker takes 265 ms. Retarget from its current position when the user changes direction.
+- Use 130 ms for hover, 170 ms for page changes, 310 ms for preview and panel travel, and 480 ms for theme changes.
+- Reveal the same full-size preview by clipping its visible area. Keep its texture and input coordinates aligned. Slide the library with the lower edge and scale the inter-panel gap with the same progress.
+- Keep the rail fixed when the preview opens or closes. At full collapse, release the idle stream. Direct input may briefly wake the active thumbnail.
+- Respect the Windows animation setting and settle immediately with reduced motion.

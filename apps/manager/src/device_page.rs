@@ -1,5 +1,5 @@
 use crate::{
-    Manager, core, exclusive_ui, game_compat,
+    Manager, core, exclusive_ui, frost, game_compat,
     monitor_ui::{
         self, guide,
         layout::{self, Layout},
@@ -7,7 +7,7 @@ use crate::{
     ui_style,
 };
 use core::Job;
-use eframe::egui::{self, Align, Color32, RichText, Stroke, Ui, vec2};
+use eframe::egui::{self, Align, RichText, Stroke, Ui, vec2};
 use serde_json::{Value, json};
 
 const RECTANGLE_ERROR: &str = "Remaining displays cannot be represented by one safe rectangle";
@@ -60,9 +60,9 @@ fn open_display_settings() -> bool {
 
 fn divide(ui: &mut Ui) {
     let pad = if ui.ctx().content_rect().height() < 760. {
-        9.
+        8.
     } else {
-        17.
+        12.
     };
     ui.add_space(pad);
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), egui::Sense::hover());
@@ -72,6 +72,47 @@ fn divide(ui: &mut Ui) {
         Stroke::new(1_f32, ui.visuals().text_color().gamma_multiply(0.20)),
     );
     ui.add_space(pad);
+}
+
+// Both the caption and thumb operate the same control. The owner still
+// decides when to commit the preference after receiving a player reply.
+pub(crate) fn device_toggle(
+    ui: &mut Ui,
+    enabled: bool,
+    label: &str,
+    value: &mut bool,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x - 31.).max(1.);
+            let caption = ui
+                .allocate_ui_with_layout(
+                    vec2(width, 26.),
+                    egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_width(width);
+                        ui.add(
+                            egui::Label::new(label)
+                                .wrap()
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        )
+                    },
+                )
+                .inner
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if caption.clicked() {
+                *value = !*value;
+            }
+            let mut response = ui.add(frost::toggle(value, label, false));
+            if caption.clicked() {
+                response.mark_changed();
+            }
+            response
+        })
+        .inner
+    })
+    .inner
 }
 
 impl Manager {
@@ -96,21 +137,24 @@ impl Manager {
             }
             other => other,
         };
-        ui.label(RichText::new("设备与输出").font(ui_style::display_font(32.)));
-        ui.add_space(if compact { 16. } else { 32. });
+        ui.set_max_width(ui.available_width().min(1240.));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("设备与输出").font(ui_style::display_font(25.)));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                self.refresh_button(ui)
+            });
+        });
+        ui.add_space(if compact { 12. } else { 16. });
         let width = ui.available_width();
-        if width < 710. {
+        if width < 740. {
             self.device_keyboard(ui);
-            divide(ui);
             self.device_options(ui, layout);
             divide(ui);
             self.device_displays(ui, connected, layout);
         } else {
-            let gap = if width < 960. { 36. } else { 54. };
-            let left = ((width - gap) * 0.39).clamp(292., 455.).round();
-            let top = ui.cursor().top();
-            let middle = ui.cursor().left() + left + gap * 0.5;
-            let row = ui.horizontal_top(|ui| {
+            let gap = if width < 960. { 24. } else { 32. };
+            let left = (width * 0.282).clamp(256., 340.).round();
+            ui.horizontal_top(|ui| {
                 let spacing = ui.spacing().item_spacing;
                 ui.spacing_mut().item_spacing.x = gap;
                 for (controls, w) in [(true, left), (false, width - left - gap)] {
@@ -122,7 +166,6 @@ impl Manager {
                             ui.set_width(w);
                             if controls {
                                 self.device_keyboard(ui);
-                                divide(ui);
                                 self.device_options(ui, layout);
                             } else {
                                 self.device_displays(ui, connected, layout);
@@ -131,55 +174,26 @@ impl Manager {
                     );
                 }
             });
-            ui.painter().vline(
-                middle,
-                top..=row.response.rect.bottom(),
-                Stroke::new(1_f32, ui.visuals().text_color().gamma_multiply(0.16)),
-            );
         }
     }
 
     fn device_displays(&mut self, ui: &mut Ui, connected: bool, layout: Layout) {
-        let wide = ui.available_width() >= 440.;
         ui.horizontal(|ui| {
             ui.label(RichText::new("显示器布局").size(18.).strong());
             if !self.monitors.is_empty() {
-                ui.weak(format!("{} 台", self.monitors.len()));
+                ui.label(
+                    RichText::new(format!("{} 台", self.monitors.len()))
+                        .size(13.)
+                        .weak(),
+                );
             }
-            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 16.;
-                let color = ui.visuals().weak_text_color();
-                let refresh = if self.refreshing_devices {
-                    "正在刷新…"
-                } else {
-                    "刷新设备 ↗"
-                };
-                if ui
-                    .add_enabled(
-                        !self.refreshing_devices && !self.selecting,
-                        egui::Link::new(RichText::new(refresh).color(color)),
-                    )
-                    .clicked()
-                {
-                    self.error.clear();
-                    self.request_devices(Job::RefreshDevices);
-                }
-                let label = if wide {
-                    "打开 Windows 显示设置 ↗"
-                } else {
-                    "显示设置 ↗"
-                };
-                if ui
-                    .link(RichText::new(label).color(color))
-                    .on_hover_text("打开 Windows 显示设置")
-                    .clicked()
-                    && !open_display_settings()
-                {
-                    self.error = "请在 Windows 设置中选择「系统」→「显示」。".into();
-                }
-            });
         });
-        ui.add_space(10.);
+        ui.label(
+            RichText::new("选择用于播放壁纸的键盘屏幕。")
+                .size(13.)
+                .weak(),
+        );
+        ui.add_space(8.);
         if !connected {
             self.monitor_guide(ui);
         }
@@ -193,13 +207,39 @@ impl Manager {
             self.select_monitor(m);
         }
         ui.add_space(12.);
-        guide::explain(ui, layout, &self.monitors);
+        let settings = |ui: &mut Ui| {
+            if ui
+                .button(RichText::new("打开 Windows 显示设置 ↗").size(13.))
+                .clicked()
+                && !open_display_settings()
+            {
+                self.error = "请在 Windows 设置中选择「系统」→「显示」。".into();
+            }
+        };
+        let width = ui.available_width();
+        if width >= 640. && layout != Layout::Overlap {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(width - 208.);
+                    guide::explain(ui, layout, &self.monitors);
+                });
+                ui.with_layout(egui::Layout::right_to_left(Align::Center), settings);
+            });
+        } else {
+            guide::explain(ui, layout, &self.monitors);
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), settings);
+        }
     }
 
     fn device_keyboard(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("键盘输入").size(18.).strong())
             .on_hover_text("按键没有特效时，请确认已选中 Action75 键盘。");
-        ui.add_space(10.);
+        ui.label(
+            RichText::new("选择用于触发壁纸特效的键盘。")
+                .size(13.)
+                .weak(),
+        );
+        ui.add_space(8.);
         let mut choice = None;
         let current = self
             .devices
@@ -212,7 +252,7 @@ impl Manager {
                 "请选择键盘"
             });
         ui.add_enabled_ui(!self.devices.is_empty(), |ui| {
-            ui.spacing_mut().interact_size.y = 32.;
+            ui.spacing_mut().interact_size.y = 40.;
             egui::ComboBox::from_id_salt("input_devices")
                 .width(ui.available_width())
                 .height(220.)
@@ -235,41 +275,29 @@ impl Manager {
     }
 
     fn device_options(&mut self, ui: &mut Ui, layout: Layout) {
-        ui.label(RichText::new("游戏输入").size(18.).strong());
-        ui.add_space(10.);
+        ui.add_space(12.);
         ui.spacing_mut().item_spacing.y = 5.;
         let active = self.status["gameInputActive"] == true;
         let pending = self.compat.is_some() || self.status["gameInputPending"] == true;
         let problem = input_problem(&self.status);
         let enabled = self.can_game_compat();
-        let label = if active {
-            "关闭游戏输入兼容"
-        } else {
-            "开启游戏输入兼容"
-        };
-        let game = ui.horizontal_wrapped(|ui| {
-            let mut button = egui::Button::new(label);
-            if !enabled {
-                let gray = if ui.visuals().dark_mode { 74 } else { 181 };
-                button = button.fill(Color32::from_gray(gray)).stroke(Stroke::NONE);
-            }
-            if ui.add_enabled(enabled, button).clicked() {
-                self.error.clear();
-                self.compat = Some(game_compat::begin(
-                    self.root.clone(),
-                    ui.ctx().clone(),
-                    !active,
-                ));
-            }
-            if pending || self.compat.is_some() {
+        let mut desired = active;
+        if device_toggle(ui, enabled, "游戏输入兼容", &mut desired).changed() {
+            self.error.clear();
+            self.compat = Some(game_compat::begin(
+                self.root.clone(),
+                ui.ctx().clone(),
+                desired,
+            ));
+        }
+        if pending || self.compat.is_some() {
+            ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak("正在处理…");
-            } else if let Some(reason) = problem {
-                ui.colored_label(guide::accent(ui, true), reason);
-            } else if active {
-                ui.colored_label(guide::accent(ui, false), "已开启");
-            }
-        });
+            });
+        } else if let Some(reason) = problem {
+            ui.colored_label(guide::accent(ui, true), reason);
+        }
         let detail = if active {
             "管理员游戏中的 Action75 按键可触发特效。"
         } else if problem.is_some() {
@@ -277,11 +305,7 @@ impl Manager {
         } else {
             "游戏中没有按键特效时，可开启并确认 Windows 授权。"
         };
-        if problem.is_some() || pending {
-            ui.label(RichText::new(detail).small().weak());
-        } else {
-            game.response.on_hover_text(detail);
-        }
+        ui.label(RichText::new(detail).size(13.).weak());
         if !pending
             && problem.is_none()
             && let Some(error) = game_compat::input_error(&self.status)
@@ -289,13 +313,20 @@ impl Manager {
             ui.weak(error);
         }
         if self.status["gameInputSaveFailed"] == true {
-            ui.colored_label(guide::accent(ui, true), "游戏输入偏好保存失败，请检查配置目录后重试。");
+            ui.colored_label(
+                guide::accent(ui, true),
+                "游戏输入偏好保存失败，请检查配置目录后重试。",
+            );
         } else if self.status["gameInputEnabled"] == true && !pending {
             ui.horizontal_wrapped(|ui| {
                 ui.weak("下次启动自动开启，Windows 可能要求授权。");
                 if !active && ui.small_button("取消自动开启").clicked() {
                     self.error.clear();
-                    self.compat = Some(game_compat::begin(self.root.clone(), ui.ctx().clone(), false));
+                    self.compat = Some(game_compat::begin(
+                        self.root.clone(),
+                        ui.ctx().clone(),
+                        false,
+                    ));
                 }
             });
         }
@@ -313,15 +344,10 @@ impl Manager {
         // the displays. Never flip a persisted preference on their behalf.
         let may_toggle =
             self.status["running"] == true && (requested || (!blocked && !disconnected));
-        let request = ui
-            .horizontal_wrapped(|ui| {
-                let (toggle, request) = ui
-                    .add_enabled_ui(may_toggle, |ui| exclusive_ui::show(ui, &mut self.exclusive))
-                    .inner;
-                toggle.on_hover_text("校准时会临时解除鼠标限制。");
-                request
-            })
+        let (toggle, request) = ui
+            .add_enabled_ui(may_toggle, |ui| exclusive_ui::show(ui, &mut self.exclusive))
             .inner;
+        toggle.on_hover_text("校准时会临时解除鼠标限制。");
         if let Some(request) = request
             && self
                 .tx
@@ -343,24 +369,23 @@ impl Manager {
         } else {
             "开启后，鼠标无法移入键盘副屏。校准时会临时解除。"
         };
-        if blocked || disconnected {
-            ui.label(RichText::new(help).small().weak());
-        }
+        ui.label(RichText::new(help).size(13.).weak());
         if !self.exclusive.error.is_empty() {
             ui.colored_label(ui.visuals().error_fg_color, &self.exclusive.error);
         } else if !guard_error.is_empty() && guard_error != RECTANGLE_ERROR {
             ui.colored_label(ui.visuals().error_fg_color, guard_error);
         }
-        ui.add_space(11.);
+        divide(ui);
         let requested = self.status["hideKeyboardTaskbar"].as_bool();
         let mut hide_taskbar = requested.unwrap_or(false);
-        if ui
-            .add_enabled(
-                requested.is_some() && self.status["running"] == true,
-                egui::Checkbox::new(&mut hide_taskbar, "隐藏键盘副屏任务栏"),
-            )
-            .on_hover_text("壁纸运行时隐藏键盘副屏上的 Windows 任务栏。")
-            .changed()
+        if device_toggle(
+            ui,
+            requested.is_some() && self.status["running"] == true,
+            "隐藏键盘副屏任务栏",
+            &mut hide_taskbar,
+        )
+        .on_hover_text("壁纸运行时隐藏键盘副屏上的 Windows 任务栏。")
+        .changed()
         {
             self.send(
                 json!({"action":"setSettings","settings":{"hideKeyboardTaskbar":hide_taskbar}}),
@@ -381,7 +406,7 @@ mod tests {
 
     #[test]
     fn keyboard_menu_selects_by_device_id() {
-        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        use egui::{Pos2, RawInput, Rect};
         use std::sync::mpsc;
         let (tx, jobs) = mpsc::channel();
         let (_, rx) = mpsc::channel();
@@ -417,15 +442,7 @@ mod tests {
                     _ => None,
                 })
                 .expect(label);
-            frame(vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
+            crate::click_at(&mut frame, pos);
         }
         assert!(matches!(jobs.try_recv(),Ok(Job::Request(v)) if v["settings"]["deviceGroup"]=="b"));
     }
@@ -446,7 +463,7 @@ mod tests {
 
     #[test]
     fn offset_layouts_allow_enabling_and_overlap_allows_clearing() {
-        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+        use egui::{Pos2, RawInput, Rect};
         use std::sync::mpsc;
         for (layout, requested, expected) in [
             (Layout::Gap, false, Some(true)),
@@ -488,15 +505,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            frame(vec![Event::PointerMoved(pos)]);
-            for pressed in [true, false] {
-                frame(vec![Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
+            crate::click_at(&mut frame, pos);
             let sent = jobs.try_recv().ok().map(|job| match job {
                 Job::SetExclusive { request, .. } => {
                     request["settings"]["exclusiveDisplay"].as_bool().unwrap()

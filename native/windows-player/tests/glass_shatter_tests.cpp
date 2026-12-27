@@ -297,7 +297,7 @@ void writeStrengthPreviews(NativeRenderer &renderer, PackSettingsStore &settings
 void writeCoveragePreviews(NativeRenderer &renderer, PackSettingsStore &settings, const fs::path &output) {
   const auto profile = settings.current(packId);
   const auto maximum = [&](std::string_view id) {
-    for (const auto &group : profile.schema.at("groups"))
+    for (const auto &group : profile.schema().at("groups"))
       for (const auto &control : group.at("controls"))
         if (control.at("id").get<std::string>() == id)
           return control.at("max").get<double>();

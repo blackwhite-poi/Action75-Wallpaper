@@ -1,10 +1,13 @@
 #include "NativePath.h"
+#include "BoundedText.h"
+#include "AsciiIdentifier.h"
 #include "WallpaperCatalog.h"
 #include "BundledWallpaperIds.h"
 #include "Diagnostics.h"
 #include "PackSettings.h"
 #include <algorithm>
 #include <cctype>
+#include <bcrypt.h>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <unordered_map>
@@ -29,11 +32,8 @@ static bool bundledWallpaperId(std::string_view id) {
                      [&](std::string_view bundled) { return samePackId(bundled, id); });
 }
 static json readManifest(const fs::path &path) {
-  std::ifstream input(path, std::ios::binary | std::ios::ate);
-  if (!input || input.tellg() > 1024 * 1024)
-    throw std::runtime_error("Cannot read wallpaper manifest");
-  input.seekg(0);
-  return json::parse(input);
+  constexpr auto error = "Cannot read wallpaper manifest";
+  return json::parse(readBoundedText(path, 1024 * 1024, error, error));
 }
 
 static std::string optionalTranslation(const json &manifest, const char *key, size_t limit) {
@@ -65,38 +65,92 @@ static bool existingNonReparsePath(const fs::path &path) {
   return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
-// Match wallpaper_library.rs. Missing, unrelated or unreadable licenses must
-// not turn a same-ID flat private pack into a stale bundled copy.
-static std::optional<std::string> licenseBytes(const fs::path &path) {
-  std::error_code error;
-  if (!existingNonReparsePath(path) || !fs::is_regular_file(path, error))
-    return std::nullopt;
-  const auto bytes = fs::file_size(path, error);
-  if (error || !bytes || bytes > 64 * 1024)
-    return std::nullopt;
-  std::ifstream input(path, std::ios::binary);
-  std::string data(static_cast<size_t>(bytes), '\0');
-  if (!input.read(data.data(), static_cast<std::streamsize>(bytes)) ||
-      input.peek() != std::char_traits<char>::eof() || input.bad())
-    return std::nullopt;
-  return data;
+// Only resolve a flat copy when it competes with another usable source.
+// A license or an ABI alone cannot identify a published package.
+static bool matchesFile(const fs::path &path, const json &choices, uintmax_t limit) {
+  if (!existingNonReparsePath(path) || !fs::is_regular_file(path))
+    return false;
+  const auto size = fs::file_size(path);
+  if (!size || size > limit)
+    return false;
+  std::ifstream file(path, std::ios::binary);
+  std::vector<UCHAR> bytes(static_cast<size_t>(size));
+  if (!file.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(size)) ||
+      file.peek() != std::char_traits<char>::eof() || file.bad())
+    return false;
+  UCHAR digest[32];
+  if (!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE, nullptr, 0, bytes.data(),
+                                 static_cast<ULONG>(size), digest, sizeof(digest))))
+    return false;
+  constexpr char digits[] = "0123456789abcdef";
+  std::string hash;
+  for (auto byte : digest) {
+    hash += digits[byte >> 4];
+    hash += digits[byte & 15];
+  }
+  return std::find(choices.begin(), choices.end(), hash) != choices.end();
 }
 
-static bool legacyFlatImport(const fs::path &root, const Pack &pack) {
-  // DX12 stillwater was already stock before the licensed collection.
-  if (samePackId(pack.id, "stillwater") && pack.usesD3D12)
+static bool matchesRelease(const fs::path &dir, const fs::path &license, const json &record) {
+  // Public D3D12 water has its own complete record without a license.
+  if (record.contains("LICENSE.txt") && !matchesFile(license, record.at("LICENSE.txt"), 64 * 1024))
     return false;
-  if (std::none_of(LicensedWallpaperIds.begin(), LicensedWallpaperIds.end(),
-                   [&](std::string_view id) { return samePackId(id, pack.id); }))
-    return false;
-  const auto candidate = licenseBytes(pack.directory / L"LICENSE.txt");
-  return !candidate || candidate != licenseBytes(root / L"BUNDLE-LICENSE.txt");
+  size_t count = 0;
+  for (const auto &entry : fs::recursive_directory_iterator(dir)) {
+    if (!existingNonReparsePath(entry.path()))
+      return false;
+    const auto relative = entry.path().lexically_relative(dir).generic_u8string();
+    if (entry.is_directory()) {
+      const auto prefix = relative + "/";
+      const auto items = record.items();
+      if (std::none_of(items.begin(), items.end(), [&](const auto &field) {
+            return field.key().compare(0, prefix.size(), prefix) == 0;
+          }))
+        return false;
+    } else {
+      const auto choices = record.find(relative);
+      if (choices == record.end() || !matchesFile(entry.path(), *choices, 16 * 1024 * 1024))
+        return false;
+      ++count;
+    }
+  }
+  return count == record.size();
 }
 
-static fs::path strictPackPath(const fs::path &root, const fs::path &relative) {
+static bool legacyFlatImport(const fs::path &root, const Pack &pack, const std::string &foldedId) {
+  static const auto releases = json::parse(BundleFingerprints);
+  static const auto christmas = json::parse(ChristmasIds);
+  const auto records = releases.find(foldedId);
+  // Public, non-native legacy scenes should still upgrade to the native edition.
+  if (records == releases.end() ||
+      (pack.kind != "native" && foldedId != "stillwater" && !records->front().contains("LICENSE.txt")))
+    return false;
+  const auto license = std::find(christmas.begin(), christmas.end(), foldedId) != christmas.end()
+      ? L"CHRISTMAS-LICENSE.txt" : L"BUNDLE-LICENSE.txt";
+  try {
+    return std::none_of(records->begin(), records->end(), [&](const json &record) {
+      return matchesRelease(pack.directory, root / license, record);
+    });
+  } catch (const std::exception &) {
+    return true;
+  }
+}
+
+// Keep this order in sync with wallpaper_library.rs and wallpaper_sources.json.
+// Equal priorities keep the first directory. A replacement keeps the original ID.
+enum class SourcePriority { Copy, Bundled, FlatImport, Managed };
+
+enum class RootForm { Unresolved, Canonical };
+static fs::path strictPackPath(const fs::path &root, const fs::path &relative,
+                               RootForm form = RootForm::Unresolved) {
   if (relative.empty() || relative.has_root_path())
     throw std::runtime_error("Native wallpaper path must be relative");
-  auto path = fs::absolute(root).lexically_normal();
+  // readNativePack has just resolved the resource root for this one manifest.
+  // Keep the original resolution for device paths with special prefix rules.
+  const bool resolvedRoot = form == RootForm::Canonical &&
+                            root.native().rfind(LR"(\\?\)", 0) != 0 &&
+                            root.native().rfind(LR"(\\.\)", 0) != 0;
+  auto path = resolvedRoot ? root : fs::absolute(root).lexically_normal();
   // canonical() may remove the verbatim prefix from the short parent.
   // Restore it before checking each component of a long nested entry.
   const bool longEntry = (path / relative).native().size() >= 248;
@@ -109,7 +163,8 @@ static fs::path strictPackPath(const fs::path &root, const fs::path &relative) {
       throw std::runtime_error("Native wallpaper paths must exist and cannot be reparse points");
   };
   checkAttributes(path);
-  const auto base = consistent(fs::canonical(path));
+  // Still check every component and canonicalize every child against that root.
+  const auto base = resolvedRoot ? path : consistent(fs::canonical(path));
   for (const auto &part : relative) {
     const auto &name = part.native();
     if (name.empty() || name.back() == L'.' || name.back() == L' ' ||
@@ -134,9 +189,9 @@ static fs::path nativeAsset(const Pack &pack, const std::string &asset, bool pub
     fs::path relative;
     for (++part; part != path.end(); ++part)
       relative /= *part;
-    return strictPackPath(pack.resourceDirectory, relative);
+    return strictPackPath(pack.resourceDirectory, relative, RootForm::Canonical);
   }
-  return strictPackPath(pack.resourceDirectory, path);
+  return strictPackPath(pack.resourceDirectory, path, RootForm::Canonical);
 }
 
 static void readNativePack(Pack &pack, const json &manifest, bool recovering) {
@@ -173,16 +228,14 @@ static void readNativePack(Pack &pack, const json &manifest, bool recovering) {
   }
   if (const auto opacity = manifest.find("desktopOpacityControl"); opacity != manifest.end()) {
     const auto id = opacity->get<std::string>();
-    if (pack.settings.empty() || id.empty() || id.size() > 64 ||
-        !std::all_of(id.begin(), id.end(), [](unsigned char c) {
-          return (c < 128 && std::isalnum(c)) || c == '_' || c == '-';
-        }))
+    if (pack.settings.empty() || !validAsciiIdentifier(id,64))
       throw std::runtime_error("Invalid desktop opacity control");
     const auto schema = readManifest(pack.settings);
     unsigned matches = 0;
     for (const auto &group : schema.at("groups")) {
       for (const auto &control : group.at("controls")) {
-        if (control.at("id") != id)
+        const auto &controlId = control.at("id");
+        if (!controlId.is_string() || controlId.get_ref<const std::string &>() != id)
           continue;
         const int opaque = pack.usesD3D12 ? 100 : 1;
         if (control.at("type") != "slider" || control.at("min") != 0 ||
@@ -249,7 +302,11 @@ std::vector<Pack> packs(const fs::path &root, const ImportedRevision *recovery) 
   const bool separateBundled = !recovery && !fs::equivalent(libraries.front(), bundled, comparisonError);
   const std::array folders = {libraries[0], libraries[1], bundled};
   std::vector<Pack> result;
-  std::unordered_map<std::string, std::size_t> ids;
+  struct Selection {
+    std::size_t index;
+    SourcePriority priority;
+  };
+  std::unordered_map<std::string, Selection> ids;
   for (std::size_t i = 0; i < (separateBundled ? folders.size() : libraries.size()); ++i) {
     const bool bundledOnly = i == libraries.size();
     // Migration removes the original manifest after copying the library.
@@ -314,8 +371,11 @@ std::vector<Pack> packs(const fs::path &root, const ImportedRevision *recovery) 
           p.id = recovery->id;
           p.importedRevision = recovery->revision;
         }
+        const bool stock = (bundledOnly || (i == 0 && !separateBundled)) &&
+                           !m.contains("_action75Revision") && samePackId(folderId, p.id) &&
+                           bundledWallpaperId(folderId);
         if ((!p.importedRevision.empty() && !validImportedRevision(p.importedRevision)) ||
-            (bundledOnly && (!p.importedRevision.empty() || !samePackId(folderId, p.id))))
+            (bundledOnly && !stock))
           continue;
         if (p.kind == "field") {
           p.fieldTheme = m.at("fieldTheme").get<unsigned>();
@@ -420,7 +480,9 @@ std::vector<Pack> packs(const fs::path &root, const ImportedRevision *recovery) 
         auto foldedId = p.id;
         std::transform(foldedId.begin(), foldedId.end(), foldedId.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        const auto [existing, inserted] = ids.emplace(std::move(foldedId), result.size());
+        auto priority = !p.importedRevision.empty() ? SourcePriority::Managed :
+                        stock ? SourcePriority::Bundled : SourcePriority::Copy;
+        const auto [existing, inserted] = ids.emplace(std::move(foldedId), Selection{result.size(), priority});
         if (inserted) {
           try {
             result.push_back(std::move(p));
@@ -428,13 +490,23 @@ std::vector<Pack> packs(const fs::path &root, const ImportedRevision *recovery) 
             ids.erase(existing);
             throw;
           }
-        } else if (bundledOnly && result[existing->second].importedRevision.empty() &&
-                   !legacyFlatImport(root, result[existing->second])) {
-          // Upgrades replace the view of legacy bundled copies, while a managed
-          // author pack with the same ID keeps its published version.
-          auto &replaced = result[existing->second];
+        } else {
+          auto &replaced = result[existing->second.index];
+          auto &best = existing->second.priority;
+          if (best == SourcePriority::Managed)
+            continue;
+          if (priority != SourcePriority::Managed) {
+            if (best == SourcePriority::Copy && legacyFlatImport(root, replaced, existing->first))
+              best = SourcePriority::FlatImport;
+            if (best != SourcePriority::FlatImport && priority == SourcePriority::Copy &&
+                legacyFlatImport(root, p, existing->first))
+              priority = SourcePriority::FlatImport;
+          }
+          if (priority <= best)
+            continue;
           p.id = replaced.id;
           replaced = std::move(p);
+          best = priority;
         }
         if (recovery && !result.empty())
           return result;

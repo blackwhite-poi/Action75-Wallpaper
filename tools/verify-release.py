@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -16,17 +17,46 @@ import winreg
 
 from release_qa_binaries import verify_input_status
 from release_payload import (
-    ROOT, DEFAULT_COMPILER, GAME_INPUT, MANAGER, PLAYER, WORKER,
+    ROOT, DEFAULT_COMPILER, GAME_INPUT, DATA_WORKER, MANAGER, PLAYER, WORKER,
     build_installer, digest, inventory, release_asset, release_files,
 )
 from release_qa_gui import (KERNEL, api, checked, import_wallpaper, installer_on_desktop,
-                            manager_session, screenshot, use_ordinary_privileges, wait_for, wait_for_process)
+                            manager_session, screenshot, use_ordinary_privileges, verify_setup_agreement,
+                            wait_for, wait_for_process)
+
+
+sys.path.insert(0, str(ROOT / "native/windows-player/tests"))
+from execution_choices import choose_fixture_mode, offline_policy_call
+
+
+def choose_release_mode(call, pack, report=None, *, external=False):
+    policy = choose_fixture_mode(call, pack, expect_external=external)
+    if report is not None:
+        report.setdefault("executionPolicies", {})[pack] = policy
+    return policy
+
+
+def require_bundled_mode(call, pack, report=None):
+    expected = {"builtinReusable": "builtin", "officialOrdinary": "official"}
+    records = json.loads((ROOT / "tools/official-wallpaper-trust.json").read_bytes())["records"]
+    routes = {expected[record["route"]] for record in records if record["id"] == pack}
+    assert len(routes) == 1, (pack, routes)
+    policy = call("getPackExecutionPolicy", packId=pack)
+    # A registry or exact-tree failure may not be concealed by approving
+    # all shipped test fixtures as external. Shipped packs are ordinary.
+    assert policy["capability"] == next(iter(routes)) and policy["decision"] == "ordinary", policy
+    if report is not None:
+        report.setdefault("executionPolicies", {})[pack] = policy
+    return policy["capability"]
 
 
 UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 PRODUCTION_ID = "{81CCDD80-9A70-4694-94EB-AC6D96651B70}"
 SILENT = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS"]
+# Only for setup in the private QA installation. Never pass consent to
+# uninstallers or to a real user's in-app update.
+QA_INSTALL = [*SILENT, "/ACCEPTEULA=1"]
 FLAGS = subprocess.CREATE_NO_WINDOW
 LEGACY_ABI1_PACK = ROOT / "tools/fixtures/key-game-abi1/pack"
 
@@ -141,7 +171,9 @@ def verify_performance(call, process, renderers, report):
         return memory.working / 1048576
 
     for pack, renderer in renderers.items():
+        route = require_bundled_mode(call, pack, report)
         selected = call("selectPack", id=pack)
+        assert selected["nativeExecutionMode"] == route, selected
         assert selected["packId"] == pack and selected["renderer"] == renderer, selected
         assert selected["nativeWorkerPid"] > 0, selected
         call("perfReset")
@@ -193,6 +225,10 @@ def verify_resize_recovery(call, library):
         manifest["id"] = pack.name
         (pack / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
         call("listPacks")
+        denied = call("selectPack", ok=False, id=pack.name)
+        assert "decision" in denied["error"].lower() or "choice" in denied["error"].lower(), denied
+        assert call("status")["nativeWorkerPid"] == prior["nativeWorkerPid"]
+        choose_release_mode(call, pack.name, external=True)
         first = call("selectPack", id=pack.name)
         assert first["renderer"] == "D3D11/NativePlugin", first
         resized = call("testResize", width=960, height=360)
@@ -213,8 +249,8 @@ def settled_playback(call):
 def verify_runtime(run, app, preferences, report, options):
     pipe = "Action75ReleaseQA-" + uuid.uuid4().hex
     (app / "data/player-pipe.txt").write_text(pipe, encoding="ascii")
-    state = run / "state"
-    state.mkdir()
+    state = app / "data"
+    state.mkdir(exist_ok=True)
     (state / "native-player.json").write_text(json.dumps({
         "version": 1, "fps": 120, "packId": "paintball-native", "visible": True,
         "paused": False, "monitorDevice": "__OFFSCREEN_QA__",
@@ -237,7 +273,11 @@ def verify_runtime(run, app, preferences, report, options):
             for rate in (30, 120):
                 call("setSettings", ok=False, settings={"fps": rate})
             report["checks"].append("Legacy 120 setting normalizes to 60; 30 and 120 are rejected")
+            route = require_bundled_mode(call, "paintball-native", report)
+            assert status["nativeExecutionMode"] == route, status
+            status = call("selectPack", id="paintball-native")
             initial = status["packId"]
+            assert initial == "paintball-native" and status["nativeWorkerPid"], status
             call("selectPack", ok=False, id="not-a-wallpaper")
             assert call("status")["packId"] == initial
             report["checks"].append("Failed wallpaper selection preserves the current wallpaper")
@@ -253,7 +293,9 @@ def verify_runtime(run, app, preferences, report, options):
             report["checks"].append("Preview leaves the profile on disk unchanged; commit persists it")
             if options.skip_performance:
                 for pack, renderer in renderers.items():
+                    route = require_bundled_mode(call, pack, report)
                     selected = call("selectPack", id=pack)
+                    assert selected["nativeExecutionMode"] == route, selected
                     assert selected["packId"] == pack and selected["renderer"] == renderer, selected
                     assert selected["nativeWorkerPid"] > 0, selected
                 report["checks"].append(f"All {len(ids)} bundled wallpapers load")
@@ -279,11 +321,13 @@ def verify_runtime(run, app, preferences, report, options):
             installed_packs.rename(target)
             preferences["wallpaperDir"] = str(target)
             (app / "data/app-settings.json").write_text(json.dumps(preferences), encoding="utf-8")
+            choose_release_mode(call, "paintball-native", external=True)
             call("reloadDirectories")
             packs = call("listPacks")
             assert {pack["id"] for pack in packs} == set(ids)
             assert all(Path(pack["path"]).is_relative_to(target) for pack in packs)
             assert call("status")["packId"] == "paintball-native"
+            choose_release_mode(call, "black-hole", external=True)
             call("selectPack", id="black-hole")
             assert call("status")["nativeWorkerPid"] > 0
             call("selectPack", id="paintball-native")
@@ -312,7 +356,10 @@ def verify_runtime(run, app, preferences, report, options):
             entries = call("listPacks")
             assert "author-glow" in {pack["id"] for pack in entries}
             assert call("status")["packId"] == "paintball-native"
-            assert call("selectPack", id="author-glow")["packId"] == "author-glow"
+            policy = call("getPackExecutionPolicy", packId="author-glow")
+            assert policy["capability"] != "externalExecutable" and policy["decision"] == "ordinary", policy
+            selected = call("selectPack", id="author-glow")
+            assert selected["packId"] == "author-glow" and selected["dataExecutionMode"] == "ordinary" and selected["dataRendererPid"] > 0, selected
             frame = state / "test-frame.png"
 
             def capture():
@@ -328,9 +375,14 @@ def verify_runtime(run, app, preferences, report, options):
             legacy = "night-platform-runner"
             legacy_manifest = target / legacy / "manifest.json"
             import_wallpaper(app / MANAGER, app, LEGACY_ABI1_PACK, legacy_manifest,
-                             run / "legacy-abi1-import.png", click=options.import_click)
+                             run / "legacy-abi1-import.png", click=options.import_click,
+                             execution_mode="sandbox", consent_click=options.execution_click)
             call("listPacks")
+            policy = call("getPackExecutionPolicy", packId=legacy)
+            assert policy["capability"] == "externalExecutable" and policy["decision"] == "sandbox", policy
+            report["importExecutionPolicy"] = policy
             selected = call("selectPack", id=legacy)
+            assert selected["nativeExecutionMode"] == "sandbox", selected
             assert selected["renderer"] == "D3D11/NativePlugin" and selected["nativeWorkerPid"], selected
             call("setPackSettings", id=legacy, values={"amber_lights": True})
             assert call("getPackSettings", id=legacy)["values"]["amber_lights"] is True
@@ -357,6 +409,15 @@ def verify_runtime(run, app, preferences, report, options):
                     process.wait(timeout=5)
 
 
+def verify_eula_rejection(installer, app, log, *, invalid=False):
+    # A nonzero exit on its own could hide an unrelated setup failure.
+    args = ["/SILENT", *SILENT[1:], "/ACCEPTEULA=0"] if invalid else SILENT
+    denied = subprocess.run([installer, *args, "/SP-", f"/DIR={app}", f"/LOG={log}"],
+                            timeout=60, creationflags=FLAGS)
+    assert denied.returncode != 0, "Silent setup proceeded without explicit license acceptance"
+    assert b"Action75 EULA acceptance required" in log.read_bytes().replace(b"\0", b""), log
+
+
 def verify_install(run, installer, qa_id, report, options):
     app = run / "installed"
     test_id = "Action75WallpaperQA-" + qa_id
@@ -369,15 +430,24 @@ def verify_install(run, installer, qa_id, report, options):
     calibration = data / "fm-calibration.json"
     saved = None
     calibration_hash = None
-    args = [str(installer), *SILENT, f"/DIR={app}", "/TASKS=desktopicon"]
+    args = [str(installer), *QA_INSTALL, f"/DIR={app}", "/TASKS=desktopicon"]
     assert registration(test_id) is None and not any(link.exists() for link in test_links)
     try:
+        report["interactiveLicense"] = [
+            verify_setup_agreement(installer, ROOT / "EULA.txt", qa_id, language)
+            for language in ("english", "chinesesimp")
+        ]
+        assert registration(test_id) is None and not any(link.exists() for link in test_links)
+        verify_eula_rejection(installer, app, run / "missing-eula.log")
+        assert not app.exists() and registration(test_id) is None
+        assert not any(link.exists() for link in test_links)
+        report["checks"].append("Very silent setup without EULA acceptance leaves no installation")
         subprocess.run([*args, f"/LOG={run / 'install.log'}"], check=True, timeout=90, creationflags=FLAGS)
         installed = registration(test_id)
         assert installed and Path(installed["InstallLocation"][0]) == app
         assert all(link.is_file() for link in test_links)
         assert production_snapshot() == before, "QA install affected the production registration or shortcuts"
-        assert all((app / binary).is_file() for binary in (MANAGER, PLAYER, WORKER, GAME_INPUT))
+        assert all((app / binary).is_file() for binary in (MANAGER, PLAYER, WORKER, GAME_INPUT, DATA_WORKER))
         assert not (app / GAME_INPUT.with_name("Action75GameInputSetup.exe")).exists()
         report["installedRoot"] = str(app)
         report["packs"] = verify_inventory(app, options.wallpapers)
@@ -394,6 +464,10 @@ def verify_install(run, installer, qa_id, report, options):
         saved = settings.read_bytes()
         assert digest(calibration) == calibration_hash
 
+        verify_eula_rejection(installer, app, run / "declined-eula.log", invalid=True)
+        assert registration(test_id) == installed and settings.read_bytes() == saved
+        assert digest(calibration) == calibration_hash
+        report["checks"].append("Silent reinstall with declined EULA preserves registration and user data")
         subprocess.run([*args, f"/LOG={run / 'reinstall.log'}"], check=True, timeout=90, creationflags=FLAGS)
         assert settings.read_bytes() == saved and digest(calibration) == calibration_hash
         assert production_snapshot() == before, "QA reinstall affected the production installation"
@@ -434,7 +508,7 @@ def verify_install(run, installer, qa_id, report, options):
 
 
 @contextmanager
-def headless_playback(run, app, pack_id, paused=False, *, expect_game_input=True):
+def headless_playback(run, app, pack_id, paused=False, *, expect_game_input=True, expect_execution_policy=True):
     data = app / "data"
     data.mkdir(exist_ok=True)
     pipe = "Action75ReleaseQA-" + uuid.uuid4().hex
@@ -444,6 +518,14 @@ def headless_playback(run, app, pack_id, paused=False, *, expect_game_input=True
         "version": 1, "fps": 60, "packId": pack_id, "paused": paused,
         "visible": True, "monitorDevice": "__OFFSCREEN_QA__",
     }), encoding="utf-8")
+    if expect_execution_policy:
+        policy_call = offline_policy_call(app / PLAYER, app, state)
+        manifest = json.loads((app / "wallpapers-native" / pack_id / "manifest.json").read_bytes())
+        if "_action75Revision" in manifest:
+            choose_release_mode(policy_call, pack_id, external=True)
+            route = "sandbox"
+        else:
+            route = require_bundled_mode(policy_call, pack_id)
     with (state / "player.log").open("wb") as log:
         process = subprocess.Popen([app / PLAYER, "--root", app, "--state-dir", state,
                                     "--pipe", pipe, "--headless-test"],
@@ -455,6 +537,8 @@ def headless_playback(run, app, pack_id, paused=False, *, expect_game_input=True
             verify_input_status(status, expect_game_input)
             assert status["packId"] == pack_id and status["paused"] == paused, status
             assert status["nativeWorkerPid"] > 0, status
+            if expect_execution_policy:
+                assert status["nativeExecutionMode"] == route, status
             yield process, status
         finally:
             if process.poll() is None:
@@ -530,11 +614,14 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
     manifest["_action75Revision"] = revision
     (pack / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-    kept = [pack]
+    edited = pack.parent / "glass-shatter"
+    shutil.copytree(wallpapers / edited.name, edited)
+    (edited / "author.txt").write_text("Preserve the whole folder", encoding="utf-8")
+    kept = [pack, edited]
     full = (wallpapers / "cw-snow").is_dir()
     if full:
         flat = pack.parent / "cw-snow"
-        shutil.copytree(wallpapers / "cw-snow", flat, ignore=shutil.ignore_patterns("LICENSE.txt"))
+        shutil.copytree(wallpapers / "cw-snow", flat)
         local = json.loads((flat / "manifest.json").read_bytes())
         local["name"] = "QA legacy flat author pack"
         (flat / "manifest.json").write_text(json.dumps(local), encoding="utf-8")
@@ -551,7 +638,7 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
     uninstaller = app / "unins000.exe"
     assert registration(test_id) is None and get_qa_startup(qa_id) is None
     try:
-        subprocess.run([installer, *SILENT, f"/DIR={app}", f"/LOG={run / 'collision-install.log'}"],
+        subprocess.run([installer, *QA_INSTALL, f"/DIR={app}", f"/LOG={run / 'collision-install.log'}"],
                        check=True, timeout=90, creationflags=FLAGS)
         assert contents() == expected
         notice = (app / "data/preserved-wallpapers.txt").read_text(encoding="ascii")
@@ -572,7 +659,12 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
             wrapper["_action75Revision"] = revision
             (water / "manifest.json").write_text(json.dumps(wrapper), encoding="utf-8")
             late_flat = pack.parent / "kg-eclipse"
-            (late_flat / "LICENSE.txt").unlink()
+            # Keep the official manifest and license. A one-byte resource edit
+            # after setup must protect every file owned by old uninstall logs.
+            preview = late_flat / "preview.png"
+            data = bytearray(preview.read_bytes())
+            data[-1] ^= 1
+            preview.write_bytes(data)
             (app / "data/preserved-wallpapers.txt").unlink()
             kept.extend([water, late_flat])
             expected = contents()
@@ -608,6 +700,7 @@ def verify_collision(run, installer, qa_id, report, wallpapers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--compiler", type=Path, default=DEFAULT_COMPILER)
+    parser.add_argument("--beta", action="store_true", help="Exercise the Beta installer with an isolated QA identity.")
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--wallpapers", type=Path, default=ROOT / "wallpapers-native")
     parser.add_argument("--output-dir", type=Path, default=ROOT / "artifacts")
@@ -617,6 +710,8 @@ def main():
     parser.add_argument("--skip-performance", action="store_true", help="Load every wallpaper without the 60 FPS stress test.")
     parser.add_argument("--import-click", type=float, nargs=2, metavar=("X", "Y"),
                         help="Override the import button click in logical pixels.")
+    parser.add_argument("--execution-click", type=float, nargs=2, metavar=("X", "Y"),
+                        help="Observed Sandbox button position in modal logical pixels.")
     options = parser.parse_args()
     options.output_dir.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="release-qa-", dir=options.output_dir.resolve()))
@@ -624,7 +719,7 @@ def main():
     report = {"qaId": qa_id, "checks": [], "performance": []}
     try:
         installer = build_installer(options.compiler, options.receipt, run, qa_id=qa_id,
-                                    wallpapers=options.wallpapers)
+                                    wallpapers=options.wallpapers, beta=options.beta)
         report["installer"] = str(installer)
         verify_install(run, installer, qa_id, report, options)
         verify_collision(run, installer, qa_id, report, options.wallpapers)

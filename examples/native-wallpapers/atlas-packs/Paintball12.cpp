@@ -12,6 +12,7 @@
 #include <EffekseerRendererLLGI/EffekseerRendererLLGI.Renderer.h>
 #include <EffekseerRendererLLGI/GraphicsDevice.h>
 #include <DX12/LLGI.GraphicsDX12.h>
+#include <DX12/LLGI.TextureDX12.h>
 
 #include <algorithm>
 #include <cmath>
@@ -176,6 +177,20 @@ public:
         !complete(resource->GetModelCount(), &Effekseer::Effect::GetModel) ||
         !complete(resource->GetCurveCount(), &Effekseer::Effect::GetCurve))
       throw std::runtime_error("An authored Paintball resource failed to load");
+    // These authored images are sampled for the entire effect lifetime.
+    // The pinned DX12 loader waits for upload completion before returning.
+    // Free only their staging copies, preserving the texture, mip chain and view.
+    const auto freezeImages = [&](int count, auto get) {
+      for (int i = 0; i < count; ++i) {
+        const auto image = (resource->*get)(i);
+        auto backend = image->GetBackend().DownCast<EffekseerRendererLLGI::Backend::Texture>();
+        if (backend && backend->GetTexture())
+          static_cast<LLGI::TextureDX12*>(backend->GetTexture().get())->ReleaseImmutableUpload();
+      }
+    };
+    freezeImages(resource->GetColorImageCount(), &Effekseer::Effect::GetColorImage);
+    freezeImages(resource->GetNormalImageCount(), &Effekseer::Effect::GetNormalImage);
+    freezeImages(resource->GetDistortionImageCount(), &Effekseer::Effect::GetDistortionImage);
     if (runtimeControls)
       bindMaterials(effect, path.parent_path());
     effects_.push_back(std::move(effect));
@@ -556,7 +571,8 @@ public:
     const bool visibleCanvas = !appearance.solidBackground && appearance.backgroundBrightness > 0 &&
                                appearance.backgroundColor != Rgb{0, 0, 0};
     const bool sampled = engine_.samplesBackground();
-    if (((visibleCanvas && appearance.backgroundOpacity > 0) || sampled) && !canvas_) {
+    const bool needCanvas = (visibleCanvas && appearance.backgroundOpacity > 0) || sampled;
+    if (needCanvas && !canvas_) {
       canvas_ = canvasImage_.empty() ? bakeCanvas(device_, engine_.directQueue(), canvasEffect_)
                                     : images_.loadDds(canvasImage_);
       images_.finish();
@@ -564,7 +580,7 @@ public:
       if (sampled)
         engine_.setBackground(canvas_.Get(), canvasImage_.empty() ? D3D12_RESOURCE_STATE_GENERIC_READ
                                                                  : images_.sampleState());
-    } else if (!visibleCanvas && !sampled && canvas_) {
+    } else if (!needCanvas && canvas_) {
       backdrop.setCanvas(device_, {});
       canvas_.Reset();
     }

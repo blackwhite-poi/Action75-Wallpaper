@@ -1,6 +1,32 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
+
+/// A live revision describes the worker. An outstanding display submission
+/// cannot attest to it, even when the last confirmed wallpaper had the same ID.
+pub fn presentation_unknown(status: &Value) -> bool {
+    status["presentation"] == "unknown"
+}
+
+/// A catalog scan may finish across a switch. Never acknowledge a different
+/// published revision just because the wallpaper id still matches.
+pub fn confirm_import(packs: &mut [Value], playback: &Value) -> bool {
+    if presentation_unknown(playback) {
+        return false;
+    }
+    let Some(active) = playback["importedRevision"].as_str().filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    let Some(pack) = packs.iter_mut().find(|p| p["id"] == playback["packId"]) else {
+        return false;
+    };
+    if pack["importUpdatePending"] != true || pack["importedRevision"] != active {
+        return false;
+    }
+    pack["importUpdatePending"] = Value::Bool(false);
+    true
+}
+
 pub fn defaults(schema: &Value) -> Map<String, Value> {
     schema["groups"]
         .as_array()
@@ -27,6 +53,19 @@ struct PendingWrite {
     edited_after_send: BTreeSet<String>,
 }
 
+/// Identifies a preview payload; a canonical refresh is not a user gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreviewStamp {
+    selection: u64,
+    edit: u64,
+    canonical_generation: u64,
+}
+impl PreviewStamp {
+    pub fn same_user_edit(self, other: Self) -> bool {
+        self.selection == other.selection && self.edit == other.edit
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Draft {
     pub selected: String,
@@ -34,12 +73,38 @@ pub struct Draft {
     pub bundle: Option<Bundle>,
     pub values: Map<String, Value>,
     pub edit: u64,
+    // Canonical values can change at ACK/refresh without a new user edit.
+    canonical_generation: u64,
     in_flight: Option<PendingWrite>,
     // After losing an ACK, even a value equal to our old baseline can be an
     // edit. Keep its key until the player actually confirms a new baseline.
     unconfirmed: BTreeSet<String>,
+    // A persisted failure has no canonical bundle. Only edits made after
+    // sending it can still need a write, even if playback failed.
+    saved_without_bundle: bool,
 }
 impl Draft {
+    /// Delivery identity for the visible draft, separate from write ACK tokens.
+    pub fn preview_stamp(&self) -> PreviewStamp {
+        PreviewStamp {
+            selection: self.selection,
+            edit: self.edit,
+            canonical_generation: self.canonical_generation,
+        }
+    }
+    fn replace_values(&mut self, values: Map<String, Value>) {
+        if self.values != values {
+            self.canonical_generation = self.canonical_generation.wrapping_add(1);
+            self.values = values;
+        }
+    }
+
+    pub fn invalidate_clean_profile(&mut self) {
+        if !self.dirty() && !self.writing() {
+            self.bundle = None;
+            self.values.clear();
+        }
+    }
     pub fn select(&mut self, id: String) -> u64 {
         self.selection = self.selection.wrapping_add(1);
         if self.selected != id {
@@ -47,6 +112,7 @@ impl Draft {
             self.bundle = None;
             self.values.clear();
             self.unconfirmed.clear();
+            self.saved_without_bundle = false;
         }
         self.in_flight = None;
         self.edit = 0;
@@ -56,8 +122,9 @@ impl Draft {
         if id != self.selected || selection != self.selection || bundle.pack_id != id {
             return false;
         }
-        self.values = bundle.values.clone();
+        self.replace_values(bundle.values.clone());
         self.unconfirmed.clear();
+        self.saved_without_bundle = false;
         self.bundle = Some(bundle);
         true
     }
@@ -72,14 +139,19 @@ impl Draft {
         {
             return false;
         }
-        if !self.load(id, selection, bundle) {
+        if id != self.selected || selection != self.selection || bundle.pack_id != id {
             return false;
         }
+        let mut values = bundle.values.clone();
         for (key, value) in patch {
-            if let Some(current) = self.values.get_mut(&key) {
+            if let Some(current) = values.get_mut(&key) {
                 *current = value;
             }
         }
+        self.replace_values(values);
+        self.unconfirmed.clear();
+        self.saved_without_bundle = false;
+        self.bundle = Some(bundle);
         true
     }
     /// Compare the latest local draft (including edits made during the write)
@@ -142,14 +214,17 @@ impl Draft {
     }
     pub fn discard(&mut self) {
         self.unconfirmed.clear();
+        self.saved_without_bundle = false;
         if let Some(bundle) = &self.bundle {
-            self.values.clone_from(&bundle.values);
+            self.replace_values(bundle.values.clone());
         }
     }
     pub fn changed(&mut self, fields: impl IntoIterator<Item = String>) {
         self.edit = self.edit.wrapping_add(1);
         if let Some(write) = &mut self.in_flight {
             write.edited_after_send.extend(fields);
+        } else if self.saved_without_bundle {
+            self.unconfirmed.extend(fields);
         }
     }
     pub fn begin_write(&mut self) -> u64 {
@@ -163,7 +238,7 @@ impl Draft {
         self.in_flight.is_some()
     }
     pub fn needs_readback(&self) -> bool {
-        !self.unconfirmed.is_empty()
+        self.saved_without_bundle || !self.unconfirmed.is_empty()
     }
     pub fn dirty(&self) -> bool {
         self.needs_readback() || self.bundle.as_ref().is_some_and(|bundle| self.values != bundle.values)
@@ -174,7 +249,8 @@ impl Draft {
         };
         self.values
             .iter()
-            .filter(|(k, v)| self.unconfirmed.contains(*k) || bundle.values.get(*k) != Some(*v))
+            .filter(|(k, v)| self.unconfirmed.contains(*k)
+                || (!self.saved_without_bundle && bundle.values.get(*k) != Some(*v)))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
@@ -212,17 +288,26 @@ impl Draft {
         };
         let mut values = bundle.values.clone();
         for key in write.edited_after_send {
-            if let (Some(confirmed), Some(local)) = (values.get_mut(&key), self.values.remove(&key))
+            if let (Some(confirmed), Some(local)) =
+                (values.get_mut(&key), self.values.get(&key).cloned())
             {
                 *confirmed = local;
             }
         }
-        self.values = values;
+        self.replace_values(values);
         self.bundle = Some(bundle);
         true
     }
     pub fn fail(&mut self, id: &str, selection: u64, edit: u64) -> bool {
         self.take_write(id, selection, edit).is_some()
+    }
+    pub fn saved_without_bundle(&mut self, id: &str, selection: u64, edit: u64) -> bool {
+        let Some(write) = self.take_write(id, selection, edit) else {
+            return false;
+        };
+        self.saved_without_bundle = true;
+        self.unconfirmed = write.edited_after_send;
+        true
     }
     pub fn lose_ack(&mut self, id: &str, selection: u64, edit: u64) -> bool {
         let Some(write) = self.take_write(id, selection, edit) else {
@@ -265,6 +350,69 @@ mod tests {
     fn bundle(id: &str, value: i32) -> Bundle {
         serde_json::from_value(json!({"packId":id,"schema":{"version":1,"groups":[]},"values":{"arbitrary":value},"revision":value})).unwrap()
     }
+    #[test]
+    fn unknown_submission_does_not_acknowledge_even_the_same_import_revision() {
+        let mut packs = [json!({"id":"a","importedRevision":"new","importUpdatePending":true})];
+        let mut status = json!({"packId":"a","importedRevision":"new","presentation":"unknown",
+            "settling":true,"outputReady":false,"presentAttempt":3,"lastConfirmedPackId":"a"});
+        assert!(!confirm_import(&mut packs, &status));
+        assert_eq!(packs[0]["importUpdatePending"], true);
+        status = json!({"packId":"a","importedRevision":"new","presentation":"submitted"});
+        assert!(confirm_import(&mut packs, &status));
+        assert_eq!(packs[0]["importUpdatePending"], false);
+    }
+
+    #[test]
+    fn only_the_published_revision_can_clear_an_import_update() {
+        for (target, active, confirmed) in [(None, "r2", false), (Some("r3"), "r2", false), (Some("r3"), "r3", true)] {
+            let mut packs = [json!({"id":"a","importUpdatePending":true})];
+            if let Some(target) = target {
+                packs[0]["importedRevision"] = json!(target);
+            }
+            let playback = json!({"packId":"a","importedRevision":active});
+            assert_eq!(confirm_import(&mut packs, &playback), confirmed, "{target:?} vs {active}");
+            assert_eq!(packs[0]["importUpdatePending"], !confirmed);
+        }
+    }
+
+    #[test]
+    fn a_saved_write_adopts_normalized_values_and_keeps_only_subsequent_edits() {
+        let mut draft = Draft::default();
+        let selection = draft.select("a".into());
+        let mut original = bundle("a", 20);
+        original.values.insert("other".into(), json!(10));
+        draft.load("a", selection, original);
+        draft.values.insert("arbitrary".into(), json!(120));
+        draft.changed(["arbitrary".into()]);
+        let edit = draft.begin_write();
+        draft.values.insert("other".into(), json!(30));
+        draft.changed(["other".into()]);
+        assert!(!draft.saved_without_bundle("b", selection, edit));
+        assert!(draft.saved_without_bundle("a", selection, edit));
+        assert!(draft.needs_readback() && draft.finish(true).values.is_empty());
+        let mut normalized = bundle("a", 100);
+        normalized.values.insert("other".into(), json!(10));
+        assert!(draft.reload("a", selection, normalized));
+        assert_eq!(draft.values["arbitrary"], 100);
+        assert_eq!(draft.patch(), Map::from_iter([("other".into(),json!(30))]));
+        assert!(!draft.needs_readback());
+    }
+
+    #[test]
+    fn late_catalog_and_failed_profile_read_preserve_revision_and_edits() {
+        let mut packs = [json!({"id":"a","importedRevision":"new","importUpdatePending":true})];
+        let playback = json!({"packId":"a","importedRevision":"new"});
+        assert!(confirm_import(&mut packs, &playback));
+        assert_eq!(packs[0]["importUpdatePending"], false);
+        let mut draft = Draft::default();
+        let selection = draft.select("a".into());
+        assert!(draft.load("a", selection, bundle("a", 20)));
+        draft.values.insert("arbitrary".into(), json!(70));
+        draft.invalidate_clean_profile();
+        assert!(draft.dirty());
+        assert_eq!(draft.values["arbitrary"], 70);
+    }
+
     #[test]
     fn rebase_requires_a_newer_compatible_profile_and_preserves_concurrent_edits() {
         let mut draft = Draft::default();
@@ -371,6 +519,40 @@ mod tests {
     }
 
     #[test]
+    fn accepted_normalized_settings_invalidate_preview_without_changing_write_token() {
+        let id = "glass-shatter";
+        let mut d = Draft::default();
+        let selection = d.select(id.into());
+        let mut initial = bundle(id, 1);
+        initial.values = Map::from_iter([
+            ("impactMin".into(), json!(0.60)),
+            ("impactMax".into(), json!(1.45)),
+            ("spread".into(), json!(1.00)),
+        ]);
+        assert!(d.load(id, selection, initial.clone()));
+        d.values.insert("impactMin".into(), json!(2.00));
+        d.changed(["impactMin".into()]);
+        let edit = d.begin_write();
+        let sent = d.preview_stamp();
+        let mut confirmed = initial;
+        confirmed.values.insert("impactMin".into(), json!(2.00));
+        confirmed.values.insert("impactMax".into(), json!(2.00));
+        confirmed.revision = json!(2);
+        assert!(!d.ack(id, selection, edit + 1, confirmed.clone()));
+        assert_eq!(d.preview_stamp(), sent);
+        assert!(d.ack(id, selection, edit, confirmed.clone()));
+        assert_eq!(d.edit, edit);
+        assert_eq!(d.values["impactMax"], json!(2.00));
+        let canonical = d.preview_stamp();
+        assert_ne!(canonical, sent, "the stage must receive the acknowledged canonical values");
+        assert!(canonical.same_user_edit(sent), "ACK must not wake a hidden card as a user edit");
+        let second = d.begin_write();
+        confirmed.revision = json!(3);
+        assert!(d.ack(id, selection, second, confirmed));
+        assert_eq!(d.preview_stamp(), canonical, "no duplicate delivery of unchanged values");
+    }
+
+    #[test]
     fn normalized_range_survives_editing_another_field_during_write() {
         let id = "glass-shatter";
         let mut d = Draft::default();
@@ -388,11 +570,15 @@ mod tests {
 
         d.values.insert("spread".into(), json!(1.20));
         d.changed(["spread".into()]);
+        let sent = d.preview_stamp();
+        let newer_edit = d.edit;
         let mut confirmed = initial;
         confirmed.values.insert("impactMin".into(), json!(2.00));
         confirmed.values.insert("impactMax".into(), json!(2.00));
         confirmed.revision = json!(2);
         assert!(d.ack(id, selection, edit, confirmed));
+        assert_eq!(d.edit, newer_edit);
+        assert_ne!(d.preview_stamp(), sent);
 
         assert_eq!(d.values["impactMax"], json!(2.00));
         assert_eq!(d.patch(), Map::from_iter([("spread".into(), json!(1.20))]));

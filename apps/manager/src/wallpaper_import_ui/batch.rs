@@ -131,7 +131,7 @@ impl Batch {
                 report.failed += 1;
                 Err(error)
             }
-            Ok(Outcome::Confirm(_)) => unreachable!("updates must be resolved before advancing"),
+            Ok(Outcome::Confirm(_) | Outcome::Policy(_, _)) => unreachable!("choices must be resolved before advancing"),
         };
         report
             .entries
@@ -190,7 +190,7 @@ impl Report {
         if !self.show_details {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("wallpaper-import-details")).show(ctx, |ui| {
+        let modal = action75_manager::popup_style::show(ctx, egui::Id::new("wallpaper-import-details"), |ui| {
             ui.set_width(460.);
             ui.heading("批量导入详情");
             ui.label(self.summary());
@@ -199,7 +199,7 @@ impl Report {
             }
             ui.add_space(8.);
             egui::ScrollArea::vertical()
-                .max_height(320.)
+                .max_height((ctx.content_rect().height() - 272.).clamp(96., 320.))
                 .show(ui, |ui| {
                     for (name, result) in &self.entries {
                         ui.separator();

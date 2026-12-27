@@ -104,7 +104,7 @@
 
 1. **先定义单次触发。** 确定力度会影响哪些可见量，例如碎裂半径、主裂纹长度、碎片初速度和散开幅度。触发时在有效区间取样一次，把该次力度留在对应实例里。测试可用固定种子重放。上下限相等时得到固定力度。
 2. **约定两个滑块如何联动。** 在 `settings.json` 顶层用 `orderedRange` 声明两个边界的控件 ID，两个滑块使用相同的取值范围。拖过另一端时同步移动对端，首次载入、恢复默认及批量提交倒序值时按从小到大归整。原生场景读取宿主提供的最终值，再按本场景的方式取样。[水波参数](../../wallpapers-native/stillwater/settings.json) · [玻璃参数](../../wallpapers-native/glass-shatter/settings.json) · [原生校验和参数应用](../../native/windows-player/src/PackSettings.cpp)
-3. **背景选择也要接到画面。** 用 `select` 的数值选项定义可保存的背景模式，在 `PackAppearance`、场景 `configure` 和着色器中依次接通。用 `visibleWhen` 显示只对特定背景有效的控件。固定击键位置、力度和时间，只改变背景做对比，再切回并重启核对保存。 [水波参数](../../wallpapers-native/stillwater/settings.json) · [水面背景实现](../../native/windows-player/materials/WaterSurface.hlsl)
+3. **背景选择也要接到画面。** 用 `select` 的数值选项定义可保存的背景模式，在 `PackAppearance`、场景 `configure` 和着色器中依次接通。用 `visibleWhen` 显示只对特定背景有效的控件。固定击键位置、力度和时间，只改变背景做对比，再切回并重启核对保存。 [水波参数](../../wallpapers-native/stillwater/settings.json) · [水面背景实现](../../examples/native-wallpapers/surface-scenes/materials/WaterSurface.hlsl)
 
 ## 维护宿主声明式路线时检查这些入口
 

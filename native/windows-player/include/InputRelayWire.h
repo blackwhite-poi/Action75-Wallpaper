@@ -6,7 +6,7 @@
 
 namespace action75::input_relay {
 
-inline constexpr wchar_t PipePrefix[] = LR"(\\.\pipe\Action75-Input-v1-)";
+inline constexpr wchar_t PipePrefix[] = LR"(\\.\pipe\Action75-Input-v2-)";
 inline constexpr char DeviceGroup[] = "VID_1CA6&PID_1A0B";
 inline constexpr wchar_t Executable[] = L"Action75GameInput.exe";
 
@@ -15,8 +15,10 @@ enum class Kind : std::uint8_t { Ready = 1, Down, Up, Reset };
 struct Packet {
     Kind kind{};
     std::uint8_t usage{};
+    std::uint16_t reserved{};
+    DWORD messageTime{}; // GetMessageTime / low-level hook time, not delivery time.
 };
-static_assert(sizeof(Packet) == 2);
+static_assert(sizeof(Packet) == 8);
 
 inline bool validPipe(std::wstring_view pipe) noexcept {
     constexpr std::wstring_view prefix = PipePrefix;

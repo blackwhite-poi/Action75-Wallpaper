@@ -34,6 +34,17 @@ InputRelay::~InputRelay() { stop(); }
 
 bool InputRelay::start() {
     if (pipe_) return true;
+    // A cancelled request closes its unique pipe immediately, but Windows
+    // can still be displaying that request's consent dialog. Keep its launch
+    // future until it settles; never issue another runas concurrently.
+    if (launch_.valid()) {
+        if (launch_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            error_ = "launch";
+            return false;
+        }
+        // Never adopt a stopped request's process handle or pipe.
+        launch_ = {};
+    }
     const auto helper = bundledHelper();
     std::error_code fileError;
     if (helper.empty() || !std::filesystem::is_regular_file(helper, fileError)) {
@@ -91,6 +102,10 @@ bool InputRelay::start() {
         launch_ = result.get_future();
         // UAC can wait for a person to respond. Closing the player closes the
         // pipe immediately, including when consent comes after shutdown.
+        if (launcher_) {
+            launcher_(args, std::move(result));
+            return true;
+        }
         std::thread([helper, args, result = std::move(result)]() mutable {
             const auto workingDirectory = helper.parent_path();
             const auto com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -124,8 +139,9 @@ void InputRelay::stop() {
     pipe_.reset();
     event_.reset();
     child_.reset();
-    launch_ = {};
-    active_ = false;
+    // The outstanding consent result is deliberately retained until it
+    // settles. With pipe_ closed, pump() cannot adopt this old helper.
+    if (active()) route_.reset(InputRoute::Source::Local, GetTickCount64());
     error_.clear();
 }
 
@@ -153,7 +169,7 @@ bool InputRelay::nextRead() {
 
 void InputRelay::pump(const Dispatch& dispatch) {
     if (!pipe_) return;
-    if (!active_ && GetTickCount64() >= deadline_) {
+    if (!active() && GetTickCount64() >= deadline_) {
         fail("timeout");
         return;
     }
@@ -175,7 +191,7 @@ void InputRelay::pump(const Dispatch& dispatch) {
         deadline_ = GetTickCount64() + 5000;
     }
     if (WaitForSingleObject(child_->value, 0) == WAIT_OBJECT_0) {
-        fail(active_ ? "disconnected" : "unavailable");
+        fail(active() ? "disconnected" : "unavailable");
         return;
     }
     if (step_ == Step::Connecting) {
@@ -199,21 +215,24 @@ void InputRelay::pump(const Dispatch& dispatch) {
         DWORD bytes{};
         if (!GetOverlappedResult(pipe_.value, &operation_, &bytes, FALSE)) {
             if (GetLastError() != ERROR_IO_INCOMPLETE)
-                fail(active_ ? "disconnected" : "unavailable");
+                fail(active() ? "disconnected" : "unavailable");
             return;
         }
         step_ = Step::Idle;
         const auto kind = packet_.kind;
         const auto usage = packet_.usage;
-        const bool valid = bytes == sizeof(packet_) &&
-            (!active_ ? kind == Kind::Ready && usage == 0 :
+        const bool valid = bytes == sizeof(packet_) && packet_.reserved == 0 &&
+            (!active() ? kind == Kind::Ready && usage == 0 :
              kind == Kind::Reset ? usage == 0 :
              (kind == Kind::Down || kind == Kind::Up) && (usage == 0 || (usage >= 4 && usage <= 0xe7)));
         if (!valid) {
             fail("protocol");
             return;
         }
-        active_ = true;
+        if (kind == Kind::Ready)
+            route_.reset(InputRoute::Source::Game, GetTickCount64());
+        else if (kind == Kind::Reset)
+            route_.resetCapture(GetTickCount64());
         dispatch(packet_);
         if (!nextRead()) {
             fail("disconnected");

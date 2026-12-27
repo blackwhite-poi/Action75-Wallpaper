@@ -55,10 +55,11 @@ int wmain(int argc, wchar_t **argv) {
   for (auto &shader : shaders) {
     Microsoft::WRL::ComPtr<ID3DBlob> diagnostic;
     const D3D_SHADER_MACRO atlas2D[]={{"SPRITE_ATLAS_2D","1"},{nullptr,nullptr}};
+    const D3D_SHADER_MACRO opaque[]={{"A75_OPAQUE_OUTPUT","1"},{nullptr,nullptr}};
     const auto result = atlas ? D3DCompile(SpriteBurstShader, sizeof(SpriteBurstShader)-1,
         "SpriteBurst", atlas2D, nullptr, shader.entry, shader.profile,
         D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shader.bytecode, &diagnostic)
-        : D3DCompileFromFile(argv[1], nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, shader.entry, shader.profile,
+        : D3DCompileFromFile(argv[1], glass ? opaque : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, shader.entry, shader.profile,
         D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
         &shader.bytecode, &diagnostic);
     if (diagnostic)

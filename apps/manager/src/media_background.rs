@@ -1,17 +1,8 @@
-use crate::{GalleryCategory, Manager};
+use crate::Manager;
 use eframe::egui;
 use action75_manager::background_binding::{self, read};
 use serde_json::Value;
 use std::path::Path;
-
-pub fn eligible(packs: &[Value], id: &str) -> bool {
-    !id.is_empty()
-        && packs.iter().any(|p| {
-            p["id"] == id
-                && p["supported"] != false
-                && (GalleryCategory::Image.matches(p) || GalleryCategory::Video.matches(p))
-        })
-}
 
 #[derive(Default)]
 pub struct Backgrounds {
@@ -172,9 +163,10 @@ mod tests {
             json!({"id":"bad","kind":"image","supported":false}),
             json!({"id":"x"}),
         ];
-        assert!(eligible(&packs, "v") && eligible(&packs, "p"));
+        let packs = crate::gallery_catalog::GalleryCatalog::from(packs);
+        assert!(packs.has_media("v") && packs.has_media("p"));
         for id in ["i", "bad", "x", "missing", ""] {
-            assert!(!eligible(&packs, id));
+            assert!(!packs.has_media(id));
         }
     }
 }

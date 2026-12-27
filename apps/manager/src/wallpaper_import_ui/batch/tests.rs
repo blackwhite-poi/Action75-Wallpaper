@@ -177,7 +177,7 @@ fn real_zip_trials_duplicates_and_update_choices() {
     let player = PathBuf::from(std::env::var_os("ACTION75_TEST_PLAYER").unwrap());
     let dist = root.join("dist/Action75Native");
     fs::create_dir_all(&dist).unwrap();
-    for file in ["Action75Native.exe", "Action75WallpaperWorker.exe"] {
+    for file in ["Action75Native.exe", "Action75WallpaperWorker.exe", "Action75DataWorker.exe"] {
         fs::copy(player.with_file_name(file), dist.join(file)).unwrap();
     }
     let bad = root.join("损坏.zip");

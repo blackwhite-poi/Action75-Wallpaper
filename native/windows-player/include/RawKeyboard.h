@@ -5,6 +5,8 @@
 #endif
 #include <Windows.h>
 #include "PlayerConfig.h"
+#include "RecentInputEdges.h"
+#include "ScanTranslation.h"
 #include <array>
 #include <cstddef>
 #include <functional>
@@ -22,6 +24,7 @@ struct KeyEvent {
     float x = 0;
     float y = 0;
     std::uint64_t timestamp = 0; // QueryPerformanceCounter ticks.
+    DWORD messageTime = 0; // Original input timestamp, shared by local and game input.
 };
 
 struct KeyboardDevice {
@@ -30,13 +33,6 @@ struct KeyboardDevice {
     bool selected = false;
 };
 
-struct ScanKey {
-    std::string code;
-    std::uint16_t usage = 0;
-};
-
-std::optional<ScanKey> translateScan(std::uint16_t scan, bool extended, bool e1,
-                                    std::uint16_t virtualKey);
 bool matchesDeviceGroup(const std::wstring& path, const std::string& group);
 bool connectedKeyboardGroup(const std::string& group, const std::vector<KeyboardDevice>& devices);
 
@@ -53,15 +49,27 @@ private:
 // Return true only when the union across selected device collections changes.
 class KeyboardState {
 public:
+    static constexpr std::uintptr_t ShortcutSource = 0; // Hardware collection handles are nonzero.
     bool transition(std::uintptr_t device, std::uint16_t usage, bool down);
     bool held(std::uint16_t usage) const;
+    bool sharedHold(std::uint16_t usage) const;
     bool heldWithout(std::uintptr_t device, std::uint16_t usage) const;
     bool releaseUsage(std::uint16_t usage);
     std::vector<std::uint16_t> removeDevice(std::uintptr_t device);
     std::vector<std::uint16_t> clear();
 private:
+    // A lone press lives here until release or a second (device, usage)
+    // arrives. While active, both maps are empty.
+    struct SinglePress {
+        std::uintptr_t device = 0;
+        std::uint16_t usage = 0;
+        bool active = false;
+    } single_;
     std::unordered_map<std::uintptr_t, std::unordered_set<std::uint16_t>> held_;
-    std::unordered_map<std::uint16_t, unsigned> counts_;
+    // The union can outlive either physical collection. Remember overlap
+    // until the last release, even if one device has already disconnected.
+    struct Hold { unsigned count = 0; bool shared = false; };
+    std::unordered_map<std::uint16_t, Hold> counts_;
 };
 
 // Construct, attach, process and setConfig on the window's message-loop thread.
@@ -95,9 +103,10 @@ public:
     std::size_t selectedDeviceCount() const noexcept { return selected_.size(); }
     bool registered() const noexcept { return window_ != nullptr; }
     bool shortcutHookActive() const noexcept { return shortcutHook_ != nullptr; }
+    bool sharedHold(std::uint16_t usage) const { return state_.sharedHold(usage); }
 private:
     void release(std::uint16_t usage);
-    void emit(const KeyMapping& key, bool down);
+    void emit(const KeyMapping& key, bool down, DWORD messageTime);
     void releaseAll(bool emitReleases = true);
     void routeKey(std::uintptr_t device, const KeyMapping& key, bool down, DWORD time);
     void updateShortcut();
@@ -112,15 +121,9 @@ private:
         bool down;
         DWORD time;
     };
-    struct RoutedEdge {
-        ShortcutKey edge{};
-        bool byHook = false;
-        bool pending = false;
-    };
     std::array<ShortcutStart, 6> shortcutStarts_;
     std::vector<ShortcutKey> pendingShortcut_;
-    std::array<RoutedEdge, 32> recentEdges_{};
-    std::size_t nextEdge_ = 0;
+    RecentInputEdges recentEdges_;
     std::unique_ptr<ShortcutHook> shortcutHook_;
     bool shortcutMatched_ = false;
     bool altTimer_ = false;

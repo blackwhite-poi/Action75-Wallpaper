@@ -59,6 +59,7 @@ struct DisplayGuard::Impl {
   struct Status {bool active=false;std::string mode="disabled",error;};
   mutable std::mutex mutex;
   Request request;
+  bool releaseRequested=false;
   Status status;
   std::thread worker;
   HANDLE wake=nullptr;
@@ -141,13 +142,18 @@ struct DisplayGuard::Impl {
     if(self) {
       switch(message) {
       case WM_DISPLAYCHANGE:
-        self->applyRequest();return 0;
+        self->deactivate("disconnected");
+        if(!self->releasePending) self->applyRequest();
+        return 0;
       case WM_SETTINGCHANGE:
         if(wp==SPI_SETWORKAREA) self->applyRequest();
         return 0;
       case WM_TIMER:
         if(wp==CheckTimer) {
-          if(self->releasePending) self->finishRelease();
+          if(self->releasePending) {
+            self->finishRelease();
+            if(!self->releasePending && self->currentRequest()) self->applyRequest();
+          }
           else if(self->operating) {
             self->checkClip();
             // Only windows with outstanding events/moves are rechecked. Never
@@ -255,15 +261,27 @@ struct DisplayGuard::Impl {
   void applyRequest() {
     if(stopRequested.load(std::memory_order_relaxed)) return;
     Request next;
-    {std::lock_guard<std::mutex> lock(mutex);next=request;}
+    bool mustRelease;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      next=request;
+      mustRelease=releaseRequested;
+      releaseRequested=false;
+    }
     const auto previousTarget=appliedRequest.target;
     appliedRequest=next;
     if(!next.enabled) {deactivate("disabled");return;}
     if(next.suspended) {deactivate("suspended");return;}
+    // A suspend and a resume may share one auto-reset event wake. Never
+    // coalesce away the required release, even on a same-path reconnect.
+    if(mustRelease || releasePending) {
+      deactivate("suspended");
+      if(releasePending) return;
+    }
     const auto displays=monitors();
-    const auto* target=resolveMonitor(displays,next.identity);
-    // The player may still be handling the same display-change notification.
-    if(!target || target->device!=next.target) {
+    RECT bounds{};
+    if(!GetWindowRect(next.wallpaper,&bounds) ||
+       !matchesOutput(displays,next.identity,next.target,bounds) || !currentRequest()) {
       deactivate("disconnected","键盘副屏未连接或正在重新识别");return;
     }
     if(displays.size()>32) {deactivate("unsupported","Too many displays");return;}
@@ -427,6 +445,7 @@ struct DisplayGuard::Impl {
                  bool enabled,bool suspended) {
     std::lock_guard<std::mutex> lock(mutex);
     request={wallpaper,target,identity,enabled,suspended,request.generation+1};
+    releaseRequested=releaseRequested || !enabled || suspended;
     if(stopping) {status.mode="error";status.error="Display guard is stopping";return;}
     if(worker.joinable() && exited.load(std::memory_order_acquire)) {
       // Exited is set after all worker publications and desktop cleanup, so

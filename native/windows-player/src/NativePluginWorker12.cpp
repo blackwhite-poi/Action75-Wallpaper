@@ -1,46 +1,92 @@
 #include "NativePluginWorker12.h"
+#include <algorithm>
 
 namespace action75::worker {
-HRESULT WorkerTarget12::initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter, HANDLE targetHandle,
-                                   HANDLE syncHandle, unsigned width, unsigned height, CompositionMode mode, Mailbox &msg) {
-  const bool composition = mode != CompositionMode::Off;
+HRESULT waitForFenceCompletion(ID3D12Fence *fence, HANDLE event, uint64_t value, DWORD timeoutMs) {
+  if (!fence || !event || value == UINT64_MAX) return E_INVALIDARG;
+  auto completed = fence->GetCompletedValue();
+  if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+  if (completed >= value) return S_OK;
+  const auto deadline = GetTickCount64() + timeoutMs;
+  HRESULT hr = fence->SetEventOnCompletion(value, event);
+  if (FAILED(hr)) return hr;
+  for (;;) {
+    // An earlier timed-out registration may still signal this auto-reset event.
+    // Only the numerical fence value proves the current submission completed.
+    completed = fence->GetCompletedValue();
+    if (completed == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed >= value) return S_OK;
+    const auto now = GetTickCount64();
+    if (now >= deadline) return DXGI_ERROR_WAIT_TIMEOUT;
+    const auto remaining = static_cast<DWORD>(deadline - now);
+    const DWORD wake = WaitForSingleObject(event, remaining);
+    if (wake == WAIT_FAILED) return HRESULT_FROM_WIN32(GetLastError());
+    if (wake != WAIT_OBJECT_0 && wake != WAIT_TIMEOUT) return E_UNEXPECTED;
+    // Even a timeout can coincide with completion: re-read before deciding.
+  }
+}
+HRESULT BuiltinDevice12::acquire(IDXGIAdapter *adapter, ComPtr<ID3D12Device> &device, bool &created) {
+  created = false;
+  if (!adapter) return E_INVALIDARG;
+  DXGI_ADAPTER_DESC description{};
+  HRESULT hr = adapter->GetDesc(&description);
+  if (FAILED(hr)) return hr;
+  std::lock_guard lock(mutex_);
+  if (device_) {
+    if (description.AdapterLuid.HighPart != adapter_.HighPart ||
+        description.AdapterLuid.LowPart != adapter_.LowPart) return E_INVALIDARG;
+    if (FAILED(hr = device_->GetDeviceRemovedReason())) return hr;
+  } else {
+    if (FAILED(hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_))))
+      return hr;
+    adapter_ = description.AdapterLuid;
+    created = true;
+  }
+  device = device_;
+  return S_OK;
+}
+HRESULT BuiltinDevice12::acquireQueue(ComPtr<ID3D12CommandQueue> &queue) {
+  std::lock_guard lock(mutex_);
+  if (!device_) return E_UNEXPECTED;
+  HRESULT hr = device_->GetDeviceRemovedReason();
+  if (FAILED(hr)) return hr;
+  const auto thread = GetCurrentThreadId();
+  auto owner = std::find(queueOwners_.begin(), queueOwners_.end(), thread);
+  if (owner == queueOwners_.end()) {
+    owner = std::find(queueOwners_.begin(), queueOwners_.end(), DWORD{0});
+    if (owner == queueOwners_.end()) return HRESULT_FROM_WIN32(ERROR_BUSY);
+  }
+  if (!queue_) {
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    if (FAILED(hr = device_->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue_)))) return hr;
+  }
+  *owner = thread;
+  queue = queue_;
+  return S_OK;
+}
+bool BuiltinDevice12::lost() noexcept {
+  std::lock_guard lock(mutex_);
+  return device_ && FAILED(device_->GetDeviceRemovedReason());
+}
+
+HRESULT WorkerTarget12::initialize(IDXGIAdapter *adapter, HANDLE targetHandle,
+                                   HANDLE syncHandle, unsigned width, unsigned height, Mailbox &msg,
+                                   BuiltinDevice12 *builtinDevice) {
+  if (!targetHandle || !syncHandle) return E_INVALIDARG;
   tracePhase(msg, WorkerPhase::D3D12Device);
-  HRESULT hr = D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
+  bool created = true;
+  HRESULT hr = builtinDevice ? builtinDevice->acquire(adapter, device_, created)
+      : D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
+  msg.deviceReused = SUCCEEDED(hr) && builtinDevice && !created;
   if (FAILED(hr))
     return hr;
   tracePhase(msg, WorkerPhase::D3D12Queue);
   D3D12_COMMAND_QUEUE_DESC queueDesc{};
-  if (FAILED(hr = device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_))))
+  sharedDevice_ = builtinDevice;
+  if (FAILED(hr = sharedDevice_ ? builtinDevice->acquireQueue(queue_)
+      : device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_))))
     return hr;
-  if (composition) {
-    tracePhase(msg, WorkerPhase::D3D12SwapChain);
-    ComPtr<IDXGIFactoryMedia> media;
-    ComPtr<IDXGISwapChain1> chain;
-    DXGI_SWAP_CHAIN_DESC1 desc{};
-    desc.Width = width;
-    desc.Height = height;
-    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    desc.SampleDesc.Count = 1;
-    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
-    desc.BufferCount = 2;
-    desc.Scaling = DXGI_SCALING_STRETCH;
-    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-    desc.AlphaMode = mode == CompositionMode::Premultiplied ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
-    if (FAILED(hr = factory->QueryInterface(IID_PPV_ARGS(&media))) ||
-        FAILED(hr = media->CreateSwapChainForCompositionSurfaceHandle(queue_.Get(), targetHandle,
-                                                                      &desc, nullptr, &chain)) ||
-        FAILED(hr = chain.As(&chain_)) ||
-        FAILED(hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))))
-      return hr;
-    removed_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-    if (!removed_.value)
-      return HRESULT_FROM_WIN32(GetLastError());
-    if (FAILED(hr = fence_->SetEventOnCompletion(UINT64_MAX, removed_.value)))
-      return hr;
-    for (UINT index = 0; index < 2; ++index)
-      if (FAILED(hr = chain_->GetBuffer(index, IID_PPV_ARGS(&buffers_[index]))))
-        return hr;
-  } else {
+  {
     tracePhase(msg, WorkerPhase::D3D12SharedTexture);
     if (FAILED(hr = device_->OpenSharedHandle(targetHandle, IID_PPV_ARGS(&target_))))
       return hr;
@@ -54,36 +100,30 @@ HRESULT WorkerTarget12::initialize(IDXGIFactory4 *factory, IDXGIAdapter *adapter
         !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
       return E_INVALIDARG;
   }
+  // Device removal may arrive while idle. Arm an event on this device's
+  // private fence, never on a shared fence that a different device can signal.
+  removed_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+  if (!removed_.value) return HRESULT_FROM_WIN32(GetLastError());
+  if (FAILED(hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&deviceHealth_))) ||
+      FAILED(hr = deviceHealth_->SetEventOnCompletion(UINT64_MAX, removed_.value)))
+    return hr;
   width_ = width;
   height_ = height;
   tracePhase(msg, WorkerPhase::D3D12Commands);
-  D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, composition ? 2u : 1u};
+  D3D12_DESCRIPTOR_HEAP_DESC heapDesc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u};
   if (FAILED(hr = device_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap_))) ||
       FAILED(hr = device_->CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(&allocator_))) ||
       FAILED(hr = device_->CreateCommandList(0, queueDesc.Type, allocator_.Get(), nullptr,
                                              IID_PPV_ARGS(&commands_))) ||
       FAILED(hr = commands_->Close()))
     return hr;
-  rtvStride_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-  auto rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-  if (composition) {
-    for (const auto &buffer : buffers_) {
-      device_->CreateRenderTargetView(buffer.Get(), nullptr, rtv);
-      rtv.ptr += rtvStride_;
-    }
-  } else {
-    device_->CreateRenderTargetView(target_.Get(), nullptr, rtv);
-  }
+  device_->CreateRenderTargetView(target_.Get(), nullptr, rtvHeap_->GetCPUDescriptorHandleForHeapStart());
   completed_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
   return completed_.value ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 
 HRESULT WorkerTarget12::finish(Mailbox *callback) {
   if (!submitted_)
-    return S_OK;
-  // The composition worker watches device removal separately. Once it has
-  // confirmed a submission, more callbacks can use that result until the next submit.
-  if (removed_.value && completedSubmission_ == submitted_)
     return S_OK;
   const auto done = fence_->GetCompletedValue();
   if (done != UINT64_MAX && done >= submitted_) {
@@ -95,19 +135,24 @@ HRESULT WorkerTarget12::finish(Mailbox *callback) {
     tracePhase(*callback, WorkerPhase::RenderGpuWait);
   if (done == UINT64_MAX)
     return DXGI_ERROR_DEVICE_REMOVED;
-  HRESULT hr = fence_->SetEventOnCompletion(submitted_, completed_.value);
-  if (FAILED(hr))
-    return hr;
-  const auto result = WaitForSingleObject(completed_.value, FrameCompletionTimeoutMs);
-  if (result == WAIT_OBJECT_0) {
+  HRESULT hr = waitForFenceCompletion(fence_.Get(), completed_.value, submitted_, FrameCompletionTimeoutMs);
+  if (SUCCEEDED(hr)) {
     hr = device_->GetDeviceRemovedReason();
-    if (SUCCEEDED(hr))
-      completedSubmission_ = submitted_;
-    return hr;
+    if (SUCCEEDED(hr)) completedSubmission_ = submitted_;
   }
-  return result == WAIT_TIMEOUT ? DXGI_ERROR_WAIT_TIMEOUT : HRESULT_FROM_WIN32(GetLastError());
+  return hr;
 }
 
+void WorkerTarget12::retire() noexcept {
+  HRESULT hr = finish();
+  if (sharedDevice_ && (unsignaledQueue_ || FAILED(hr))) {
+    // A reused queue is only safe when every prior submission is completed.
+    // In particular ExecuteCommandLists is void, so a failed subsequent
+    // Signal must never let the next scene use this queue or release live
+    // plugin resources. Retire the bounded worker Job process instead.
+    TerminateProcess(GetCurrentProcess(), 5);
+  }
+}
 // Read the preceding submission after its normal fence, without another
 // GPU wait in moving scenes. Only a final idle frame has no following tick.
 void WorkerTarget12::publishPreview(Mailbox &msg) {
@@ -147,17 +192,18 @@ bool WorkerTarget12::copyPreview(ID3D12Resource *target) {
 }
 
 HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *state) {
-  if (!chain_ && (msg.waitValue < submitted_ || msg.signalValue <= msg.waitValue || msg.signalValue == UINT64_MAX))
+  // Odd values belong to the worker, even values to the host. A repeated
+  // render must not reuse a texture only the worker has finished writing.
+  if (msg.waitValue != (submitted_ ? submitted_ + 1 : 0) ||
+      msg.signalValue != msg.waitValue + 1 || msg.signalValue == UINT64_MAX)
     return E_INVALIDARG;
   tracePhase(msg, WorkerPhase::RenderAcquire);
   HRESULT hr = finish(&msg);
   if (FAILED(hr) || FAILED(hr = allocator_->Reset()) ||
       FAILED(hr = commands_->Reset(allocator_.Get(), nullptr)))
     return hr;
-  const UINT index = chain_ ? chain_->GetCurrentBackBufferIndex() : 0;
-  auto *target = chain_ ? buffers_[index].Get() : target_.Get();
+  auto *target = target_.Get();
   auto rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-  rtv.ptr += index * rtvStride_;
   D3D12_RESOURCE_BARRIER barrier{};
   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   barrier.Transition = {target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -175,8 +221,13 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
     return E_FAIL;
   tracePhase(msg, WorkerPhase::RenderSubmit);
   msg.previewReady = 0;
-  if (chain_ && msg.previewRequested) {
-    publishPreview(msg);
+  if (msg.previewRequested) {
+    // An idle scene will return this frame immediately. Avoid sampling a
+    // superseded readback just to replace it later in this same reply.
+    if (msg.delay == 0) {
+      publishPreview(msg);
+      if (msg.previewReady) msg.previewReady = 2; // preceding submission
+    }
     if (msg.previewRequested == 2 || msg.delay != 0) {
       barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
       barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -192,32 +243,43 @@ HRESULT WorkerTarget12::render(Mailbox &msg, const A75Wallpaper12 &api, void *st
   commands_->ResourceBarrier(1, &barrier);
   // The host may have only enqueued its return signal. Wait on the queue
   // unless finish() already observed that value (including the initial 0).
-  if (FAILED(hr = commands_->Close()) ||
-      (!chain_ && msg.waitValue > completedSubmission_ &&
-       FAILED(hr = queue_->Wait(fence_.Get(), msg.waitValue))))
+  if (FAILED(hr = commands_->Close()))
     return hr;
-  ID3D12CommandList *lists[]{commands_.Get()};
-  queue_->ExecuteCommandLists(1, lists);
-  const auto signal = chain_ ? submitted_ + 1 : msg.signalValue;
-  if (FAILED(hr = queue_->Signal(fence_.Get(), signal)))
-    return hr;
-  submitted_ = signal;
-  if (chain_) {
-    if (previewPending_ && msg.delay != 0) {
-      if (FAILED(hr = finish(&msg))) return hr;
-      publishPreview(msg);
+  // One scene must never enqueue a wait that blocks the shared queue and
+  // therefore the other scene. A host-owned texture return is waited on
+  // only by its own scene thread, before acquiring the submission mutex.
+  if (sharedDevice_ && msg.waitValue > completedSubmission_) {
+    const auto value = fence_->GetCompletedValue();
+    if (value == UINT64_MAX) return DXGI_ERROR_DEVICE_REMOVED;
+    if (value < msg.waitValue) {
+      if (FAILED(hr = waitForFenceCompletion(fence_.Get(), completed_.value,
+                                             msg.waitValue, FrameCompletionTimeoutMs))) return hr;
+      if (FAILED(hr = device_->GetDeviceRemovedReason())) return hr;
     }
-    if (msg.waitForFrame) {
-      msg.presentResult = S_OK;
-      tracePhase(msg, WorkerPhase::RenderGpuWait);
-      hr = finish();
-      if (FAILED(hr) || !msg.presentPreparedFrame)
-        return hr;
-    }
-    tracePhase(msg, WorkerPhase::RenderPresent);
-    msg.presentResult = chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-    if (FAILED(msg.presentResult) && msg.presentResult != DXGI_ERROR_WAS_STILL_DRAWING)
-      return msg.presentResult;
+    completedSubmission_ = msg.waitValue;
+  }
+  // Once queue operations begin, require a successful signal and later fence
+  // completion before this slot can accept a different scene.
+  {
+    std::unique_lock<std::mutex> submit;
+    if (sharedDevice_) submit = std::unique_lock(sharedDevice_->submissionMutex());
+    unsignaledQueue_ = true;
+    if (!sharedDevice_ && msg.waitValue > completedSubmission_ &&
+        FAILED(hr = queue_->Wait(fence_.Get(), msg.waitValue)))
+      return hr;
+    ID3D12CommandList *lists[]{commands_.Get()};
+    queue_->ExecuteCommandLists(1, lists);
+    const auto signal = msg.signalValue;
+    if (FAILED(hr = queue_->Signal(fence_.Get(), signal)))
+      return hr;
+    unsignaledQueue_ = false;
+    submitted_ = signal;
+  }
+  // Sleeping scenes may have no next render. Finish this readback in the
+  // worker even when the host owns presentation of the shared texture.
+  if (previewPending_ && msg.delay != 0) {
+    if (FAILED(hr = finish(&msg))) return hr;
+    publishPreview(msg);
   }
   return S_OK;
 }

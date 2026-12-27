@@ -102,7 +102,7 @@ fn parse(data: &[u8]) -> Result<Vec<Entry>, String> {
         || catalog.wallpapers.len() > 128
         || !catalog.wallpapers.iter().all(|item| {
             !item.id.is_empty()
-                && item.id.len() <= 64
+                && item.id.len() <= crate::gallery_catalog::ONLINE_ID_LIMIT
                 && item
                     .id
                     .bytes()
@@ -203,15 +203,16 @@ fn decode_cover(data: &[u8]) -> Result<egui::ColorImage, String> {
     ))
 }
 
-fn cache_file(path: &Path, bytes: &[u8], cancelled: &AtomicBool) {
-    let Some(parent) = path.parent() else { return };
+fn cache_file(path: &Path, bytes: &[u8], cancelled: &AtomicBool) -> bool {
+    let Some(parent) = path.parent() else { return false };
     if fs::create_dir_all(parent).is_ok()
         && let Ok(mut file) = tempfile::NamedTempFile::new_in(parent)
         && file.write_all(bytes).is_ok()
         && !cancelled.load(Ordering::Acquire)
     {
-        let _ = file.persist(path);
+        return file.persist(path).is_ok();
     }
+    false
 }
 
 #[derive(Clone)]
@@ -304,22 +305,21 @@ fn check_download(cancel: &AtomicBool) -> Result<(), String> {
 enum Message {
     Cached(Vec<Entry>),
     Catalog(Vec<Entry>, Option<Source>),
-    Cover(String, egui::ColorImage),
+    Cover(String, egui::ColorImage, Option<[u8; 32]>),
     Failed(String),
 }
 
 fn load(
-    cache: PathBuf,
+    mut covers: Covers<'_>,
     sources: &[Source],
-    cancelled: &AtomicBool,
     publish: impl Fn(Message) -> bool + Sync,
 ) -> Result<(), String> {
-    let catalog_path = cache.join("catalog.json");
+    let cancelled = covers.cancelled;
+    let catalog_path = covers.cache.join("catalog.json");
     let cached = File::open(&catalog_path)
         .ok()
         .and_then(|f| read_bounded(f, CATALOG_LIMIT).ok())
         .and_then(|bytes| parse(&bytes).ok());
-    let mut covers = Covers::new(&cache, cancelled);
     // Show the last usable catalog and every local cover before doing any
     // network I/O, including the initial request on a cold start.
     if let Some(entries) = &cached
@@ -413,7 +413,7 @@ impl<'a> Covers<'a> {
             if !self.displayed.contains_key(&entry.id)
                 && let Some((revision, image)) = cached_cover(&self.path(entry))
             {
-                if !publish(Message::Cover(entry.id.clone(), image)) {
+                if !publish(Message::Cover(entry.id.clone(), image, None)) {
                     return false;
                 }
                 self.displayed.insert(entry.id.clone(), revision);
@@ -426,6 +426,14 @@ impl<'a> Covers<'a> {
         entries.iter().filter(|entry| {
             self.displayed.get(&entry.id).copied().flatten() != Some(cover_revision(entry))
         }).collect()
+    }
+
+    fn downloaded(&self, entry: &Entry, bytes: &[u8], allow_write: bool) -> Result<Message, String> {
+        let image = decode_cover(bytes)?;
+        let persisted = allow_write
+            && cache_file(&self.path(entry), &cover_bytes(entry, bytes), self.cancelled);
+        let memory_only = (!persisted).then(|| cover_revision(entry));
+        Ok(Message::Cover(entry.id.clone(), image, memory_only))
     }
 
     fn refresh(
@@ -448,12 +456,8 @@ impl<'a> Covers<'a> {
                 if self.cancelled.load(Ordering::Acquire) {
                     return false;
                 }
-                let Ok(cover) = decode_cover(&bytes) else { continue };
-                if allow_write {
-                    cache_file(&self.path(entry), &cover_bytes(entry, &bytes), self.cancelled);
-                }
-                return !self.cancelled.load(Ordering::Acquire)
-                    && publish(Message::Cover(entry.id.clone(), cover));
+                let Ok(message) = self.downloaded(entry, &bytes, allow_write) else { continue };
+                return !self.cancelled.load(Ordering::Acquire) && publish(message);
             }
             true
         });
@@ -502,15 +506,35 @@ impl Drop for CatalogWorker {
     }
 }
 
+struct CoverTexture {
+    handle: egui::TextureHandle,
+    // Without an on-disk copy the texture is the only offline fallback.
+    memory_only: Option<[u8; 32]>,
+}
+
 #[derive(Default)]
 pub struct OnlineWallpapers {
     visible: bool,
+    query: String,
     entries: Vec<Entry>,
-    textures: HashMap<String, egui::TextureHandle>,
+    textures: HashMap<String, CoverTexture>,
     source: Option<Source>,
     loaded_at: Option<Instant>,
     error: Option<String>,
     worker: Option<CatalogWorker>,
+    hidden_since: Option<f64>,
+    parked: bool,
+    checking_catalog: bool,
+}
+
+fn visible_entries<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
+    let lower = query.trim().to_lowercase();
+    entries.iter().filter(|item| {
+        lower.is_empty()
+            || action75_manager::i18n::matches(&item.name, &lower)
+            || item.name_en.as_str().is_some_and(|s| s.to_lowercase().contains(&lower))
+            || item.id.to_lowercase().contains(&lower)
+    }).collect()
 }
 
 impl OnlineWallpapers {
@@ -524,15 +548,62 @@ impl OnlineWallpapers {
 
     pub fn close(&mut self) {
         self.visible = false;
+        self.hidden_since = None;
+        self.parked = false;
+        self.checking_catalog = false;
+        self.query.clear();
         self.worker = None;
         self.textures.clear();
     }
 
     pub fn open(&mut self, root: &Path, ctx: &egui::Context) {
         self.visible = true;
+        self.hidden_since = None;
+        self.parked = false;
         if self.worker.is_none() {
             self.start(root, ctx, self.reuse_catalog());
         }
+    }
+
+    /// A hidden tab is still open. Keep its query, catalog, errors and scroll
+    /// position. Package downloads are owned independently by ImportFlow.
+    pub fn update(&mut self, root: &Path, ctx: &egui::Context, active: bool) {
+        if !self.visible {
+            return;
+        }
+        if active {
+            self.hidden_since = None;
+            if self.parked {
+                // Resume an interrupted catalog request once. A completed
+                // catalog needs only its covers, regardless of reopen TTL.
+                if self.checking_catalog || !self.entries.is_empty() {
+                    self.start(root, ctx, !self.checking_catalog);
+                }
+                self.parked = false;
+            }
+        } else {
+            if self.parked || (self.worker.is_none() && self.textures.is_empty()) {
+                return;
+            }
+            const GRACE_SECONDS: f64 = 6.;
+            let now = ctx.input(|i| i.time);
+            let elapsed = now - *self.hidden_since.get_or_insert(now);
+            if elapsed >= GRACE_SECONDS {
+                self.parked = true;
+                if let Some(worker) = self.worker.take() {
+                    worker.cancelled.store(true, Ordering::Release);
+                    // Keep any already delivered catalog/error, but don't
+                    // upload images just to discard them on this same pass.
+                    for message in worker.receive.try_iter() {
+                        self.accept(ctx, message);
+                    }
+                }
+                self.textures.retain(|_, texture| texture.memory_only.is_some());
+                return;
+            }
+            ctx.request_repaint_after(Duration::from_secs_f64(GRACE_SECONDS - elapsed));
+        }
+        self.poll(ctx);
     }
 
     fn reuse_catalog(&self) -> bool {
@@ -548,9 +619,25 @@ impl OnlineWallpapers {
     }
 
     fn start(&mut self, root: &Path, ctx: &egui::Context, reopen: bool) {
-        self.error = None;
-        let cached = reopen.then(|| (self.entries.clone(), self.source));
+        if !self.parked {
+            self.error = None;
+        }
+        self.checking_catalog = !reopen;
+        let cached = reopen.then(|| {
+            // Restoring an error view should never implicitly retry the network.
+            (self.entries.clone(), self.source.filter(|_| self.error.is_none()))
+        });
         let cache = root.join("data/online-wallpapers-v1");
+        // On resume, skip stale disk copies and avoid refetching the same
+        // revision. An explicit refresh can still retry a failed cache write.
+        let mut retained = HashMap::new();
+        if self.parked {
+            for (id, texture) in &self.textures {
+                if let Some(revision) = texture.memory_only {
+                    retained.insert(id.clone(), Some(revision));
+                }
+            }
+        }
         let (send, receive) = mpsc::sync_channel(4);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -563,8 +650,9 @@ impl OnlineWallpapers {
                     ctx.request_repaint();
                     ok
                 };
+                let mut covers = Covers::new(&cache, &stop);
+                covers.displayed = retained;
                 let result = if let Some((entries, source)) = cached {
-                    let mut covers = Covers::new(&cache, &stop);
                     if covers.local(&entries, &publish)
                         && let Some(source) = source
                         && !covers.pending(&entries).is_empty()
@@ -575,7 +663,7 @@ impl OnlineWallpapers {
                     }
                     Ok(())
                 } else {
-                    load(cache, &[Source::Gitee, Source::GitHub], &stop, &publish)
+                    load(covers, &[Source::Gitee, Source::GitHub], &publish)
                 };
                 if let Err(error) = result {
                     publish(Message::Failed(error));
@@ -584,38 +672,53 @@ impl OnlineWallpapers {
                 ctx.request_repaint();
             }) {
             Ok(_) => self.worker = Some(CatalogWorker { receive, cancelled }),
-            Err(_) => self.error = Some("无法加载在线壁纸，请刷新后重试".into()),
+            Err(_) => {
+                self.checking_catalog = false;
+                self.error = Some("无法加载在线壁纸，请刷新后重试".into());
+            }
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
-        let Some(worker) = &self.worker else { return };
+    fn accept(&mut self, ctx: &egui::Context, message: Message) {
+        match message {
+            Message::Cached(entries) => {
+                self.entries = entries;
+                self.source = None;
+                self.loaded_at = None;
+            }
+            Message::Catalog(entries, source) => {
+                self.checking_catalog = false;
+                self.entries = entries;
+                self.source = source;
+                self.loaded_at = Some(Instant::now());
+                self.textures.retain(|id, _| self.entries.iter().any(|entry| entry.id == *id));
+            }
+            Message::Cover(id, image, memory_only) => {
+                // A queued download may be the only copy if the cache was
+                // read-only or the atomic write failed just before expiry.
+                if !self.parked || memory_only.is_some() {
+                    let handle = ctx.load_texture(
+                        format!("online-{id}"), image, egui::TextureOptions::LINEAR,
+                    );
+                    self.textures.insert(id, CoverTexture { handle, memory_only });
+                }
+            }
+            Message::Failed(error) => {
+                self.checking_catalog = false;
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
         // Keep a warm-cache burst from uploading the entire catalog in a frame.
         for _ in 0..4 {
+            let Some(worker) = &self.worker else { return };
             match worker.receive.try_recv() {
-                Ok(Message::Cached(entries)) => {
-                    self.entries = entries;
-                    self.source = None;
-                    self.loaded_at = None;
-                }
-                Ok(Message::Catalog(entries, source)) => {
-                    self.entries = entries;
-                    self.source = source;
-                    self.loaded_at = Some(Instant::now());
-                    self.textures
-                        .retain(|id, _| self.entries.iter().any(|entry| entry.id == *id));
-                }
-                Ok(Message::Cover(id, image)) => {
-                    let texture = ctx.load_texture(
-                        format!("online-{id}"),
-                        image,
-                        egui::TextureOptions::LINEAR,
-                    );
-                    self.textures.insert(id, texture);
-                }
-                Ok(Message::Failed(error)) => self.error = Some(error),
+                Ok(message) => self.accept(ctx, message),
                 Err(mpsc::TryRecvError::Empty) => return,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.checking_catalog = false;
                     self.worker = None;
                     return;
                 }
@@ -636,11 +739,15 @@ impl OnlineWallpapers {
         &mut self,
         ui: &mut egui::Ui,
         root: &Path,
-        installed: &[Value],
+        installed: &crate::gallery_catalog::GalleryCatalog,
         enabled: bool,
     ) -> Option<Package> {
+        let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("在线壁纸").font(crate::ui_style::display_font(33.)));
+            ui.label(egui::RichText::new("在线壁纸").font(crate::ui_style::display_font(24.)));
+            changed = ui.push_id("online-search", |ui| {
+                crate::ui_chrome::search(ui, &mut self.query).changed()
+            }).inner;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("返回壁纸库").clicked() {
                     self.close();
@@ -656,6 +763,9 @@ impl OnlineWallpapers {
         if !self.visible {
             return None;
         }
+        // Filter the in-memory catalog only. Keep cached covers and any
+        // download tied to the original entry, even after the order changes.
+        let entries = visible_entries(&self.entries, &self.query);
         ui.horizontal_wrapped(|ui| {
             if self.worker.is_some() {
                 ui.spinner();
@@ -663,7 +773,7 @@ impl OnlineWallpapers {
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             } else if let Some(source) = self.source {
-                ui.weak(format!("{} 款 · {}", self.entries.len(), source.name()));
+                ui.weak(format!("{} 款 · {}", entries.len(), source.name()));
             } else if !self.entries.is_empty() && self.worker.is_some() && self.loaded_at.is_none() {
                 ui.weak("显示缓存，正在检查更新…");
             } else if !self.entries.is_empty() {
@@ -675,59 +785,50 @@ impl OnlineWallpapers {
         ui.add_space(10.);
         let columns = ((ui.available_width() + 18.) / 260.).floor().clamp(1., 4.) as usize;
         let mut selected = None;
-        egui::ScrollArea::vertical()
-            .id_salt("online-wallpapers")
-            .show(ui, |ui| {
-                for row in self.entries.chunks(columns) {
-                    ui.columns(columns, |cells| {
-                        for (entry, cell) in row.iter().zip(cells) {
-                            let size = egui::vec2(
-                                cell.available_width().max(1.),
-                                cell.available_width().max(1.) * 3. / 8.,
-                            );
-                            if let Some(texture) = self.textures.get(&entry.id) {
-                                cell.add(egui::Image::new((texture.id(), size)).corner_radius(3.));
-                            } else {
-                                let (rect, _) =
-                                    cell.allocate_exact_size(size, egui::Sense::hover());
-                                cell.painter()
-                                    .rect_filled(rect, 3., cell.visuals().faint_bg_color);
-                            }
-                            cell.horizontal(|ui| {
-                                let name = entry.name_en.as_str().map(str::trim)
-                                    .filter(|s| action75_manager::i18n::english() && !s.is_empty())
-                                    .unwrap_or(&entry.name);
-                                ui.add(egui::Label::new(name).truncate())
-                                    .on_hover_text(name);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if in_library(installed, &entry.id) {
-                                            ui.weak("已在库中");
-                                        } else if ui
-                                            .add_enabled(enabled, egui::Button::new("下载并导入"))
-                                            .clicked()
-                                        {
-                                            selected = Some(self.package(entry));
-                                        }
-                                    },
-                                );
-                            });
+        let mut scroll = egui::ScrollArea::vertical().id_salt("online-wallpapers");
+        if changed {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show(ui, |ui| {
+            if entries.is_empty() && !self.entries.is_empty() {
+                ui.weak("没有匹配的壁纸");
+            }
+            for row in entries.chunks(columns) {
+                ui.columns(columns, |cells| {
+                    for (entry, cell) in row.iter().copied().zip(cells) {
+                        let width = cell.available_width().max(1.);
+                        let size = egui::vec2(width, width * 3. / 8.);
+                        if let Some(texture) = self.textures.get(&entry.id) {
+                            cell.add(egui::Image::new((texture.handle.id(), size)).corner_radius(13.));
+                        } else {
+                            let (rect, _) = cell.allocate_exact_size(size, egui::Sense::hover());
+                            cell.painter().rect_filled(rect, 13., cell.visuals().faint_bg_color);
                         }
-                    });
-                    ui.add_space(16.);
-                }
-            });
+                        // Reserve the action first so long translated titles cannot cover it.
+                        cell.push_id(&entry.id, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if installed.contains_online(&entry.id) {
+                                        ui.weak("已在库中");
+                                    } else if ui.add_enabled(enabled, egui::Button::new("下载并导入")).clicked() {
+                                        selected = Some(self.package(entry));
+                                    }
+                                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                        let title = entry.name_en.as_str().map(str::trim)
+                                            .filter(|s| action75_manager::i18n::english() && !s.is_empty())
+                                            .unwrap_or(&entry.name);
+                                        ui.add(egui::Label::new(title).truncate().show_tooltip_when_elided(false));
+                                    });
+                                });
+                            });
+                        });
+                    }
+                });
+                ui.add_space(16.);
+            }
+        });
         selected
     }
-}
-
-fn in_library(installed: &[Value], id: &str) -> bool {
-    installed.iter().any(|pack| {
-        pack["id"]
-            .as_str()
-            .is_some_and(|stored| stored.eq_ignore_ascii_case(id))
-    })
 }
 
 #[cfg(test)]
@@ -745,6 +846,80 @@ mod tests {
             "size": 100,
             "sha256": "01".repeat(32)
         })
+    }
+
+    #[test]
+    fn local_queries_keep_online_downloads_bound_to_the_original_entry() {
+        let mut first: Entry = serde_json::from_value(entry()).unwrap();
+        first.name_en = json!("Blue Sunset");
+        let mut second = first.clone();
+        second.name = "晨光".into();
+        second.name_en = json!("Blue Morning");
+        second.id = "light-02".into();
+        let entries = [first, second];
+        for query in ["晨", " morning ", "LIGHT-02"] {
+            let matches = visible_entries(&entries, query);
+            assert_eq!(matches.len(), 1);
+            assert!(std::ptr::eq(matches[0], &entries[1]));
+        }
+        for query in ["", "BLUE"] {
+            let matches = visible_entries(&entries, query);
+            assert_eq!(matches.len(), 2);
+            assert!(std::ptr::eq(matches[0], &entries[0]));
+        }
+        assert!(visible_entries(&entries, "Not a match").is_empty());
+    }
+
+    #[test]
+    fn search_then_click_selects_the_matching_package_even_with_a_long_title() {
+        let mut first: Entry = serde_json::from_value(entry()).unwrap();
+        first.id = "first".into();
+        let mut second = first.clone();
+        second.id = "chosen".into();
+        second.name = "晨光".repeat(48);
+        let mut view = OnlineWallpapers {
+            visible: true,
+            entries: vec![first, second],
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        crate::ui_style::install_fonts(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let installed = crate::gallery_catalog::GalleryCatalog::default();
+        let mut draw = |events| {
+            let mut selected = None;
+            let out = ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(880., 560.))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    selected = view.show(ui, Path::new(""), &installed, true);
+                });
+            });
+            (out, selected)
+        };
+        let _ = draw(vec![]);
+        let _ = draw(vec![egui::Event::Key {
+            key: egui::Key::Slash, physical_key: Some(egui::Key::Slash), pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE,
+        }, egui::Event::Text("/".into())]);
+        let _ = draw(vec![egui::Event::Text("晨".into())]);
+        let (out, _) = draw(vec![]);
+        let actions: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "下载并导入" => {
+                let bounds = t.visual_bounding_rect();
+                assert!(s.clip_rect.contains_rect(bounds));
+                Some(bounds.center())
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(actions.len(), 1);
+        let pos = actions[0];
+        let button = |pressed| egui::Event::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        assert_eq!(draw(vec![button(false)]).1.unwrap().id, "chosen");
     }
 
     #[test]
@@ -768,6 +943,23 @@ mod tests {
                 .as_str(),
             format!("{GITEE}/previews/%E6%A0%B7%E6%9C%AC.jpg"),
         );
+    }
+
+    #[test]
+    fn download_lookup_folds_a_full_length_id_but_preserves_the_authored_id() {
+        let supplied = "MixedID1".repeat(8);
+        let mut item = entry();
+        item["id"] = json!(supplied);
+        let encode = |row| serde_json::to_vec(&json!({"version":1,"wallpapers":[row]})).unwrap();
+        let parsed = parse(&encode(item.clone())).unwrap();
+        let installed = crate::gallery_catalog::GalleryCatalog::from(vec![
+            json!({"id": supplied.to_ascii_uppercase()}),
+        ]);
+        assert_eq!(parsed[0].id, supplied);
+        assert!(installed.contains_online(&parsed[0].id));
+        assert!(installed.find(&parsed[0].id).is_none());
+        item["id"] = json!(format!("{supplied}x"));
+        assert!(parse(&encode(item)).is_err());
     }
 
     #[test]
@@ -828,6 +1020,7 @@ mod tests {
             send.send(Message::Cover(
                 i.to_string(),
                 egui::ColorImage::filled([2, 2], egui::Color32::RED),
+                None,
             ))
             .unwrap();
         }
@@ -837,6 +1030,165 @@ mod tests {
         assert!(!view.visible() && !view.loading() && view.textures.is_empty());
         assert!(cancelled.load(Ordering::Acquire));
         assert!(send.try_send(Message::Failed("late".into())).is_err());
+    }
+
+    #[test]
+    fn hiding_online_keeps_short_returns_and_restores_offline_without_new_catalog_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("data/online-wallpapers-v1/wallpaper-sample.cover");
+        let item: Entry = serde_json::from_value(entry()).unwrap();
+        cache_file(&path, &cover_bytes(&item, include_bytes!("../../../assets/app.png")),
+            &AtomicBool::new(false));
+        let (send, receive) = mpsc::sync_channel(4);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut view = OnlineWallpapers {
+            visible: true,
+            query: "sample".into(),
+            entries: vec![item],
+            worker: Some(CatalogWorker { receive, cancelled: cancelled.clone() }),
+            checking_catalog: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let draw = |view: &mut OnlineWallpapers, time, active| {
+            ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                view.update(root.path(), ctx, active);
+            })
+        };
+        let cover = || Message::Cover("sample".into(),
+            egui::ColorImage::filled([2, 2], egui::Color32::RED), None);
+        send.send(cover()).unwrap();
+        draw(&mut view, 0., true);
+        let texture = view.textures["sample"].handle.id();
+        draw(&mut view, 1., false);
+        draw(&mut view, 5., true);
+        draw(&mut view, 6., false);
+        draw(&mut view, 10., false);
+        assert_eq!(view.textures["sample"].handle.id(), texture);
+        assert!(!cancelled.load(Ordering::Acquire));
+        // Already delivered metadata must survive expiry. A late cover
+        // should not be uploaded just to release it in the same frame.
+        send.send(Message::Catalog(view.entries.clone(), None)).unwrap();
+        send.send(cover()).unwrap();
+        let expired = draw(&mut view, 13., false);
+        assert!(expired.textures_delta.free.contains(&texture));
+        assert!(!expired.textures_delta.set.iter().any(|(_, d)| d.image.size() == [2, 2]));
+        assert!(view.visible() && !view.loading() && view.textures.is_empty());
+        assert_eq!(view.query, "sample");
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(send.try_send(cover()).is_err());
+        assert!(!view.checking_catalog);
+        let loaded = view.loaded_at;
+        assert!(loaded.is_some());
+        draw(&mut view, 14., false);
+        assert!(!view.loading());
+        draw(&mut view, 15., true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while view.loading() {
+            assert!(Instant::now() < deadline);
+            view.update(root.path(), &ctx, true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(view.textures.contains_key("sample"));
+        assert_eq!(view.loaded_at, loaded);
+        assert_eq!(view.entries[0].id, "sample");
+        assert_eq!(view.query, "sample");
+        view.close();
+        assert!(!view.visible() && view.query.is_empty() && view.textures.is_empty());
+    }
+
+    #[test]
+    fn offline_resume_keeps_only_covers_that_could_not_be_cached() {
+        for allow_write in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let cache = root.path().join("data/online-wallpapers-v1");
+            let stop = AtomicBool::new(false);
+            let covers = Covers::new(&cache, &stop);
+            let item: Entry = serde_json::from_value(entry()).unwrap();
+            let mut saved = item.clone();
+            saved.id = "saved".into();
+            let path = covers.path(&item);
+            let png = include_bytes!("../../../assets/app.png");
+            if allow_write {
+                // A directory at the destination makes atomic replacement fail.
+                fs::create_dir_all(&path).unwrap();
+            } else {
+                // A decodable but stale cache must not overwrite the newer texture.
+                assert!(cache_file(&path, png, &stop));
+            }
+            let mut queued = item.clone();
+            queued.id = "queued".into();
+            let queued_path = covers.path(&queued);
+            if allow_write {
+                fs::create_dir_all(&queued_path).unwrap();
+            } else {
+                assert!(cache_file(&queued_path, png, &stop));
+            }
+            let (send, receive) = mpsc::sync_channel(1);
+            let ctx = egui::Context::default();
+            let mut view = OnlineWallpapers {
+                visible: true,
+                worker: Some(CatalogWorker { receive, cancelled: Arc::new(AtomicBool::new(false)) }),
+                entries: vec![item.clone(), saved.clone(), queued.clone()],
+                ..Default::default()
+            };
+            view.accept(&ctx, covers.downloaded(&item, png, allow_write).unwrap());
+            view.accept(&ctx, covers.downloaded(&saved, png, true).unwrap());
+            assert_eq!(view.textures["sample"].memory_only, Some(cover_revision(&item)));
+            assert!(view.textures["saved"].memory_only.is_none());
+            if !allow_write {
+                assert_eq!(fs::read(&path).unwrap(), png);
+            }
+            let original = view.textures["sample"].handle.id();
+            for time in [1., 8.] {
+                if time == 8. {
+                    send.send(covers.downloaded(&queued, png, allow_write).unwrap()).unwrap();
+                }
+                let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                    view.update(root.path(), ctx, false);
+                });
+            }
+            assert!(view.parked && !view.textures.contains_key("saved"));
+            let queued_texture = view.textures["queued"].handle.id();
+            assert_eq!(view.textures["queued"].memory_only, Some(cover_revision(&queued)));
+            assert_eq!(view.textures["sample"].handle.id(), original);
+            view.update(root.path(), &ctx, true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while view.loading() {
+                assert!(Instant::now() < deadline);
+                view.poll(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(view.textures.contains_key("saved"));
+            assert_eq!(view.textures["queued"].handle.id(), queued_texture);
+            assert_eq!(view.textures["sample"].handle.id(), original);
+            view.close();
+            assert!(view.textures.is_empty());
+        }
+    }
+
+    #[test]
+    fn hidden_failure_is_preserved_without_automatic_network_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let (send, receive) = mpsc::sync_channel(1);
+        let mut view = OnlineWallpapers {
+            visible: true,
+            checking_catalog: true,
+            worker: Some(CatalogWorker { receive, cancelled: Arc::new(AtomicBool::new(false)) }),
+            ..Default::default()
+        };
+        let _ = ctx.run(egui::RawInput { time: Some(1.), ..Default::default() }, |ctx| {
+            view.update(root.path(), ctx, false);
+        });
+        send.send(Message::Failed("offline".into())).unwrap();
+        let _ = ctx.run(egui::RawInput { time: Some(8.), ..Default::default() }, |ctx| {
+            view.update(root.path(), ctx, false);
+        });
+        assert!(view.parked && !view.checking_catalog);
+        view.update(root.path(), &ctx, true);
+        assert_eq!(view.error.as_deref(), Some("offline"));
+        assert!(!view.loading() && !view.parked);
     }
 
     #[test]
@@ -966,9 +1318,8 @@ mod tests {
         );
         let (tx, rx) = mpsc::channel();
         load(
-            cache.path().to_owned(),
+            Covers::new(cache.path(), &AtomicBool::new(false)),
             &[],
-            &AtomicBool::new(false),
             |item| tx.send(item).is_ok(),
         )
         .unwrap();

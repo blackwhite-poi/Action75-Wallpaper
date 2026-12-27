@@ -2,7 +2,7 @@ pub mod i18n;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -16,9 +16,12 @@ pub mod background_binding;
 pub use branding::APP_NAME;
 pub mod calibration_fit;
 pub mod game_compat;
+pub mod execution_policy;
+pub mod popup_style;
 pub mod graphics_adapters;
 pub mod pack_model;
 pub mod pipe_client;
+mod playback_state;
 mod player_control;
 mod player_start;
 pub mod preview_stream;
@@ -30,8 +33,8 @@ pub mod thumbnail;
 pub mod update_install;
 pub mod wallpaper_import;
 mod wallpaper_library;
-pub use player_control::{command, describe_worker_failure};
-use player_control::command_timeout;
+pub use player_control::{command, describe_worker_failure, UnconfirmedSwitch};
+use player_control::{command_timeout, pack_settings_command, SettingsRoute};
 
 pub const SETUP_PLAYER_TIMEOUT: &str = "播放器未及时响应，请点「重新连接」后重试。";
 
@@ -77,15 +80,10 @@ impl Settings {
     }
     pub fn validate(&self) -> Result<(), String> {
         if self.fps != 60
-            || !self.brightness.is_finite()
             || !(0.0..=4.).contains(&self.brightness)
-            || !self.scale.is_finite()
             || !(0.5..=3.).contains(&self.scale)
-            || !self.intensity.is_finite()
             || !(0.0..=3.).contains(&self.intensity)
-            || !self.saturation.is_finite()
             || !(0.0..=2.5).contains(&self.saturation)
-            || !self.hue.is_finite()
             || !(-180.0..=180.0).contains(&self.hue)
             || self.palette.is_empty()
             || self.palette.len() > 32
@@ -131,43 +129,28 @@ pub enum PercentScale {
     Intensity,
 }
 impl PercentScale {
+    // The two linear scales share a midpoint of 1. Brightness is quadratic.
+    fn upper_span(self) -> Option<f32> {
+        match self {
+            Self::Brightness => None,
+            Self::Saturation => Some(1.5),
+            Self::Intensity => Some(2.),
+        }
+    }
+
     pub fn factor(self, percent: f32) -> f32 {
         let p = percent.clamp(0., 100.);
-        match self {
-            Self::Brightness => 4. * (p / 100.).powi(2),
-            Self::Saturation => {
-                if p <= 50. {
-                    p / 50.
-                } else {
-                    1. + (p - 50.) * 1.5 / 50.
-                }
-            }
-            Self::Intensity => {
-                if p <= 50. {
-                    p / 50.
-                } else {
-                    1. + (p - 50.) * 2. / 50.
-                }
-            }
+        match self.upper_span() {
+            None => 4. * (p / 100.).powi(2),
+            Some(_) if p <= 50. => p / 50.,
+            Some(span) => 1. + (p - 50.) * span / 50.,
         }
     }
     pub fn percent(self, factor: f32) -> f32 {
-        let p = match self {
-            Self::Brightness => (factor.max(0.) / 4.).sqrt() * 100.,
-            Self::Saturation => {
-                if factor <= 1. {
-                    factor * 50.
-                } else {
-                    50. + (factor - 1.) / 1.5 * 50.
-                }
-            }
-            Self::Intensity => {
-                if factor <= 1. {
-                    factor * 50.
-                } else {
-                    50. + (factor - 1.) / 2. * 50.
-                }
-            }
+        let p = match self.upper_span() {
+            None => (factor.max(0.) / 4.).sqrt() * 100.,
+            Some(_) if factor <= 1. => factor * 50.,
+            Some(span) => 50. + (factor - 1.) / span * 50.,
         };
         p.clamp(0., 100.)
     }
@@ -301,6 +284,17 @@ pub enum Job {
         id: String,
         selection: u64,
     },
+    InspectExecutionPolicy { id: String, request: u64 },
+    RestartExecutionPolicy {
+        policy: execution_policy::Descriptor,
+        mode: execution_policy::Mode,
+        request: u64,
+    },
+    SetExecutionPolicy {
+        policy: execution_policy::Descriptor,
+        mode: execution_policy::Mode,
+        request: u64,
+    },
     LoadPack {
         id: String,
         selection: u64,
@@ -329,6 +323,26 @@ pub enum Job {
     Save(Calibration),
     Quit,
 }
+/// Only a matching settings receipt can report persistence. A transport
+/// failure or an older player may supply diagnostics without this fact.
+#[derive(Debug, Clone)]
+pub struct SettingsFailure {
+    pub detail: String,
+    pub persisted: Option<bool>,
+}
+
+impl From<String> for SettingsFailure {
+    fn from(detail: String) -> Self {
+        Self { detail, persisted: None }
+    }
+}
+
+impl From<&str> for SettingsFailure {
+    fn from(detail: &str) -> Self {
+        detail.to_owned().into()
+    }
+}
+
 pub enum Event {
     DevicesRefreshed(Result<(Vec<Value>, Vec<Value>), String>),
     PackDeleted {
@@ -366,11 +380,19 @@ pub enum Event {
         selection: u64,
         status: Value,
     },
+    SelectionUnconfirmed {
+        id: String,
+        selection: u64,
+        reason: UnconfirmedSwitch,
+    },
+    ExecutionPolicyRequired { id: String, selection: u64, policy: execution_policy::Descriptor },
+    ExecutionPolicyInspected { request: u64, result: Result<execution_policy::Descriptor, String> },
+    ExecutionPolicySaved { request: u64, result: Result<execution_policy::Descriptor, String> },
     PackSelected {
         id: String,
         selection: u64,
         status: Value,
-        bundle: pack_model::Bundle,
+        bundle: Result<pack_model::Bundle, String>,
     },
     PackLoaded {
         id: String,
@@ -379,7 +401,7 @@ pub enum Event {
     },
     PackRecovered {
         id: String,
-        result: Result<(pack_model::Bundle, bool), String>,
+        result: Result<(pack_model::Bundle, bool), SettingsFailure>,
     },
     PackSaved {
         id: String,
@@ -391,7 +413,7 @@ pub enum Event {
         id: String,
         selection: u64,
         edit: Option<u64>,
-        error: String,
+        error: SettingsFailure,
     },
     SettingsAck {
         generation: u64,
@@ -441,6 +463,136 @@ fn deleting_selected_background_does_not_need_a_live_window() {
     assert_eq!(background_binding::read(root).unwrap(), "");
 }
 
+fn pack_settings_job(job: &Job) -> bool {
+    matches!(job, Job::LoadPack { .. } | Job::RecoverPack(_) | Job::WritePack { .. }
+        | Job::ResetPack { .. } | Job::PreviewPack { .. })
+}
+
+fn settings_interleavable(job: &Job) -> bool {
+    match job {
+        Job::Status | Job::Quit => true,
+        Job::Request(request) => matches!(request["action"].as_str(), Some("status" | "pause" | "resume" | "stop")),
+        _ => false,
+    }
+}
+
+fn run_pack_settings_job(root: &Path, preview: &mut PackPreview, job: Job) -> Event {
+    match job {
+        Job::LoadPack { id, selection } => match load_pack(root, &id, preview.ticketed).inspect(|_| preview.settled(&id)) {
+            Ok(bundle) => Event::PackLoaded { id, selection, bundle },
+            Err(error) => Event::PackFailed { id, selection, edit: None, error: error.into() },
+        },
+        Job::RecoverPack(id) => {
+            let result = recover_profile_with(&id, |request| pack_settings_command(root, request, preview.ticketed));
+            if result.is_ok() { preview.settled(&id); }
+            Event::PackRecovered { id, result }
+        }
+        Job::WritePack { id, selection, edit, values, revision } => match pack_request(
+            root, "setPackSettings", &id, Some(values), revision, preview.ticketed).inspect(|_| preview.settled(&id)) {
+            Ok(bundle) => Event::PackSaved { id, selection, edit, bundle },
+            Err(error) => Event::PackFailed { id, selection, edit: Some(edit), error },
+        },
+        Job::ResetPack { id, selection, edit, revision } => match pack_request(
+            root, "resetPackSettings", &id, None, revision, preview.ticketed).inspect(|_| preview.settled(&id)) {
+            Ok(bundle) => Event::PackSaved { id, selection, edit, bundle },
+            Err(error) => Event::PackFailed { id, selection, edit: Some(edit), error },
+        },
+        Job::PreviewPack { id, selection, edit, values, revision } => {
+            let error = preview.send(root, &id, values, revision).err();
+            Event::Previewed { id, selection, edit, error }
+        }
+        _ => unreachable!("not a wallpaper settings job"),
+    }
+}
+
+fn disconnected_settings_event(job: &Job) -> Event {
+    let error = "Wallpaper settings task disconnected; refresh before applying again".to_owned();
+    match job {
+        Job::LoadPack { id, selection } => Event::PackFailed { id: id.clone(), selection: *selection, edit: None, error: error.into() },
+        Job::WritePack { id, selection, edit, .. } | Job::ResetPack { id, selection, edit, .. } =>
+            Event::PackFailed { id: id.clone(), selection: *selection, edit: Some(*edit), error: error.into() },
+        Job::PreviewPack { id, selection, edit, .. } =>
+            Event::Previewed { id: id.clone(), selection: *selection, edit: *edit, error: Some(error) },
+        Job::RecoverPack(id) => Event::PackRecovered { id: id.clone(), result: Err(error.into()) },
+        _ => unreachable!("not a wallpaper settings job"),
+    }
+}
+
+#[derive(Default)]
+struct SettingsConnection {
+    pid: Option<u32>,
+    stopped_pid: Option<u32>,
+    stopped_preview: Option<String>,
+    stop_failed: bool,
+    generation: u64,
+}
+impl SettingsConnection {
+    fn stop(&mut self, preview: &mut PackPreview) {
+        if self.stopped_pid.is_none() && (self.pid.is_some() || preview.ticketed.pid.is_some()) {
+            self.stop_failed = false;
+            self.stopped_preview = preview.pack.take();
+            self.stopped_pid = self.pid.or(preview.ticketed.pid);
+            self.pid = None;
+            self.generation += 1;
+            preview.pack = None;
+            preview.last_write = None;
+            preview.ticketed.blocked = true;
+        }
+    }
+    fn observe(&mut self, event: &Event, preview: &mut PackPreview) {
+        match event {
+            Event::Full { status, .. } | Event::Status(status) | Event::PackSelected { status, .. }
+            | Event::SelectionObserved { status, .. } | Event::SettingsAck { status, .. }
+            | Event::ExclusiveAck { status, .. } => {
+                let pid = status["playerPid"].as_u64().and_then(|p| u32::try_from(p).ok());
+                if status["running"] == false { self.stop(preview); return; }
+                let survived_stop = self.stopped_pid.is_some() && self.stopped_pid == pid;
+                if survived_stop && !(self.stop_failed && status["running"] == true) { return; }
+                if pid.is_some() && (self.stopped_pid.is_some() || self.pid.is_some() && self.pid != pid) {
+                    self.generation += 1;
+                    self.stopped_pid = None;
+                    self.stop_failed = false;
+                    // A failed Stop may leave a previously applied preview on
+                    // the still-live player; keep its restore marker only there.
+                    preview.pack = if survived_stop { self.stopped_preview.take() } else { None };
+                    self.stopped_preview = None;
+                    preview.last_write = None;
+                    preview.ticketed.blocked = false;
+                }
+                if status["asyncPackSettings"] == true {
+                    self.pid = pid;
+                } else if pid.is_some() && self.pid != pid {
+                    self.pid = None;
+                }
+            }
+            Event::ConnectionFailed(_) => {},
+            _ => {}
+        }
+    }
+    fn route(&self, deadline: Option<Instant>) -> SettingsRoute {
+        SettingsRoute { pid: self.pid, deadline, blocked: self.stopped_pid.is_some() }
+    }
+}
+fn publish_worker_event(root: &Path, preview: &mut PackPreview, supported: &mut SettingsConnection,
+                        event: Result<Event, String>, reply: &mpsc::Sender<Event>, repaint: &eframe::egui::Context) {
+    if let Err(error) = &event { storage::log(root, "ERROR", error); }
+    if let Ok(event) = &event {
+        // Correlate preview and save errors without copying profile values or
+        // arbitrary pack/IPC error strings into the manager log.
+        let failure = match event {
+            Event::Previewed { selection, edit, error: Some(_), .. } => Some(("preview", selection, edit)),
+            Event::PackFailed { selection, edit: Some(edit), .. } => Some(("write", selection, edit)),
+            _ => None,
+        };
+        if let Some((stage, selection, edit)) = failure {
+            storage::log(root, "ERROR", &format!("profile stage={stage} selection={selection} edit={edit}"));
+        }
+        preview.record_write(event);
+        supported.observe(event, preview);
+    }
+    let _ = reply.send(event.unwrap_or_else(Event::Error));
+    repaint.request_repaint();
+}
 pub fn worker(
     root: PathBuf,
     repaint: eframe::egui::Context,
@@ -452,21 +604,73 @@ pub fn worker(
         let mut catalog = None::<mpsc::Receiver<LoadedCatalog>>;
         let selections = player_control::SelectionQueue::new(root.clone());
         let mut selection_task = None::<(String, u64, player_control::SelectionTask)>;
+        let mut async_settings = SettingsConnection::default();
+        let mut closing_deadline = None;
+        let mut settings_task = None::<(mpsc::Receiver<(PackPreview, Event)>, Event, u64)>;
+        let mut deferred_jobs = VecDeque::<(Job,u64)>::new();
         loop {
+            if closing_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                if let Some(index) = deferred_jobs.iter().position(|(job,_)| matches!(job,Job::FlushAndQuit { .. })) {
+                    if let Some((Job::FlushAndQuit {done,..},_)) = deferred_jobs.remove(index) {
+                        let _ = done.send(Err("Wallpaper settings close deadline expired; refresh before applying again".into()));
+                        break;
+                    }
+                }
+            }
+            if let Some((task, _, _)) = &settings_task {
+                let result = match task.try_recv() {
+                    Ok(result) => Some(Some(result)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                };
+                if let Some(result) = result {
+                    let (_, fallback, generation) = settings_task.take().expect("settings task");
+                    let event = if let Some((next_preview, event)) = result {
+                        if generation == async_settings.generation {
+                            preview = next_preview;
+                            event
+                        } else {
+                            // A durable save/recovery receipt still describes a
+                            // completed disk write, but a read or preview of the
+                            // retired player cannot certify its replacement.
+                            match event {
+                                Event::Previewed { error: None, .. } | Event::PackLoaded { .. }
+                                | Event::PackRecovered { result: Ok((_, false)), .. } => fallback,
+                                event => event,
+                            }
+                        }
+                    } else { fallback };
+                    publish_worker_event(&root, &mut preview, &mut async_settings, Ok(event), &reply, &repaint);
+                    if generation != async_settings.generation { preview.last_write = None; }
+                }
+            }
             if let Some((id, selection, task)) = &selection_task {
                 let result = match task.result.try_recv() {
                     Ok(result) => Some(result),
                     Err(mpsc::TryRecvError::Empty) => None,
-                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("壁纸加载任务已退出".to_owned().into())),
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err(
+                        player_control::SelectionFailure::unconfirmed(
+                            UnconfirmedSwitch::Unknown, "壁纸加载任务已退出",
+                        ),
+                    )),
                 };
                 if let Some(result) = result {
                     let id = id.clone();
                     let selection = *selection;
                     selection_task = None;
                     let event = match result {
-                        Ok((status, bundle)) => {
+                        Ok(player_control::SelectedPack { status, bundle }) => {
                             preview.pack = None;
+                            if bundle.is_err() {
+                                storage::log(&root, "WARN", &format!("profile stage=after-selection selection={selection}"));
+                            }
                             Event::PackSelected { id, selection, status, bundle }
+                        }
+                        Err(player_control::SelectionFailure { unconfirmed: Some(reason), error, .. }) => {
+                            storage::log(&root, "WARN", &format!(
+                                "selection={selection} pack={id} unconfirmed={reason:?} {error}"
+                            ));
+                            Event::SelectionUnconfirmed { id, selection, reason }
                         }
                         Err(failure) => {
                             if let Some(status) = failure.observed {
@@ -474,12 +678,17 @@ pub fn worker(
                                     id: id.clone(), selection, status,
                                 });
                             }
-                            storage::log(&root, "WARN", &format!("壁纸 {id} 加载失败，{}", failure.error));
-                            Event::PackFailed {
-                                id, selection, edit: None, error: failure.error,
+                            if let Some(policy) = failure.policy {
+                                Event::ExecutionPolicyRequired { id, selection, policy }
+                            } else {
+                                storage::log(&root, "WARN", &format!("壁纸 {id} 加载失败，{}", failure.error));
+                                Event::PackFailed {
+                                    id, selection, edit: None, error: failure.error.into(),
+                                }
                             }
                         }
                     };
+                    async_settings.observe(&event, &mut preview);
                     let _ = reply.send(event);
                     repaint.request_repaint();
                 }
@@ -490,6 +699,7 @@ pub fn worker(
                     Err(mpsc::TryRecvError::Empty) => None,
                     Err(mpsc::TryRecvError::Disconnected) => Some(LoadedCatalog {
                         player_pid: None,
+                        initial_revision: None,
                         packs: local_packs(&root),
                         error: Some("壁纸目录读取任务已退出".into()),
                     }),
@@ -500,20 +710,67 @@ pub fn worker(
                     // earlier catalog request cannot undo a newer selection.
                     let event =
                         full_with_catalog(&root, |request| command(&root, request), Some(loaded));
-                    let _ = reply.send(event.unwrap_or_else(Event::Error));
-                    repaint.request_repaint();
+                    publish_worker_event(&root, &mut preview, &mut async_settings, event, &reply, &repaint);
                 }
             }
-            let job = if catalog.is_some() || selection_task.is_some() {
+            let (job, generation) = if settings_task.is_none() && selection_task.is_none() && !deferred_jobs.is_empty() {
+                deferred_jobs.pop_front().expect("deferred job")
+            } else if catalog.is_some() || selection_task.is_some() || settings_task.is_some() {
                 match rx.recv_timeout(Duration::from_millis(20)) {
-                    Ok(job) => job,
+                    Ok(job) => (job, async_settings.generation),
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             } else {
                 let Ok(job) = rx.recv() else { break };
-                job
+                (job, async_settings.generation)
             };
+            if matches!(&job, Job::FlushAndQuit { .. }) && closing_deadline.is_none() && (async_settings.pid.is_some() || settings_task.is_some() || async_settings.stopped_pid.is_some()) {
+                closing_deadline = Some(Instant::now() + Duration::from_millis(6200));
+            }
+            let stopping = matches!(&job, Job::Request(request) if request["action"] == "stop");
+            if stopping {
+                async_settings.stop(&mut preview);
+            }
+            if pack_settings_job(&job) && (generation != async_settings.generation || async_settings.stopped_pid.is_some()) {
+                let event = disconnected_settings_event(&job);
+                publish_worker_event(&root, &mut preview, &mut async_settings, Ok(event), &reply, &repaint);
+                continue;
+            }
+            // Explicit writes, previews, reads that restore previews, selection,
+            // restart and close stay in order. Only unrelated control jobs may
+            // overtake a ticket wait; the worker mailbox remains serialized.
+            if (settings_task.is_some() || (!deferred_jobs.is_empty() && selection_task.is_some()))
+                && !settings_interleavable(&job) {
+                deferred_jobs.push_back((job,generation));
+                continue;
+            }
+            if pack_settings_job(&job) && async_settings.pid.is_some() {
+                if selection_task.is_some() {
+                    deferred_jobs.push_back((job,generation));
+                    continue;
+                }
+                preview.ticketed = async_settings.route(closing_deadline);
+                if let Job::PreviewPack { id, values, .. } = &job {
+                    if !values.is_empty() {
+                        // A response can be lost after applying the preview.
+                        preview.pack = Some(id.clone());
+                    }
+                }
+                let (completed, pending) = mpsc::channel();
+                let fallback = disconnected_settings_event(&job);
+                let mut next_preview = preview.clone();
+                let task_root = root.clone();
+                thread::spawn(move || {
+                    let event = run_pack_settings_job(&task_root, &mut next_preview, job);
+                    let _ = completed.send((next_preview, event));
+                });
+                settings_task = Some((pending, fallback, generation));
+                continue;
+            }
+            if settings_task.is_none() {
+                preview.ticketed = async_settings.route(closing_deadline);
+            }
             if matches!(&job, Job::Start | Job::Setup { .. } | Job::Migrate(_)) {
                 catalog = None;
             }
@@ -522,8 +779,9 @@ pub fn worker(
                     if let Some((_, _, task)) = &selection_task {
                         task.finish_dispatch();
                     }
-                    let result = preview
-                        .finish(&root, write)
+                    let result = (if generation != async_settings.generation {
+                        Err("Wallpaper playback changed; refresh before applying settings".into())
+                    } else { preview.finish(&root, write) })
                         .inspect_err(|error| storage::log(&root, "ERROR", error));
                     let _ = done.send(result);
                     break;
@@ -575,6 +833,21 @@ pub fn worker(
                     Ok(status) => Event::SettingsAck { generation, status },
                     Err(error) => Event::SettingsFailed { generation, error },
                 }),
+                Job::InspectExecutionPolicy { id, request } => {
+                    let result = command(&root, execution_policy::get_request(&id, None))
+                        .and_then(|reply| execution_policy::decode(&id, reply));
+                    Ok(Event::ExecutionPolicyInspected { request, result })
+                }
+                Job::RestartExecutionPolicy { policy, mode, request } => {
+                    let result = player_control::restart_execution_policy(&root, &policy, mode);
+                    Ok(Event::ExecutionPolicySaved { request, result })
+                }
+                Job::SetExecutionPolicy { policy, mode, request } => {
+                    let result = execution_policy::set_request(&policy, mode, None)
+                        .and_then(|value| command(&root, value))
+                        .and_then(|reply| execution_policy::confirm_choice(&policy, mode, reply));
+                    Ok(Event::ExecutionPolicySaved { request, result })
+                }
                 Job::SelectPack { id, selection } => {
                     // Drop the previous poll and its reply channel before allowing
                     // a new begin to run. In-flight writes still finish in order.
@@ -583,75 +856,8 @@ pub fn worker(
                     selection_task = Some((id, selection, task));
                     continue;
                 }
-                Job::LoadPack { id, selection } => Ok(
-                    match load_pack(&root, &id).inspect(|_| preview.settled(&id)) {
-                        Ok(bundle) => Event::PackLoaded {
-                            id,
-                            selection,
-                            bundle,
-                        },
-                        Err(error) => Event::PackFailed {
-                            id,
-                            selection,
-                            edit: None,
-                            error,
-                        },
-                    },
-                ),
-                Job::RecoverPack(id) => {
-                    let result = recover_profile_with(&id, |request| command(&root, request));
-                    if result.is_ok() {
-                        preview.settled(&id);
-                    }
-                    Ok(Event::PackRecovered { id, result })
-                }
-                Job::WritePack {
-                    id,
-                    selection,
-                    edit,
-                    values,
-                    revision,
-                } => Ok(
-                    match pack_request(&root, "setPackSettings", &id, Some(values), revision)
-                        .inspect(|_| preview.settled(&id))
-                    {
-                        Ok(bundle) => Event::PackSaved {
-                            id,
-                            selection,
-                            edit,
-                            bundle,
-                        },
-                        Err(error) => Event::PackFailed {
-                            id,
-                            selection,
-                            edit: Some(edit),
-                            error,
-                        },
-                    },
-                ),
-                Job::ResetPack {
-                    id,
-                    selection,
-                    edit,
-                    revision,
-                } => Ok(
-                    match pack_request(&root, "resetPackSettings", &id, None, revision)
-                        .inspect(|_| preview.settled(&id))
-                    {
-                        Ok(bundle) => Event::PackSaved {
-                            id,
-                            selection,
-                            edit,
-                            bundle,
-                        },
-                        Err(error) => Event::PackFailed {
-                            id,
-                            selection,
-                            edit: Some(edit),
-                            error,
-                        },
-                    },
-                ),
+                job @ (Job::LoadPack { .. } | Job::RecoverPack(_) | Job::WritePack { .. } | Job::ResetPack { .. }
+                    | Job::PreviewPack { .. }) => Ok(run_pack_settings_job(&root, &mut preview, job)),
                 Job::Start | Job::Full => {
                     if matches!(job, Job::Start)
                         && let Err(error) = start_player(&root)
@@ -677,21 +883,6 @@ pub fn worker(
                     command(&root, request)
                 }))),
                 Job::RefreshDevices => Ok(refresh_devices_with(|request| command(&root, request))),
-                Job::PreviewPack {
-                    id,
-                    selection,
-                    edit,
-                    values,
-                    revision,
-                } => {
-                    let error = preview.send(&root, &id, values, revision).err();
-                    Ok(Event::Previewed {
-                        id,
-                        selection,
-                        edit,
-                        error,
-                    })
-                }
                 Job::Setup {
                     monitor,
                     monitor_identity,
@@ -777,33 +968,16 @@ pub fn worker(
                 }
                 Job::Save(model) => save_calibration(&root, &model).map(Event::Saved),
             };
-            if let Err(error) = &event {
-                storage::log(&root, "ERROR", error);
+            if stopping && matches!(&event, Ok(Event::RequestFailed(_))) {
+                async_settings.stop_failed = true;
             }
-            if let Ok(event) = &event {
-                // Correlate preview and save errors without copying profile values or
-                // arbitrary pack/IPC error strings into the manager log.
-                let failure = match event {
-                    Event::Previewed { selection, edit, error: Some(_), .. } =>
-                        Some(("preview", selection, edit)),
-                    Event::PackFailed { selection, edit: Some(edit), .. } =>
-                        Some(("write", selection, edit)),
-                    _ => None,
-                };
-                if let Some((stage, selection, edit)) = failure {
-                    storage::log(&root, "ERROR", &format!(
-                        "profile stage={stage} selection={selection} edit={edit}"
-                    ));
-                }
-                preview.record_write(event);
-            }
-            let _ = reply.send(event.unwrap_or_else(Event::Error));
-            repaint.request_repaint();
+            publish_worker_event(&root, &mut preview, &mut async_settings, event, &reply, &repaint);
         }
     });
     (tx, events)
 }
 
+#[derive(Clone)]
 struct WriteReceipt {
     id: String,
     selection: u64,
@@ -1083,10 +1257,11 @@ mod migration_transaction_tests {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct PackPreview {
     pack: Option<String>,
     last_write: Option<WriteReceipt>,
+    ticketed: SettingsRoute,
 }
 
 impl PackPreview {
@@ -1109,7 +1284,7 @@ impl PackPreview {
         request["compactReply"] = Value::Bool(true);
         // Older players ignore compactReply and return the complete bundle.
         // Neither reply changes the revision of the persisted draft.
-        check_pack_reply(id, &command(root, request)?)
+        check_pack_reply(id, &pack_settings_command(root, request, self.ticketed).map_err(|e| e.detail)?)
     }
 
     fn settled(&mut self, id: &str) {
@@ -1121,7 +1296,7 @@ impl PackPreview {
     fn restore(&mut self, root: &Path) -> Result<(), String> {
         if let Some(id) = self.pack.as_deref() {
             // The player's read applies the stored profile if this pack is active.
-            load_pack(root, id)?;
+            load_pack(root, id, self.ticketed)?;
             self.pack = None;
         }
         Ok(())
@@ -1140,7 +1315,7 @@ impl PackPreview {
                 selection,
                 edit: Some(edit),
                 error,
-            } => (id, *selection, *edit, Err(error.clone())),
+            } => (id, *selection, *edit, Err(error.detail.clone())),
             _ => return,
         };
         self.last_write = Some(WriteReceipt {
@@ -1175,7 +1350,8 @@ impl PackPreview {
                 &write.id,
                 Some(write.values),
                 revision,
-            )?;
+                self.ticketed,
+            ).map_err(|e| e.detail)?;
             self.settled(&write.id);
         }
         Ok(())
@@ -1202,8 +1378,9 @@ fn decode_pack_reply(id: &str, reply: Value) -> Result<pack_model::Bundle, Strin
     serde_json::from_value(reply).map_err(|e| format!("壁纸配置格式错误：{e}"))
 }
 
-fn load_pack(root: &Path, id: &str) -> Result<pack_model::Bundle, String> {
-    decode_pack_reply(id, command(root, json!({"action":"getPackSettings","id":id}))?)
+fn load_pack(root: &Path, id: &str, ticketed: SettingsRoute) -> Result<pack_model::Bundle, String> {
+    decode_pack_reply(id, pack_settings_command(root, json!({"action":"getPackSettings","id":id}), ticketed)
+        .map_err(|e| e.detail)?)
 }
 
 // Only an explicit stale revision is safe to reconsider. Transport errors can
@@ -1231,11 +1408,11 @@ pub fn damaged_profile_error(error: &str) -> bool {
 
 fn recover_profile_with(
     id: &str,
-    mut request: impl FnMut(Value) -> Result<Value, String>,
-) -> Result<(pack_model::Bundle, bool), String> {
+    mut request: impl FnMut(Value) -> Result<Value, SettingsFailure>,
+) -> Result<(pack_model::Bundle, bool), SettingsFailure> {
     let (reply, recovered) = match request(json!({"action":"getPackSettings","id":id})) {
         Ok(bundle) => (bundle, false),
-        Err(error) if damaged_profile_error(&error) => (
+        Err(error) if damaged_profile_error(&error.detail) => (
             request(json!({"action":"resetPackSettings","id":id}))?,
             true,
         ),
@@ -1250,9 +1427,10 @@ fn pack_request(
     id: &str,
     values: Option<Map<String, Value>>,
     revision: Option<Value>,
-) -> Result<pack_model::Bundle, String> {
+    ticketed: SettingsRoute,
+) -> Result<pack_model::Bundle, SettingsFailure> {
     let request = settings_request(action, id, values, revision);
-    decode_pack_reply(id, command(root, request)?)
+    decode_pack_reply(id, pack_settings_command(root, request, ticketed)?).map_err(Into::into)
 }
 
 fn settings_request(
@@ -1272,39 +1450,49 @@ fn settings_request(
     }
     req
 }
+fn read_local_manifest(path: &Path) -> Option<Value> {
+    use std::io::Read;
+
+    const LIMIT: u64 = 1024 * 1024;
+    // Inspect the opened file rather than stat'ing its path and reopening it.
+    // Keep the original 1 MiB catalog cap even if a file grows during the read.
+    let file = fs::File::open(path).ok()?;
+    let info = file.metadata().ok()?;
+    if !info.is_file() || info.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(info.len() as usize);
+    file.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
 fn local_packs(root: &Path) -> Vec<Value> {
-    let mut packs = BTreeMap::<String, (Value, bool)>::new();
+    let mut packs = BTreeMap::<String, wallpaper_library::Candidates<Value>>::new();
     let configured = storage::Preferences::load(root).wallpapers(root);
     let entries = wallpaper_library::sources(root, configured)
         .into_iter()
-        .flat_map(|(folder, bundled)| {
+        .flat_map(|(folder, library)| {
             fs::read_dir(folder)
                 .into_iter()
                 .flatten()
                 .flatten()
-                .map(move |entry| (entry, bundled))
+                .map(move |entry| (entry, library))
         });
-    for (entry, bundled) in entries {
+    for (entry, library) in entries {
         let dir = entry.path();
         let folder_name = entry.file_name();
         let Some(folder_name) = folder_name.to_str() else {
             continue;
         };
-        if bundled && !wallpaper_library::bundled_id(folder_name) {
+        if !library.allows(folder_name) {
             continue;
         }
-        let file = dir.join("manifest.json");
-        if !dir.is_dir()
-            || fs::metadata(&file)
-                .map(|m| m.len() > 1024 * 1024)
-                .unwrap_or(true)
-        {
+        if !dir.is_dir() {
             continue;
         }
-        let Some(manifest) = fs::read(file)
-            .ok()
-            .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
-        else {
+        let Some(manifest) = read_local_manifest(&dir.join("manifest.json")) else {
             continue;
         };
         let Some(id) = manifest["id"].as_str() else {
@@ -1332,9 +1520,11 @@ fn local_packs(root: &Path) -> Vec<Value> {
                     && dir.join(path).is_file()
             })
         };
-        let native_available =
-            kind == "native" && wallpaper_import::native_catalog_available(&dir, &manifest);
-        let supported = matches!(
+        let Some(candidate) = library.candidate(root, &dir, &manifest) else {
+            continue;
+        };
+        let native_available = kind == "native" && candidate.available;
+        let known_kind = matches!(
             kind,
             "field"
                 | "keycap"
@@ -1345,43 +1535,38 @@ fn local_packs(root: &Path) -> Vec<Value> {
                 | "waterSurface"
                 | "fireworks"
                 | "glassShatter"
-        ) || ((native_available || (media && media_file("background")))
-            && manifest["enabled"] != false);
-        if bundled
-            && (!supported
-                || manifest["enabled"] == false
-                || !wallpaper_library::bundled_manifest(&dir, &manifest))
+        );
+        // Unversioned legacy packs still appear offline when no playable copy exists.
+        let supported = (candidate.available || manifest.get("version").is_none())
+            && (known_kind || native_available || (media && media_file("background")))
+            && manifest["enabled"] != false;
+        if library == wallpaper_library::Library::BundledOnly
+            && (!supported || manifest["enabled"] == false)
         {
             continue;
         }
-        let managed = manifest[wallpaper_library::REVISION]
-            .as_str()
-            .is_some_and(wallpaper_library::valid_revision)
-            || (!bundled && wallpaper_library::legacy_import(root, &dir, id, manifest["abi"] == 2));
-        let row = |id: &str| {
-            let schema_available = if kind == "native" {
-                native_available
-            } else if media {
-                media_file("settings")
-            } else {
-                dir.join("settings.json").is_file()
-            };
-            json!({"id":id,"name":manifest["name"].as_str().unwrap_or(id),
-            "path":dir,"kind":kind,"supported":supported,"schemaAvailable":schema_available})
+        let schema_available = if kind == "native" {
+            native_available
+        } else if media {
+            media_file("settings")
+        } else {
+            dir.join("settings.json").is_file()
         };
-        match packs.entry(id.to_ascii_lowercase()) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert((row(id), managed));
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) if bundled && !slot.get().1 => {
-                let stored_id = slot.get().0["id"].as_str().unwrap_or(id);
-                let bundled_row = row(stored_id);
-                slot.insert((bundled_row, false));
-            }
-            _ => {}
-        }
+        let row = json!({"name":manifest["name"].as_str().unwrap_or(id),
+            "path":dir,"kind":kind,"supported":supported,"schemaAvailable":schema_available});
+        packs
+            .entry(id.to_ascii_lowercase())
+            .or_default()
+            .consider(candidate, row);
     }
-    let mut packs: Vec<_> = packs.into_values().map(|(row, _)| row).collect();
+    let mut packs: Vec<_> = packs
+        .into_values()
+        .filter_map(wallpaper_library::Candidates::selected)
+        .map(|(id, mut row)| {
+            row["id"] = Value::String(id);
+            row
+        })
+        .collect();
     packs.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     packs
 }
@@ -1480,46 +1665,28 @@ fn configure_first_run(
 
 fn default_wallpaper_error(root: &Path, error: &str) -> Event {
     storage::log(root, "WARN", &format!("默认壁纸未能加载，{error}"));
-    Event::Error("设备已保存，默认壁纸未能加载。你可以在壁纸库选择壁纸。".into())
+    let notice = player_control::describe_worker_failure(error)
+        .unwrap_or("设备已保存，默认壁纸未能加载。你可以在壁纸库选择壁纸。");
+    Event::Error(notice.into())
 }
 
 fn load_first_run_wallpaper(root: &Path, playback: &Value) -> Result<(), String> {
-    let pid = playback["playerPid"]
-        .as_u64()
-        .ok_or("播放器未报告进程 ID")?;
-    let select = |id| {
-        if playback["asyncWallpaperSelection"] == true {
-            player_control::select_default(root, id, pid)
-        } else {
-            command_timeout(
-                root,
-                json!({"action":"selectPack","id":id,"onlyIfEmpty":true,"expectedPlayerPid":pid}),
-                Duration::from_secs(12),
-            )
-        }
-    };
-    if let Err(error) = select("paintball-native") {
-        // A timed-out selection may still have succeeded. Only fall back after
-        // the same player has replied and confirmed it has no active wallpaper.
-        let observed = command(root, json!({"action":"status","expectedPlayerPid":pid}))
-            .map_err(|reason| format!("{error}。无法确认播放器状态：{reason}"))?;
-        if observed["packId"].as_str() == Some("") && observed["restoringWallpaper"] != true {
-            // The default and black hole both need DX12. Give first-run users
-            // a chance to get a picture on DX11 without changing GPU settings.
-            let fallback = if wallpaper_library::sources(root, storage::Preferences::load(root).wallpapers(root))
-                .iter()
-                .any(|(dir, _)| dir.join("fluid-pixel-cursor/manifest.json").is_file())
-            {
-                "fluid-pixel-cursor"
-            } else {
-                "black-hole"
-            };
-            storage::log(root, "WARN", &format!("默认壁纸未能加载，尝试 {fallback}，{error}"));
-            select(fallback)
-                .map_err(|fallback| format!("{error}。加载备用壁纸失败：{fallback}"))?;
-        }
+    // Policy-aware setup leaves the native basic feedback intact. Starting the
+    // historical default DLL would create an executable selection without a user choice.
+    if playback["executionPolicyVersion"] == 1 {
+        return Ok(());
     }
-    Ok(())
+    player_control::select_first_available(root, playback, "paintball-native", || {
+        // The default and black hole both need DX12. Prefer DX11 when available.
+        if wallpaper_library::sources(root, storage::Preferences::load(root).wallpapers(root))
+            .iter()
+            .any(|(dir, _)| dir.join("fluid-pixel-cursor/manifest.json").is_file())
+        {
+            "fluid-pixel-cursor"
+        } else {
+            "black-hole"
+        }
+    })
 }
 
 fn refresh_devices_with(request: impl FnOnce(Value) -> Result<Value, String>) -> Event {
@@ -1558,27 +1725,45 @@ fn full_with<F: FnMut(Value) -> Result<Value, String>>(
 
 struct LoadedCatalog {
     player_pid: Option<u64>,
+    initial_revision: Option<String>,
     packs: Vec<Value>,
     error: Option<String>,
+}
+
+impl LoadedCatalog {
+    fn crossed_legacy_update(&self, status: &Value) -> bool {
+        // Without a target revision, a pending flag from before a switch
+        // cannot tell us whether another update is already available.
+        self.player_pid == status["playerPid"].as_u64()
+            && self.initial_revision.as_deref() != status["importedRevision"].as_str()
+            && self.packs.iter().any(|pack| {
+                pack["id"] == status["packId"] && pack["importUpdatePending"] == true
+                    && pack["importedRevision"].is_null()
+            })
+    }
+}
+
+fn catalog_or_local(
+    root: &Path,
+    connected: bool,
+    request: &mut impl FnMut(Value) -> Result<Value, String>,
+) -> (Vec<Value>, Option<String>) {
+    if !connected {
+        return (local_packs(root), None);
+    }
+    match player_catalog(request) {
+        Ok(packs) => (packs, None),
+        Err(error) => (local_packs(root), Some(error)),
+    }
 }
 
 fn load_catalog(root: &Path) -> LoadedCatalog {
     let mut request = |request| command(root, request);
     let status = request(json!({"action":"status"}));
-    let player_pid = status
-        .as_ref()
-        .ok()
-        .and_then(|status| status["playerPid"].as_u64());
-    let (packs, error) = if status.is_ok() {
-        match player_catalog(&mut request) {
-            Ok(packs) => (packs, None),
-            Err(error) => (local_packs(root), Some(error)),
-        }
-    } else {
-        (local_packs(root), None)
-    };
+    let (packs, error) = catalog_or_local(root, status.is_ok(), &mut request);
     LoadedCatalog {
-        player_pid,
+        player_pid: status.as_ref().ok().and_then(|s| s["playerPid"].as_u64()),
+        initial_revision: status.as_ref().ok().and_then(|s| s["importedRevision"].as_str()).map(str::to_owned),
         packs,
         error,
     }
@@ -1593,6 +1778,7 @@ fn full_with_catalog<F: FnMut(Value) -> Result<Value, String>>(
         Ok(status) => (status, None),
         Err(error) => (json!({"running":false}), Some(error)),
     };
+    let loaded = loaded.filter(|scan| !scan.crossed_legacy_update(&status));
     let (packs, catalog_error) = if let Some(loaded) = loaded {
         if loaded.player_pid == status["playerPid"].as_u64() {
             (loaded.packs, loaded.error)
@@ -1602,13 +1788,8 @@ fn full_with_catalog<F: FnMut(Value) -> Result<Value, String>>(
                 .then(|| "播放器已重启，请重新刷新壁纸目录".into());
             (local_packs(root), error)
         }
-    } else if connection_error.is_none() {
-        match player_catalog(&mut request) {
-            Ok(packs) => (packs, None),
-            Err(error) => (local_packs(root), Some(error)),
-        }
     } else {
-        (local_packs(root), None)
+        catalog_or_local(root, connection_error.is_none(), &mut request)
     };
     let (monitors, devices, palettes) = if connection_error.is_none() {
         let mut list = |action| match request(json!({"action":action})) {
@@ -1799,11 +1980,7 @@ pub fn validate_points(points: &BTreeMap<String, Point>, order: &[String]) -> Re
     }
     for code in order {
         let p = points.get(code).ok_or_else(|| format!("缺少键位 {code}"))?;
-        if !p.x.is_finite()
-            || !p.y.is_finite()
-            || !(0.0..=1.0).contains(&p.x)
-            || !(0.0..=1.0).contains(&p.y)
-        {
+        if !(0.0..=1.0).contains(&p.x) || !(0.0..=1.0).contains(&p.y) {
             return Err(format!("键位 {code} 的坐标越界"));
         }
     }
@@ -1955,6 +2132,10 @@ where
     Ok(saved)
 }
 pub fn atomic_replace(source: &Path, target: &Path) -> Result<(), String> {
+    atomic_replace_io(source, target).map_err(|e| e.to_string())
+}
+
+fn atomic_replace_io(source: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -1965,13 +2146,13 @@ pub fn atomic_replace(source: &Path, target: &Path) -> Result<(), String> {
         let a: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
         let b: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
         if unsafe { MoveFileExW(a.as_ptr(), b.as_ptr(), 1 | 8) } == 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(std::io::Error::last_os_error());
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        fs::rename(source, target).map_err(|e| e.to_string())
+        fs::rename(source, target)
     }
 }
 
@@ -2002,6 +2183,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn policy_aware_setup_leaves_basic_feedback_without_selecting_a_dll() {
+        // The root deliberately has no player or pipe; no launch, selection or
+        // status request is needed until a user explicitly chooses a wallpaper.
+        let root = tempfile::tempdir().unwrap();
+        let playback = json!({"running":true,"packId":"","executionPolicyVersion":1});
+        load_first_run_wallpaper(root.path(), &playback).unwrap();
+        assert!(!root.path().join("data").exists());
+    }
+
     #[cfg(windows)]
     #[test]
     fn failed_setup_uses_a_dx11_fallback_only_if_the_original_player_is_idle() {
@@ -2013,7 +2204,7 @@ mod tests {
             let pid = std::process::id();
             let status = json!({"playerPid":pid, "runtimeRoot":root.path(),"packId":active,"restoringWallpaper":restoring});
             let mut replies = vec![
-                Some(json!({"ok":false,"error":"DX12 failed"})),
+                Some(json!({"ok":false,"error":"No compatible Direct3D 12 graphics adapter"})),
                 Some(json!({"ok":true,"result":status})),
             ];
             if fallback {
@@ -2031,6 +2222,152 @@ mod tests {
                 assert_eq!(requests[2]["expectedPlayerPid"], pid);
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_stops_after_appcontainer_failure_and_explains_how_to_retry() {
+        for asynchronous in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let status = json!({
+                "playerPid":std::process::id(), "runtimeRoot":root.path(), "packId":"",
+                "asyncWallpaperSelection":asynchronous, "wallpaperSelectionReplay":asynchronous,
+                "restoringWallpaper":false
+            });
+            let before = status.clone();
+            let failure = "Create wallpaper AppContainer (HRESULT -2147023143)";
+            let server = pipe_client::test_server::spawn_responses(
+                runtime_identity::installation_endpoint(root.path()).unwrap(),
+                if asynchronous { 5 } else { 3 },
+                move |request| {
+                    let result = match request["action"].as_str().unwrap() {
+                        "status" => before.clone(),
+                        "selectPack" => return Some(json!({"ok":false, "error":failure})),
+                        "beginWallpaperSelection" => json!({
+                            "state":"loading", "requestId":7, "clientRequestId":request["clientRequestId"]
+                        }),
+                        "wallpaperSelection" => json!({
+                            "state":"failed", "requestId":7, "error":failure,
+                            "clientRequestId":request["clientRequestId"]
+                        }),
+                        action => panic!("unexpected request {action}"),
+                    };
+                    Some(json!({"ok":true,"result":result}))
+                },
+            );
+            let failure = load_first_run_wallpaper(root.path(), &status).unwrap_err();
+            // A normal status poll must be next, not another attempt to start a worker.
+            let poll = command(root.path(), json!({"action":"status","poll":true}));
+            let requests = server.join().unwrap();
+            assert_eq!(requests.last().unwrap()["poll"], true, "{requests:?}");
+            poll.unwrap();
+            let Event::Error(message) = default_wallpaper_error(root.path(), &failure) else {
+                panic!("missing setup failure notice")
+            };
+            assert!(message.contains("隔离环境") && message.contains("重试"), "{message}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_fallback_requires_a_confirmed_compatible_failure() {
+        for (state, detail, fallback) in [
+            ("unknown", "", false),
+            ("failed", "Windows session is ending", false),
+            ("failed", "Wallpaper worker timed out operation=Render", false),
+            ("failed", "Wallpaper is not available", true),
+            ("failed", "0x887A0004 operation=Initialize last_phase=D3D12Device", true),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let status = json!({
+                "playerPid":std::process::id(), "runtimeRoot":root.path(), "packId":"",
+                "asyncWallpaperSelection":true, "wallpaperSelectionReplay":true,
+                "restoringWallpaper":false
+            });
+            let empty = status.clone();
+            let server = pipe_client::test_server::spawn_responses(
+                runtime_identity::installation_endpoint(root.path()).unwrap(),
+                if fallback { 7 } else { 5 },
+                move |request| {
+                    let result = match request["action"].as_str().unwrap() {
+                        "status" => empty.clone(),
+                        "beginWallpaperSelection" if request["id"] == "paintball-native" => json!({
+                            "state":"loading","requestId":7,"clientRequestId":request["clientRequestId"]
+                        }),
+                        "wallpaperSelection" => json!({
+                            "state":state,"requestId":7,"clientRequestId":request["clientRequestId"],
+                            "error":detail
+                        }),
+                        "beginWallpaperSelection" => json!({
+                            "state":"skipped","clientRequestId":request["clientRequestId"]
+                        }),
+                        action => panic!("unexpected request {action}"),
+                    };
+                    Some(json!({"ok":true,"result":result}))
+                },
+            );
+            let result = load_first_run_wallpaper(root.path(), &status);
+            let poll = command(root.path(), json!({"action":"status","poll":true}));
+            assert_eq!(result.is_ok(), fallback, "{state} {detail}");
+            let requests = server.join().unwrap();
+            assert_eq!(requests.last().unwrap()["poll"], true, "{state} {detail} {requests:?}");
+            poll.unwrap();
+            assert_eq!(requests.iter().filter(|r| r["action"] == "beginWallpaperSelection").count(),
+                       if fallback { 2 } else { 1 });
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_does_not_retry_on_a_replacement_player() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let other = json!({"playerPid":pid+1, "runtimeRoot":root.path(), "packId":""});
+        let server = pipe_client::test_server::spawn_script(
+            runtime_identity::installation_endpoint(root.path()).unwrap(),
+            vec![
+                Some(json!({"ok":false, "error":"DX12 failed"})),
+                Some(json!({"ok":true, "result":other})),
+            ],
+            |_| {},
+        );
+        let error = load_first_run_wallpaper(root.path(), &json!({"playerPid":pid})).unwrap_err();
+        assert_eq!(error, "播放器实例已变化");
+        assert_eq!(server.join().unwrap()[1]["expectedPlayerPid"], pid);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unknown_selection_is_neither_a_confirmed_wallpaper_nor_a_rejection() {
+        let root = tempfile::tempdir().unwrap();
+        let status = json!({
+            "playerPid":std::process::id(), "runtimeRoot":root.path(), "packId":"a",
+            "asyncWallpaperSelection":true, "wallpaperSelectionReplay":true
+        });
+        let server = pipe_client::test_server::spawn_responses(
+            runtime_identity::installation_endpoint(root.path()).unwrap(), 3, move |request| {
+                let result = match request["action"].as_str().unwrap() {
+                    "status" => status.clone(),
+                    "beginWallpaperSelection" => json!({
+                        "state":"loading", "requestId":1, "clientRequestId":request["clientRequestId"]
+                    }),
+                    "wallpaperSelection" => json!({
+                        "state":"unknown", "clientRequestId":request["clientRequestId"]
+                    }),
+                    action => panic!("unexpected {action}"),
+                };
+                Some(json!({"ok":true, "result":result}))
+            },
+        );
+        let (jobs, events) = worker(root.path().into(), eframe::egui::Context::default());
+        jobs.send(Job::SelectPack { id:"b".into(), selection:5 }).unwrap();
+        let event = events.recv_timeout(Duration::from_secs(4)).unwrap();
+        jobs.send(Job::Quit).unwrap();
+        assert!(matches!(event, Event::SelectionUnconfirmed {
+            id, selection: 5, reason: UnconfirmedSwitch::Unknown,
+        } if id == "b"));
+        let calls = server.join().unwrap();
+        assert_eq!(calls[1]["clientRequestId"], calls[2]["clientRequestId"]);
     }
 
     #[cfg(windows)]
@@ -2190,6 +2527,486 @@ mod tests {
     }
 
     #[cfg(windows)]
+    fn switch_same_id_after_failed_read(retry_reply: Value) -> Event {
+        let root = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let before = json!({
+            "running":true, "playerPid":pid, "runtimeRoot":root.path(),
+            "packId":"a", "importedRevision":"old", "asyncWallpaperSelection":true
+        });
+        let mut active = before.clone();
+        active["importedRevision"] = json!("new");
+        let endpoint = runtime_identity::installation_endpoint(root.path()).unwrap();
+        let server = pipe_client::test_server::spawn_script(
+            endpoint,
+            vec![
+                Some(json!({"ok":true,"result":before})),
+                Some(json!({"ok":true,"result":{"state":"ready","requestId":1,"playback":active}})),
+                Some(json!({"ok":false,"error":"profile temporarily unavailable"})),
+                Some(retry_reply),
+            ],
+            |_| {},
+        );
+        let (jobs, events) = worker(root.path().to_owned(), eframe::egui::Context::default());
+        jobs.send(Job::SelectPack { id: "a".into(), selection: 7 }).unwrap();
+        let reply = events.recv_timeout(Duration::from_secs(4)).unwrap();
+        jobs.send(Job::Quit).unwrap();
+        assert!(matches!(reply, Event::PackSelected { selection: 7, .. }),
+            "settings read failure must not undo a confirmed selection");
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1]["action"], "beginWallpaperSelection");
+        for read in &requests[2..] {
+            assert_eq!(read["action"], "getPackSettings");
+            assert_eq!(read["expectedPlayerPid"], pid);
+        }
+        reply
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn confirmed_same_id_switch_survives_a_failed_settings_read() {
+        let settings = json!({"packId":"a","schema":{},"values":{"any":73}});
+        let reply = switch_same_id_after_failed_read(json!({"ok":true,"result":settings}));
+        let Event::PackSelected { status, bundle, .. } = reply else { panic!() };
+        assert_eq!(status["importedRevision"], "new");
+        assert_eq!(bundle.unwrap().values["any"], 73);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn confirmed_same_id_switch_is_kept_even_if_settings_stay_unavailable() {
+        let reply = switch_same_id_after_failed_read(json!({"ok":false,"error":"unavailable"}));
+        let Event::PackSelected { status, bundle, .. } = reply else { panic!() };
+        assert_eq!(status["importedRevision"], "new");
+        assert_eq!(bundle.unwrap_err(), "unavailable");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_settings_keeps_control_jobs_live_and_writes_ordered() {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let root = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let status = json!({"running":true,"playerPid":pid,"runtimeRoot":root.path(),
+                            "packId":"a","asyncPackSettings":true,"paused":false});
+        let endpoint = runtime_identity::installation_endpoint(root.path()).unwrap();
+        let (began, accepted) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let allow_ready = release.clone();
+        let mut paused = false;
+        let mut first = None::<Value>;
+        let mut saved = false;
+        let server = pipe_client::test_server::spawn_responses_until(endpoint, 80, Some("testDone"), move |request| {
+            let ok = |result: Value| Some(json!({"ok":true,"result":result}));
+            let ticket = &request["clientSettingsRequestId"];
+            let response = match request["action"].as_str().unwrap_or_default() {
+                "status" => {
+                    let mut state = status.clone(); state["paused"] = json!(paused); state
+                }
+                "setPackSettings" => {
+                    began.send(()).unwrap();
+                    if ticket.as_str().is_none() {
+                        return Some(json!({"ok":false,"error":"fixture requires a settings ticket"}));
+                    }
+                    assert_eq!(request["expectedPlayerPid"], pid);
+                    assert_eq!(request["id"], "a");
+                    assert_eq!(request["expectedRevision"], 1);
+                    assert_eq!(request["values"], json!({"gain":2}));
+                    assert!(first.replace(ticket.clone()).is_none());
+                    json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket})
+                }
+                "packSettingsRequest" => {
+                    assert_eq!(Some(ticket), first.as_ref());
+                    if allow_ready.load(Ordering::Acquire) {
+                        assert!(paused);
+                        saved = true;
+                        json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                               "bundle":{"packId":"a","schema":{},"values":{"gain":2},"revision":2}})
+                    } else {
+                        json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket})
+                    }
+                }
+                "pause" => {
+                    paused = true;
+                    let mut state = status.clone(); state["paused"] = json!(true); state
+                }
+                "resetPackSettings" => {
+                    assert!(saved && ticket.as_str().is_some());
+                    assert_eq!(request["expectedRevision"], 2);
+                    json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                           "bundle":{"packId":"a","schema":{},"values":{"gain":1},"revision":3}})
+                }
+                "previewPackSettings" => {
+                    assert!(saved && ticket.as_str().is_some());
+                    assert_eq!(request["compactReply"], true);
+                    json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                           "bundle":{"packId":"a","revision":4}})
+                }
+                "testDone" => json!({}),
+                other => panic!("unexpected {other}"),
+            };
+            ok(response)
+        });
+        let (jobs, events) = worker(root.path().to_owned(), eframe::egui::Context::default());
+        jobs.send(Job::Status).unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), Event::Status(_)));
+        jobs.send(Job::WritePack { id:"a".into(), selection:7, edit:8,
+            values:Map::from_iter([("gain".into(),json!(2))]), revision:Some(json!(1)) }).unwrap();
+        accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+        jobs.send(Job::ResetPack { id:"a".into(), selection:7, edit:9, revision:Some(json!(2)) }).unwrap();
+        jobs.send(Job::Request(json!({"action":"pause"}))).unwrap();
+        let paused = events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(matches!(paused, Event::Status(status) if status["paused"] == true),
+                "pause must be delivered before settings terminal receipt");
+        release.store(true, Ordering::Release);
+        for (edit, revision) in [(8, 2), (9, 3)] {
+            assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),
+                Event::PackSaved { id, selection:7, edit:received, bundle }
+                if id == "a" && received == edit && bundle.revision == json!(revision)));
+        }
+        jobs.send(Job::PreviewPack { id:"a".into(), selection:7, edit:10,
+            values:Map::from_iter([("gain".into(),json!(2))]), revision:Some(json!(3)) }).unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),
+            Event::Previewed { id, selection:7, edit:10, error:None } if id == "a"));
+        jobs.send(Job::Quit).unwrap();
+        command(root.path(), json!({"action":"testDone"})).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.iter().filter(|r| r["action"] == "setPackSettings").count(), 1);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn settings_failure_keeps_the_player_detail_independent_of_persistence() {
+        for (persisted, detail) in [
+            (Some(true), "无法恢复播放"),
+            (Some(true), "stale revision"),
+            (Some(false), "cannot write"),
+            (None, "Wallpaper settings were saved but playback failed; refresh: unexpected"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let status = json!({"running":true, "playerPid":pid, "runtimeRoot":root.path(),
+                                "packId":"a", "asyncPackSettings":true});
+            let endpoint = runtime_identity::installation_endpoint(root.path()).unwrap();
+            let server = pipe_client::test_server::spawn_responses_until(endpoint, 12, Some("testDone"), move |r| {
+                let reply = match r["action"].as_str().unwrap() {
+                    "status" => status.clone(),
+                    "setPackSettings" => {
+                        let mut failure = json!({"state":"failed", "packId":"a", "error":detail,
+                                                 "clientSettingsRequestId":r["clientSettingsRequestId"]});
+                        if let Some(saved) = persisted {
+                            failure["persisted"] = json!(saved);
+                        }
+                        failure
+                    }
+                    "testDone" => json!({}),
+                    other => panic!("unexpected {other}"),
+                };
+                Some(json!({"ok":true, "result":reply}))
+            });
+            let (jobs, events) = worker(root.path().to_owned(), eframe::egui::Context::default());
+            jobs.send(Job::Status).unwrap();
+            assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(), Event::Status(_)));
+            jobs.send(Job::WritePack { id:"a".into(), selection:7, edit:8,
+                values:Map::from_iter([("gain".into(), json!(2))]), revision:Some(json!(1)) }).unwrap();
+            let event = events.recv_timeout(Duration::from_secs(3)).unwrap();
+            jobs.send(Job::Quit).unwrap();
+            command(root.path(), json!({"action":"testDone"})).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.iter().filter(|r| r["action"] == "setPackSettings").count(), 1);
+            let Event::PackFailed { selection:7, edit:Some(8), error, .. } = event else { panic!("expected failure") };
+            assert_eq!(error.detail, detail);
+            assert_eq!(error.persisted, persisted);
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn settings_transport_receipts_never_replay_ambiguous_begin() {
+        for mode in ["lost-ready", "lost-unknown", "legacy", "foreign-ticket", "foreign-pack"] {
+            let root = tempfile::tempdir().unwrap();
+            let pid = std::process::id();
+            let status = json!({"running":true,"playerPid":pid,"runtimeRoot":root.path(),
+                                "packId":"a","asyncPackSettings":mode!="legacy"});
+            let endpoint = runtime_identity::installation_endpoint(root.path()).unwrap();
+            let mut first = None::<Value>;
+            let server = pipe_client::test_server::spawn_responses_until(endpoint, 20, Some("testDone"), move |request| {
+                let ticket = &request["clientSettingsRequestId"];
+                let response = match request["action"].as_str().unwrap() {
+                    "status" => status.clone(),
+                    "setPackSettings" => {
+                        assert_eq!(request["expectedPlayerPid"], pid);
+                        assert!(first.replace(ticket.clone()).is_none(), "begin replayed");
+                        match mode {
+                            "legacy" => {
+                                assert!(ticket.is_null());
+                                json!({"packId":"a","revision":2})
+                            }
+                            "lost-ready" | "lost-unknown" => return None,
+                            "foreign-ticket" => json!({"state":"ready","packId":"a","clientSettingsRequestId":"foreign","bundle":{"packId":"a"}}),
+                            "foreign-pack" => json!({"state":"ready","packId":"b","clientSettingsRequestId":ticket,"bundle":{"packId":"b"}}),
+                            _ => unreachable!(),
+                        }
+                    }
+                    "packSettingsRequest" => {
+                        assert_eq!(Some(ticket), first.as_ref());
+                        if mode == "lost-ready" {
+                            json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,"bundle":{"packId":"a","revision":2}})
+                        } else { json!({"state":"unknown","clientSettingsRequestId":ticket}) }
+                    }
+                    "testDone" => json!({}),
+                    other => panic!("unexpected {other}"),
+                };
+                Some(json!({"ok":true,"result":response}))
+            });
+            let result = pack_settings_command(root.path(), json!({"action":"setPackSettings","id":"a","values":{"gain":2}}),
+                SettingsRoute {pid:Some(pid), ..Default::default()});
+            assert_eq!(result.is_ok(), matches!(mode,"legacy"|"lost-ready"), "{mode}: {result:?}");
+            command(root.path(), json!({"action":"testDone"})).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.iter().filter(|r|r["action"]=="setPackSettings").count(),1);
+            assert_eq!(requests.iter().filter(|r|r["action"]=="packSettingsRequest").count(),
+                usize::from(matches!(mode,"lost-ready"|"lost-unknown")));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_preview_stop_rejects_queued_write_before_new_player() {
+        let root = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let status = json!({"running":true,"playerPid":pid,"runtimeRoot":root.path(),"packId":"a","asyncPackSettings":true});
+        let endpoint = runtime_identity::installation_endpoint(root.path()).unwrap();
+        let (began, accepted) = mpsc::channel();
+        let mut stopped = false;
+        let server = pipe_client::test_server::spawn_responses_until(endpoint, 80, Some("testDone"), move |request| {
+            let ticket = &request["clientSettingsRequestId"];
+            let response = match request["action"].as_str().unwrap() {
+                "status" if stopped => { let mut s = status.clone(); s["playerPid"]=json!(pid+1); s },
+                "status" => status.clone(),
+                "previewPackSettings" => {
+                    began.send(()).unwrap();
+                    json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket})
+                }
+                "packSettingsRequest" if stopped =>
+                    json!({"state":"cancelled","packId":"a","clientSettingsRequestId":ticket,"error":"Stopped"}),
+                "packSettingsRequest" => json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket}),
+                "stop" => { stopped = true; json!({"running":false}) },
+                "setPackSettings" | "getPackSettings" => panic!("old settings dispatched after stop"),
+                "testDone" => json!({}),
+                other => panic!("unexpected {other}"),
+            };
+            Some(json!({"ok":true,"result":response}))
+        });
+        let (jobs, events) = worker(root.path().to_owned(), eframe::egui::Context::default());
+        jobs.send(Job::Status).unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),Event::Status(_)));
+        let values = Map::from_iter([("gain".into(),json!(2))]);
+        jobs.send(Job::PreviewPack { id:"a".into(),selection:7,edit:1,values:values.clone(),revision:Some(json!(1)) }).unwrap();
+        accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+        jobs.send(Job::WritePack { id:"a".into(),selection:7,edit:2,values,revision:Some(json!(1)) }).unwrap();
+        jobs.send(Job::Request(json!({"action":"stop"}))).unwrap();
+        jobs.send(Job::Status).unwrap();
+        let mut failed = false;
+        let mut replaced = false;
+        for _ in 0..4 {
+            match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                Event::PackFailed { edit:Some(2),.. } => failed=true,
+                Event::Status(s) if s["playerPid"]==pid+1 => replaced=true,
+                _ => {}
+            }
+        }
+        assert!(failed && replaced);
+        jobs.send(Job::Quit).unwrap();
+        command(root.path(),json!({"action":"testDone"})).unwrap();
+        let requests=server.join().unwrap();
+        assert!(!requests.iter().any(|r|r["action"]=="setPackSettings"||r["action"]=="getPackSettings"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replaced_player_never_completes_old_ephemeral_settings_as_success() {
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        for operation in ["previewPackSettings","getPackSettings","setPackSettings"] {
+            let root=tempfile::tempdir().unwrap();
+            let pid=std::process::id();
+            let status=json!({"running":true,"playerPid":pid,"runtimeRoot":root.path(),"packId":"a","asyncPackSettings":true});
+            let endpoint=runtime_identity::installation_endpoint(root.path()).unwrap();
+            let (began,accepted)=mpsc::channel();
+            let replaced=Arc::new(AtomicBool::new(false));
+            let replacement=replaced.clone();
+            let ready=Arc::new(AtomicBool::new(false));
+            let allow_ready=ready.clone();
+            let server=pipe_client::test_server::spawn_responses_until(endpoint,80,Some("testDone"),move |request| {
+                let ticket=&request["clientSettingsRequestId"];
+                let response=match request["action"].as_str().unwrap() {
+                    "status" => {
+                        let mut state=status.clone();
+                        if replacement.load(Ordering::Acquire){state["playerPid"]=json!(pid+1);}
+                        state
+                    }
+                    action if action==operation=>{
+                        began.send(()).unwrap();
+                        json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket})
+                    }
+                    "packSettingsRequest"=>{
+                        if allow_ready.load(Ordering::Acquire) {
+                            json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                                   "bundle":{"packId":"a","schema":{},"values":{"gain":2},"revision":2}})
+                        } else { json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket}) }
+                    }
+                    "testDone"=>json!({}),
+                    other=>panic!("unexpected {other}"),
+                };
+                Some(json!({"ok":true,"result":response}))
+            });
+            let (jobs,events)=worker(root.path().to_owned(),eframe::egui::Context::default());
+            jobs.send(Job::Status).unwrap();
+            assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),Event::Status(_)));
+            let values=Map::from_iter([("gain".into(),json!(2))]);
+            jobs.send(match operation {
+                "previewPackSettings"=>Job::PreviewPack{id:"a".into(),selection:7,edit:1,values,revision:Some(json!(1))},
+                "getPackSettings"=>Job::LoadPack{id:"a".into(),selection:7},
+                _=>Job::WritePack{id:"a".into(),selection:7,edit:1,values,revision:Some(json!(1))},
+            }).unwrap();
+            accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+            replaced.store(true,Ordering::Release);
+            jobs.send(Job::Status).unwrap();
+            assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),Event::Status(s) if s["playerPid"]==pid+1));
+            ready.store(true,Ordering::Release);
+            let terminal=events.recv_timeout(Duration::from_secs(3)).unwrap();
+            jobs.send(Job::Quit).unwrap();
+            command(root.path(),json!({"action":"testDone"})).unwrap();
+            server.join().unwrap();
+            match operation {
+                "previewPackSettings"=>assert!(matches!(terminal,Event::Previewed{edit:1,error:Some(_),..})),
+                "getPackSettings"=>assert!(matches!(terminal,Event::PackFailed{selection:7,edit:None,..})),
+                _=>assert!(matches!(terminal,Event::PackSaved{edit:1,..})),
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_stop_never_replays_old_edits_but_fresh_running_status_recovers() {
+        let root=tempfile::tempdir().unwrap();
+        let pid=std::process::id();
+        let status=json!({"running":true,"playerPid":pid,"runtimeRoot":root.path(),"packId":"a","asyncPackSettings":true});
+        let endpoint=runtime_identity::installation_endpoint(root.path()).unwrap();
+        let (began,accepted)=mpsc::channel();
+        let mut stop_failed=false;
+        let server=pipe_client::test_server::spawn_responses_until(endpoint,80,Some("testDone"),move |request| {
+            let ticket=&request["clientSettingsRequestId"];
+            let response=match request["action"].as_str().unwrap() {
+                "status"=>status.clone(),
+                "previewPackSettings"=>{
+                    began.send(()).unwrap();
+                    json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket})
+                }
+                "packSettingsRequest" if stop_failed=>
+                    json!({"state":"failed","packId":"a","clientSettingsRequestId":ticket,"error":"Cancelled fixture"}),
+                "packSettingsRequest"=>json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket}),
+                "stop"=>{ stop_failed=true; return Some(json!({"ok":false,"error":"Stop not accepted"})); },
+                "setPackSettings"=>{
+                    assert_eq!(request["values"],json!({"gain":1}),"superseded edit replayed");
+                    json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                           "bundle":{"packId":"a","schema":{},"values":{"gain":1},"revision":2}})
+                }
+                "testDone"=>json!({}),
+                other=>panic!("unexpected {other}"),
+            };
+            Some(json!({"ok":true,"result":response}))
+        });
+        let (jobs,events)=worker(root.path().to_owned(),eframe::egui::Context::default());
+        jobs.send(Job::Status).unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),Event::Status(_)));
+        let old_values=Map::from_iter([("gain".into(),json!(2))]);
+        jobs.send(Job::PreviewPack{id:"a".into(),selection:7,edit:1,values:old_values.clone(),revision:Some(json!(1))}).unwrap();
+        accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+        jobs.send(Job::WritePack{id:"a".into(),selection:7,edit:2,values:old_values,revision:Some(json!(1))}).unwrap();
+        jobs.send(Job::Request(json!({"action":"stop"}))).unwrap();
+        jobs.send(Job::Status).unwrap();
+        let mut old_failed=false;
+        let mut stop_rejected=false;
+        let mut fresh_status=false;
+        for _ in 0..4 {
+            match events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                Event::PackFailed{edit:Some(2),..}=>old_failed=true,
+                Event::RequestFailed(_)=>stop_rejected=true,
+                Event::Status(s) if s["running"]==true && s["playerPid"]==pid=>fresh_status=true,
+                _=>{}
+            }
+        }
+        assert!(old_failed && stop_rejected && fresh_status);
+        jobs.send(Job::WritePack{id:"a".into(),selection:7,edit:3,values:Map::from_iter([("gain".into(),json!(1))]),revision:Some(json!(1))}).unwrap();
+        let fresh=events.recv_timeout(Duration::from_secs(3)).unwrap();
+        jobs.send(Job::Quit).unwrap();
+        command(root.path(),json!({"action":"testDone"})).unwrap();
+        let requests=server.join().unwrap();
+        assert!(matches!(fresh,Event::PackSaved{edit:3,..}),"new edit after truthful running status should succeed");
+        assert_eq!(requests.iter().filter(|r|r["action"]=="setPackSettings").count(),1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pending_settings_close_respects_receipt_and_deadline() {
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        for permit_receipt in [true,false] {
+            let root=tempfile::tempdir().unwrap();
+            let pid=std::process::id();
+            let status=json!({"running":true,"playerPid":pid,"runtimeRoot":root.path(),"packId":"a","asyncPackSettings":true});
+            let endpoint=runtime_identity::installation_endpoint(root.path()).unwrap();
+            let (began,accepted)=mpsc::channel();
+            let gate=Arc::new(AtomicBool::new(false));
+            let allow=gate.clone();
+            let mut first=None::<Value>;
+            let server=pipe_client::test_server::spawn_responses_until(endpoint,400,Some("testDone"),move |request| {
+                let ticket=&request["clientSettingsRequestId"];
+                let response=match request["action"].as_str().unwrap() {
+                    "status"=>status.clone(),
+                    "setPackSettings" if first.is_none()=>{
+                        first=Some(ticket.clone());
+                        began.send(()).unwrap();
+                        json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket})
+                    }
+                    "packSettingsRequest"=>{
+                        assert_eq!(Some(ticket),first.as_ref());
+                        if allow.load(Ordering::Acquire) {
+                            json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                                   "bundle":{"packId":"a","schema":{},"values":{"gain":2},"revision":2}})
+                        } else { json!({"state":"pending","packId":"a","clientSettingsRequestId":ticket}) }
+                    }
+                    "setPackSettings"=>{
+                        assert!(permit_receipt);
+                        assert_eq!(request["expectedRevision"],2);
+                        assert_eq!(request["values"],json!({"gain":1}));
+                        json!({"state":"ready","packId":"a","clientSettingsRequestId":ticket,
+                               "bundle":{"packId":"a","schema":{},"values":{"gain":1},"revision":3}})
+                    }
+                    "testDone"=>json!({}),
+                    other=>panic!("unexpected {other}"),
+                };
+                Some(json!({"ok":true,"result":response}))
+            });
+            let (jobs,events)=worker(root.path().to_owned(),eframe::egui::Context::default());
+            jobs.send(Job::Status).unwrap();
+            assert!(matches!(events.recv_timeout(Duration::from_secs(3)).unwrap(),Event::Status(_)));
+            jobs.send(Job::WritePack{id:"a".into(),selection:7,edit:8,values:Map::from_iter([("gain".into(),json!(2))]),revision:Some(json!(1))}).unwrap();
+            accepted.recv_timeout(Duration::from_secs(3)).unwrap();
+            let (done,finished)=mpsc::channel();
+            let started=Instant::now();
+            jobs.send(Job::FlushAndQuit{write:pack_model::FinalWrite{id:"a".into(),values:Map::from_iter([("gain".into(),json!(1))]),
+                revision:Some(json!(1)),after:Some((7,8))},done}).unwrap();
+            assert!(finished.recv_timeout(Duration::from_millis(100)).is_err());
+            gate.store(permit_receipt,Ordering::Release);
+            let result=finished.recv_timeout(Duration::from_secs(6)).unwrap();
+            assert_eq!(result.is_ok(),permit_receipt,"{result:?}");
+            assert!(started.elapsed()<Duration::from_secs(7));
+            command(root.path(),json!({"action":"testDone"})).unwrap();
+            let requests=server.join().unwrap();
+            assert_eq!(requests.iter().filter(|r|r["action"]=="setPackSettings").count(),if permit_receipt{2}else{1});
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn preview_supports_both_reply_formats_and_rejects_foreign_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -2235,7 +3052,7 @@ mod tests {
             jobs.send(job).unwrap();
             assert!(matches!(reply(), Event::PackFailed {
                 id, selection: 7, edit, error,
-            } if id == "a" && edit == expected_edit && error.contains("其他壁纸")));
+            } if id == "a" && edit == expected_edit && error.detail.contains("其他壁纸")));
         }
         jobs.send(Job::Quit).unwrap();
         let requests = server.join().unwrap();
@@ -2325,6 +3142,25 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn local_manifest_reader_keeps_size_boundary_and_rejects_bad_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("manifest.json");
+        assert!(read_local_manifest(&path).is_none());
+        fs::create_dir(&path).unwrap();
+        assert!(read_local_manifest(&path).is_none());
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert!(read_local_manifest(&path).is_none());
+        let mut exact = r#"{"id":"fixture","name":"测试"}"#.as_bytes().to_vec();
+        exact.resize(1024*1024, b' ');
+        fs::write(&path, &exact).unwrap();
+        assert_eq!(read_local_manifest(&path).unwrap(), json!({"id":"fixture","name":"测试"}));
+        exact.push(b' ');
+        fs::write(&path, exact).unwrap();
+        assert!(read_local_manifest(&path).is_none());
+    }
+
     #[test]
     fn gallery_loads_local_packs_when_player_denies_connection() {
         let f = CalibrationFixture::new();
@@ -2462,6 +3298,24 @@ mod tests {
                 Event::DevicesRefreshed(Err(_))
             ));
         }
+    }
+
+    #[test]
+    fn legacy_catalog_crossing_a_switch_is_refreshed_before_publishing() {
+        let f = CalibrationFixture::new();
+        let scan = LoadedCatalog {
+            player_pid: Some(1),
+            initial_revision: Some("old".into()),
+            packs: vec![json!({"id":"a","importUpdatePending":true})],
+            error: None,
+        };
+        let event = full_with_catalog(&f.root, |v| match v["action"].as_str().unwrap() {
+            "status" => Ok(json!({"playerPid":1,"running":true,"packId":"a","importedRevision":"new"})),
+            "listPacks" => Ok(json!([{"id":"a","importUpdatePending":false}])),
+            _ => Ok(json!([])),
+        }, Some(scan)).unwrap();
+        let Event::Full { packs, .. } = event else { panic!() };
+        assert_eq!(packs[0]["importUpdatePending"], false);
     }
 
     #[test]
@@ -2952,16 +3806,22 @@ mod tests {
         assert_eq!(r["settings"]["effectScale"], 1.);
         assert_eq!(r["settings"]["effectIntensity"], 1.);
     }
-    #[test]
-    fn reject_missing_and_outside_calibration() {
+    fn centered_calibration() -> Calibration {
         let order = (0..83).map(|i| format!("Key{i}")).collect::<Vec<_>>();
-        let mut points = order
+        let points = order
             .iter()
             .map(|k| (k.clone(), Point { x: 0.5, y: 0.5 }))
-            .collect::<BTreeMap<_, _>>();
+            .collect();
+        Calibration::from_points(json!({"version":1}), points, order)
+    }
+    #[test]
+    fn reject_missing_and_outside_calibration() {
+        let Calibration { mut points, order, .. } = centered_calibration();
         validate_points(&points, &order).unwrap();
-        points.get_mut("Key2").unwrap().x = 1.001;
-        assert!(validate_points(&points, &order).is_err());
+        for x in [1.001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            points.get_mut("Key2").unwrap().x = x;
+            assert!(validate_points(&points, &order).is_err());
+        }
         points.remove("Key2");
         assert!(validate_points(&points, &order).is_err());
     }
@@ -2981,18 +3841,7 @@ mod tests {
     }
     #[test]
     fn unchanged_calibration_does_not_write_or_contact_host() {
-        let order = (0..83).map(|i| format!("Key{i}")).collect::<Vec<_>>();
-        let points = order
-            .iter()
-            .map(|k| (k.clone(), Point { x: 0.5, y: 0.5 }))
-            .collect::<BTreeMap<_, _>>();
-        let model = Calibration {
-            document: json!({"version":1}),
-            original: points.clone(),
-            points,
-            order,
-            recovery: None,
-        };
+        let model = centered_calibration();
         let missing = std::env::temp_dir().join("action75-rust-nonexistent-host-check");
         assert!(
             save_calibration(&missing, &model)
@@ -3005,13 +3854,7 @@ mod tests {
     fn moves_are_clamped_to_screen() {
         let mut points = BTreeMap::new();
         points.insert("KeyA".into(), Point { x: 0.3, y: 0.4 });
-        let mut m = Calibration {
-            document: Value::Null,
-            original: points.clone(),
-            points,
-            order: vec!["KeyA".into()],
-            recovery: None,
-        };
+        let mut m = Calibration::from_points(Value::Null, points, vec!["KeyA".into()]);
         m.move_point("KeyA", -0.2, 1.5);
         assert_eq!(m.points["KeyA"], Point { x: 0., y: 1. });
         assert!(m.changed());

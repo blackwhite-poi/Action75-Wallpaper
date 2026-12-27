@@ -242,8 +242,11 @@ fn prepare(
         id,
         name,
         existing: None,
+        trial_verified: false,
+        execution_policy: None,
     });
     verify(&prepared)?;
+    prepared.trial_verified = true;
     check_cancel(cancelled)?;
     thumbnail(
         &prepared.stage.directory,
@@ -392,7 +395,10 @@ mod tests {
         .unwrap();
         let player = crate::player(root);
         fs::create_dir_all(player.parent().unwrap()).unwrap();
-        fs::copy(std::env::var_os("ACTION75_QA_PLAYER").unwrap(), player).unwrap();
+        let source = PathBuf::from(std::env::var_os("ACTION75_QA_PLAYER").unwrap());
+        fs::copy(&source, &player).unwrap();
+        fs::copy(source.with_file_name("Action75DataWorker.exe"),
+            player.with_file_name("Action75DataWorker.exe")).unwrap();
         let cancel = AtomicBool::new(false);
         for (env, kind) in [
             ("ACTION75_QA_IMAGE", "image"),

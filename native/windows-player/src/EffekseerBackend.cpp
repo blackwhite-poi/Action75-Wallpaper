@@ -87,7 +87,8 @@ public:
 };
 
 // Inspect the runtime effect's actual dependency table before SDK resource loaders run.
-void validateImportDependencies(const fs::path& path, const fs::path& package) {
+void validateImportDependencies(const fs::path& path, const fs::path& package,
+                                const EffekseerBackend::AssetCheck& assetCheck) {
     const auto base = fs::canonical(package);
     const auto effectPath = fs::canonical(path).lexically_relative(base);
     if (effectPath.empty() || *effectPath.begin() == L"..")
@@ -136,6 +137,7 @@ void validateImportDependencies(const fs::path& path, const fs::path& package) {
                            [](wchar_t c) { return std::towlower(c); });
             if (suffix != extension)
                 throw std::runtime_error("粒子资源格式暂不可导入：" + label);
+            if (assetCheck) assetCheck(path.parent_path() / name);
         }
     };
     validate(effect->GetColorImageCount(), &Effekseer::Effect::GetColorImagePath, L".png");
@@ -437,7 +439,8 @@ void EffekseerBackend::Resize(unsigned width, unsigned height) {
 }
 
 int EffekseerBackend::LoadEffect(const std::filesystem::path& path, bool runtimeControls,
-                                 std::size_t paletteIndex, const std::filesystem::path& package) {
+                                 std::size_t paletteIndex, const std::filesystem::path& package,
+                                 const AssetCheck& assetCheck) {
     impl_->error.clear();
     if (!impl_->manager) {
         impl_->error = "Effekseer is not initialized.";
@@ -452,7 +455,7 @@ int EffekseerBackend::LoadEffect(const std::filesystem::path& path, bool runtime
     const auto key = absolute.wstring();
     if (!package.empty()) {
         try {
-            validateImportDependencies(absolute, package);
+            validateImportDependencies(absolute, package, assetCheck);
         } catch (const std::exception& failure) {
             impl_->error = failure.what();
             return -1;
@@ -561,13 +564,6 @@ int EffekseerBackend::PlayAt(int effectId, float pixelX, float pixelY,
     return handle;
 }
 
-void EffekseerBackend::Stop(int instanceHandle) {
-    if (impl_->manager) impl_->manager->StopEffect(instanceHandle);
-    impl_->instances.erase(std::remove_if(impl_->instances.begin(), impl_->instances.end(),
-        [instanceHandle](const Impl::Instance& instance) { return instance.handle == instanceHandle; }),
-        impl_->instances.end());
-}
-
 bool EffekseerBackend::StopOldest() {
     impl_->PruneInstances();
     if (!impl_->manager || impl_->instances.empty()) return false;
@@ -598,18 +594,6 @@ void EffekseerBackend::StopAll() {
     impl_->idleSince.reset();
 }
 
-void EffekseerBackend::SetDynamicInput(int instanceHandle, unsigned index, float value) {
-    if (impl_->manager && index < 4 && std::isfinite(value))
-        impl_->manager->SetDynamicInput(instanceHandle, static_cast<int>(index), value);
-}
-
-void EffekseerBackend::SetColor(int instanceHandle, std::uint8_t red,
-                               std::uint8_t green, std::uint8_t blue,
-                               std::uint8_t alpha) {
-    if (impl_->manager)
-        impl_->manager->SetAllColor(instanceHandle, Effekseer::Color(red, green, blue, alpha));
-}
-
 void EffekseerBackend::SetDynamicInputs(const std::array<std::optional<float>, 4>& inputs) {
     if (inputs == impl_->dynamicInputs) return;
     CatchUpIdle();
@@ -624,14 +608,6 @@ void EffekseerBackend::SetDynamicInputs(const std::array<std::optional<float>, 4
                 impl_->manager->SetDynamicInput(instance.handle, static_cast<int32_t>(index),
                                                 inputs[index].value_or(defaults[index]));
     }
-}
-
-std::array<float, 4> EffekseerBackend::GetDynamicInputs(int instanceHandle) const {
-    std::array<float, 4> inputs{};
-    if (impl_->manager)
-        for (std::size_t index = 0; index < inputs.size(); ++index)
-            inputs[index] = impl_->manager->GetDynamicInput(instanceHandle, static_cast<int32_t>(index));
-    return inputs;
 }
 
 void EffekseerBackend::SetAppearance(float scale, float brightness, float intensity,

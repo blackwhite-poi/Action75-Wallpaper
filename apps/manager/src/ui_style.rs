@@ -11,8 +11,8 @@ use std::{
 const DISPLAY: &str = "Action75 Display";
 pub const FEEDBACK: f32 = 0.13;
 pub const PAGE: f32 = 0.17;
-pub const PANEL: f32 = 0.22;
-pub const THEME: f32 = 0.36;
+pub const PANEL: f32 = 0.31;
+pub const THEME: f32 = 0.48;
 
 pub fn display_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(DISPLAY.into()))
@@ -63,10 +63,11 @@ pub fn install_fonts(ctx: &egui::Context) {
             .into(),
     );
     let mut display = vec![DISPLAY.to_owned()];
-    display.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+    display.splice(0..0, fonts.families[&FontFamily::Proportional].iter().cloned());
     fonts
         .families
         .insert(FontFamily::Name(DISPLAY.into()), display);
+    crate::ui_chrome::register_wordmark(&mut fonts);
     ctx.set_fonts(fonts);
 }
 
@@ -170,12 +171,37 @@ struct Colors {
 }
 
 impl Colors {
+    // Both saved themes converge on the same artwork. Resolve contrast from
+    // the visible ground, including midway through a reveal or reversal.
+    fn preview(self, edge: Color32, glint: Color32, amount: f32) -> (Self, bool) {
+        let (mut paint, dark) = self.wallpaper(edge, amount);
+        if amount <= 0. {
+            return (self, dark);
+        }
+        let project = |color: Color32, peak: f32, span: f32| {
+            let high = color.r().max(color.g()).max(color.b()) as f32;
+            let low = color.r().min(color.g()).min(color.b()) as f32;
+            let gain = span / (high - low + 12.);
+            let channel = |v: u8| (peak - (high - v as f32) * gain).round() as u8;
+            Color32::from_rgb(channel(color.r()), channel(color.g()), channel(color.b()))
+        };
+        let peak = edge.r().max(edge.g()).max(edge.b());
+        let chroma = peak - edge.r().min(edge.g()).min(edge.b());
+        let ambient = mix(glint, edge, smooth((chroma as f32 / 9.).min(1.)));
+        let light = |source| if dark { project(source, 122., 96.) } else { project(source, 253., 60.) };
+        paint.bright = mix(self.bright, light(ambient), amount);
+        paint.cast = mix(self.cast, light(glint), amount);
+        paint.trace = mix(self.trace, paint.bright, amount);
+        paint.selected = mix(self.selected, mix(paint.ground, paint.cast, 0.43), amount);
+        paint.face = mix(paint.face, paint.cast, 0.10 * amount);
+        (paint, dark)
+    }
+
     fn wallpaper(self, base: Color32, amount: f32) -> (Self, bool) {
         // Text contrast follows the actual paper under the controls, not
         // the saved light/dark preference. No theme setting is overwritten.
         let ground = mix(self.ground, base, amount);
-        let linear = egui::Rgba::from(ground);
-        let light = 0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b();
+        let light = luminance(ground);
         let dark = light < 0.18;
         let ink = if dark { Color32::WHITE } else { Color32::BLACK };
         let contrast = if (0.10..0.36).contains(&light) {
@@ -212,29 +238,29 @@ impl Colors {
     }
 
     fn at(t: f32) -> Self {
-        let gray = |light, dark| mix(Color32::from_gray(light), Color32::from_gray(dark), t);
+        let pair = |a: [u8;3], b: [u8;3]| mix(Color32::from_rgb(a[0],a[1],a[2]), Color32::from_rgb(b[0],b[1],b[2]), t);
         // Interpolating dark and light ink would become unreadable halfway
         // through the transition. Keep it legible over the moving surface.
         let ink = if t < 0.46 {
-            Color32::from_gray(32)
+            Color32::from_rgb(22,42,62)
         } else {
-            Color32::from_gray(240)
+            Color32::from_rgb(242,242,248)
         };
         let muted = if (0.18..0.8).contains(&t) {
             ink
         } else {
-            gray(79, 192)
+            pair([61,83,107],[193,196,214])
         };
         Self {
-            bright: gray(245, 51),
-            ground: gray(230, 28),
-            cast: gray(201, 16),
+            bright: pair([216,226,241],[62,68,88]),
+            ground: pair([249,250,252],[9,10,14]),
+            cast: pair([244,233,230],[51,49,62]),
             ink,
             muted,
-            face: gray(249, 57),
-            edge: gray(181, 104),
-            selected: gray(211, 78),
-            trace: gray(41, 229),
+            face: pair([249,252,255],[39,43,60]),
+            edge: pair([181,202,221],[71,76,99]),
+            selected: pair([178,219,249],[60,74,105]),
+            trace: pair([66,112,146],[151,161,205]),
             error: mix(
                 Color32::from_rgb(153, 49, 42),
                 Color32::from_rgb(248, 164, 155),
@@ -242,6 +268,11 @@ impl Colors {
             ),
         }
     }
+}
+
+pub fn luminance(color: Color32) -> f32 {
+    let c = egui::Rgba::from(color);
+    0.2126 * c.r() + 0.7152 * c.g() + 0.0722 * c.b()
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -264,6 +295,7 @@ pub struct Shell {
     tone: Option<u8>,
     surface: Option<(Rect, u8, bool, Arc<Mesh>)>,
     wallpaper: Option<(Color32, u8)>,
+    highlight: Option<Color32>,
 }
 
 impl Shell {
@@ -304,14 +336,14 @@ impl Shell {
             .map(|(c, a)| (c, (a * 255.).round() as u8))
             .filter(|(_, a)| *a > 0);
         let base = Colors::at(tone as f32 / 255.);
-        let (colors, dark) = if let Some((color, alpha)) = wallpaper {
-            base.wallpaper(color, alpha as f32 / 255.)
-        } else {
-            (base, tone >= 118)
-        };
-        let acrylic = acrylic && wallpaper.is_none();
-        if self.tone != Some(tone) || self.wallpaper != wallpaper {
+        let highlight = crate::frost::light(ctx).map(|(color, _)| color);
+        let wash = wallpaper.map_or(0., |(_, alpha)| alpha as f32 / 255.);
+        let (colors, dark) = wallpaper.map_or((base, tone >= 118), |(color, _)| {
+            base.preview(color, highlight.unwrap_or(color), wash)
+        });
+        if self.tone != Some(tone) || self.wallpaper != wallpaper || self.highlight != highlight {
             self.tone = Some(tone);
+            self.highlight = highlight;
             self.wallpaper = wallpaper;
             self.surface = None;
             apply_visuals(ctx, colors, dark);
@@ -329,7 +361,7 @@ impl Shell {
                     rect,
                     tone,
                     acrylic,
-                    Arc::new(case_surface(rect, colors, acrylic)),
+                    Arc::new(case_surface(rect, colors, acrylic, wash)),
                 ));
             }
             if let Some((_, _, _, mesh)) = &self.surface {
@@ -385,7 +417,14 @@ fn apply_visuals(ctx: &egui::Context, c: Colors, dark: bool) {
     };
     v.panel_fill = c.ground;
     v.window_fill = c.face;
-    v.extreme_bg_color = c.face;
+    // Keep popups readable while allowing embedded fields to pick up the
+    // local light. A fixed opaque face would flatten the entire inspector.
+    let field = if dark {
+        Color32::from_white_alpha(17)
+    } else {
+        Color32::from_white_alpha(151)
+    };
+    v.extreme_bg_color = field;
     v.faint_bg_color = gray_alpha(c.face, 0.42);
     v.override_text_color = Some(c.ink);
     v.weak_text_color = Some(c.muted);
@@ -404,15 +443,29 @@ fn apply_visuals(ctx: &egui::Context, c: Colors, dark: bool) {
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1_f32, c.edge);
         widget.fg_stroke = Stroke::new(1_f32, c.ink);
-        widget.corner_radius = 5.into();
+        widget.corner_radius = 9.into();
     }
+    v.widgets.inactive.weak_bg_fill = field;
+    v.widgets.inactive.bg_stroke = Stroke::new(
+        1_f32,
+        if dark { Color32::from_white_alpha(26) } else { gray_alpha(c.edge, 0.68) },
+    );
+    v.window_corner_radius = 19.into();
+    v.menu_corner_radius = 14.into();
+    v.window_shadow = egui::epaint::Shadow {
+        offset: [0, 8], blur: 25, spread: 0, color: Color32::from_black_alpha(if dark { 76 } else { 42 }),
+    };
+    v.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 5], blur: 17, spread: 0, color: Color32::from_black_alpha(if dark { 66 } else { 35 }),
+    };
     v.handle_shape = egui::style::HandleShape::Circle;
+    action75_manager::popup_style::menu_visuals(&mut v);
     v.slider_trailing_fill = true;
     ctx.style_mut(|s| {
         s.visuals = v;
         s.spacing.item_spacing = vec2(9., 8.);
         s.spacing.button_padding = vec2(12., 7.);
-        s.spacing.slider_rail_height = 2.;
+        s.spacing.slider_rail_height = 4.;
         s.spacing.scroll.bar_width = 5.;
         s.spacing.scroll.dormant_handle_opacity = 0.13;
         s.spacing.scroll.active_handle_opacity = 0.34;
@@ -420,7 +473,7 @@ fn apply_visuals(ctx: &egui::Context, c: Colors, dark: bool) {
         s.spacing.scroll.active_background_opacity = 0.;
         s.spacing.scroll.interact_background_opacity = 0.12;
         s.text_styles
-            .insert(egui::TextStyle::Heading, display_font(31.));
+            .insert(egui::TextStyle::Heading, display_font(23.));
         s.text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(14.));
         s.text_styles
@@ -430,19 +483,32 @@ fn apply_visuals(ctx: &egui::Context, c: Colors, dark: bool) {
     });
 }
 
-fn case_surface(rect: Rect, colors: Colors, acrylic: bool) -> Mesh {
+fn case_surface(rect: Rect, colors: Colors, acrylic: bool, wash: f32) -> Mesh {
     let mut mesh = Mesh::default();
-    const COLS: u32 = 16;
-    const ROWS: u32 = 12;
+    const COLS: u32 = 74;
+    const ROWS: u32 = 50;
     for row in 0..=ROWS {
         let y = row as f32 / ROWS as f32;
         for col in 0..=COLS {
             let x = col as f32 / COLS as f32;
-            let base = mix(colors.bright, colors.ground, ((x + y) / 1.25).min(1.));
-            let radius = vec2((x - 1.04) / 1.28, (y - 1.12) / 0.68).length();
-            let shaded = mix(base, colors.cast, ((0.75 - radius) / 0.66).clamp(0., 1.));
+            // Continuous bands behind the glass. No artwork is captured at
+            // runtime and the mesh is reused until the size or tint changes.
+            let glow = |dx: f32, dy: f32| smooth((1. - vec2(dx, dy).length()).max(0.));
+            let west = glow((x - 0.09) / 0.61, (y - 0.61 + x * 0.12) / 0.52);
+            let east = glow((x - 0.99) / 0.43, (y - 0.48 + (x-0.99) * 0.56) / 0.42);
+            let dusk = glow((x - 0.78) / 0.57, (y - 0.33 + (x-0.78)*0.85) / 0.38);
+            let band = glow((x-0.45) / 0.67, (y-0.63 + (x-0.23).powi(2)*0.94) / 0.09);
+            let floor = glow((x-0.69)/0.39, (y-1.09)/0.30);
+            // Keep the case neutral below the artwork. Only the light that
+            // spills off the preview carries the full wallpaper chroma.
+            let top = 1. - smooth((y / 0.24).min(1.));
+            let edge = 0.11 + 0.61 * wash;
+            let base = mix(colors.ground, colors.bright, edge * west.max(east));
+            let spill = (0.11 + 0.57 * wash) * dusk + wash * (0.16 * band + 0.17 * floor);
+            let base = mix(base, colors.cast, spill);
+            let shaded = mix(base, colors.trace, 0.10 * top + 0.095 * wash * band);
             let fill = if acrylic {
-                shaded.gamma_multiply(0.64)
+                shaded.gamma_multiply(0.94 + wash * 0.06)
             } else {
                 shaded
             };
@@ -455,7 +521,10 @@ fn case_surface(rect: Rect, colors: Colors, acrylic: bool) -> Mesh {
             }
         }
     }
-    add_case_traces(&mut mesh, rect, colors.trace);
+    if wash < 1. {
+        // Fade engraving with the artwork, including when motion reverses.
+        add_case_traces(&mut mesh, rect, gray_alpha(colors.trace, 0.15 * (1. - wash)));
+    }
     mesh
 }
 
@@ -570,7 +639,7 @@ fn trace(mesh: &mut Mesh, points: &[Pos2], width: f32, color: Color32, rect: Rec
         let n = vec2(-tangent.y, tangent.x);
         let x = ((point.x - rect.min.x) / rect.width()).clamp(0., 1.);
         let edge_strength = ((x - 0.4).abs() / 0.6).min(1.);
-        let ink = gray_alpha(color, 0.037 + 0.12 * edge_strength);
+        let ink = color.gamma_multiply(0.037 + 0.12 * edge_strength);
         for (distance, c) in [
             (-outer, Color32::TRANSPARENT),
             (-inner, ink),
@@ -591,41 +660,63 @@ fn trace(mesh: &mut Mesh, points: &[Pos2], width: f32, color: Color32, rect: Rec
 }
 
 pub fn nav_wash(ui: &egui::Ui, rect: Rect, opacity: f32) {
-    if opacity <= 0. {
-        return;
+    if opacity > 0. {
+        ui.painter().rect_filled(rect, (rect.height()*0.275) as u8, ui.visuals().text_color().gamma_multiply(0.08 * opacity));
     }
-    let mut mesh = Mesh::default();
-    let radius = 13_f32;
-    let ink = ui.visuals().text_color();
-    let offsets = [
-        0.,
-        0.7,
-        2.5,
-        5.8,
-        9.,
-        radius,
-        rect.width() * 0.45,
-        rect.width() * 0.74,
-        rect.width(),
-    ];
-    for (index, x) in offsets.into_iter().enumerate() {
-        let rounding = radius - (radius * radius - (radius - x).max(0.).powi(2)).sqrt();
-        let fade = (1. - x / rect.width()).powf(1.75);
-        let color = gray_alpha(ink, 0.22 * fade * opacity);
-        mesh.colored_vertex(pos2(rect.left() + x, rect.top() + rounding), color);
-        mesh.colored_vertex(pos2(rect.left() + x, rect.bottom() - rounding), color);
-        if index > 0 {
-            let i = 2 * index as u32;
-            mesh.add_triangle(i - 2, i - 1, i);
-            mesh.add_triangle(i - 1, i + 1, i);
-        }
-    }
-    ui.painter().add(egui::Shape::mesh(mesh));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_follows_wallpaper_in_both_saved_modes_and_restores_when_disabled() {
+        let night = Color32::from_rgb(8, 15, 34);
+        let day = Color32::from_rgb(231, 214, 189);
+        for theme in [InterfaceTheme::Paper, InterfaceTheme::Graphite] {
+            let ctx = egui::Context::default();
+            let mut shell = Shell::default();
+            let _ = ctx.run(Default::default(), |ctx| {
+                shell.paint(ctx, theme, false, None);
+                let saved = ctx.style().visuals.clone();
+                for (base, dark) in [(night, true), (day, false), (night, true)] {
+                    crate::frost::set_light(ctx, Some(base), 1.);
+                    shell.paint(ctx, theme, false, Some((base, 1.)));
+                    let style = ctx.style();
+                    assert_eq!(style.visuals.dark_mode, dark);
+                    assert_eq!(style.visuals.panel_fill, base);
+                }
+                crate::frost::set_light(ctx, None, 0.);
+                shell.paint(ctx, theme, false, None);
+                let restored = &ctx.style().visuals;
+                assert_eq!(restored.panel_fill, saved.panel_fill);
+                assert_eq!(restored.text_color(), saved.text_color());
+                assert_eq!(restored.dark_mode, saved.dark_mode);
+            });
+        }
+    }
+
+    #[test]
+    fn preview_light_tracks_the_art_and_fixed_mode_restores_the_saved_theme() {
+        for tone in [0., 1.] {
+            let saved = Colors::at(tone);
+            for (edge, glow) in [(Color32::RED, Color32::BLUE), (Color32::BLUE, Color32::RED)] {
+                let (open, dark) = saved.preview(edge, glow, 1.);
+                let reddish = |c: Color32| c.r() > c.b();
+                assert_eq!(reddish(open.ground), reddish(edge));
+                assert_eq!(reddish(open.bright), reddish(edge));
+                assert_eq!(reddish(open.cast), reddish(glow));
+                assert_eq!(dark, edge == Color32::BLUE);
+                let (fg, bg) = (luminance(open.ink), luminance(open.ground));
+                assert!((fg.max(bg) + 0.05) / (fg.min(bg) + 0.05) >= 4.5);
+                let (shut, _) = saved.preview(edge, glow, 0.);
+                assert_eq!(shut.ground, saved.ground);
+                assert_eq!(shut.bright, saved.bright);
+                assert_eq!(shut.cast, saved.cast);
+                assert_eq!(shut.selected, saved.selected);
+            }
+        }
+    }
 
     #[test]
     fn expanded_preview_uses_one_opaque_ground_in_both_themes() {

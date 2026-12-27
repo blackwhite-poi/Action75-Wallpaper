@@ -500,14 +500,41 @@ fn retry_file_busy<T>(
     }
 }
 
+fn validate_release_identity(release: &Release) -> Result<(), String> {
+    if release.name != format!("Action75-Wallpaper-Setup-{}-x64.exe", release.version) {
+        return Err("安装包与所选版本不一致".into());
+    }
+    Ok(())
+}
+
+/// Evidence that the exact installer bytes match the selected release.
+/// Cannot be constructed outside this module; dropping it releases the write/
+/// delete exclusion. Keep it alive through Setup acknowledgement.
+#[derive(Debug)]
+pub struct VerifiedInstaller {
+    path: PathBuf,
+    _release: Release,
+    _lock: fs::File,
+}
+
+impl VerifiedInstaller {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 /// Verify the exact file held open and deny write/delete sharing until the
 /// caller drops the handle after handing off to the installer.
-pub fn lock_verified(path: &Path, release: &Release) -> Result<fs::File, String> {
+pub fn lock_verified(path: &Path, release: &Release) -> Result<VerifiedInstaller, String> {
+    validate_release_identity(release)?;
     use std::io::Seek;
     use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
     use windows::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
     };
+
+    // Resolve once before opening: Setup must not search PATH or use a changed cwd.
+    let path = std::path::absolute(path).map_err(|_| "无法解析安装包路径")?;
 
     // A new executable may be scanned between closing the download and
     // the verified handoff. Retry sharing conflicts only, without relaxing
@@ -517,7 +544,7 @@ pub fn lock_verified(path: &Path, release: &Release) -> Result<fs::File, String>
         .share_mode(FILE_SHARE_READ.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
     let mut backoff = [25, 50, 100, 200, 250, 250, 250, 250, 250, 250, 125].into_iter();
-    let mut file = retry_file_busy(&mut backoff, "打开", 0, || open.open(path))?;
+    let mut file = retry_file_busy(&mut backoff, "打开", 0, || open.open(&path))?;
     let meta = file.metadata().map_err(|_| "无法读取安装包属性")?;
     if !meta.is_file()
         || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
@@ -533,7 +560,11 @@ pub fn lock_verified(path: &Path, release: &Release) -> Result<fs::File, String>
         release,
     )?;
     file.rewind().map_err(|_| "无法重新定位已验证的安装包")?;
-    Ok(file)
+    Ok(VerifiedInstaller {
+        path,
+        _release: release.clone(),
+        _lock: file,
+    })
 }
 
 #[cfg(any(test, feature = "update-qa"))]
@@ -563,9 +594,7 @@ pub fn download_with_progress(
     progress: impl FnMut(DownloadProgress),
 ) -> Result<PathBuf, String> {
     // version is public for the UI; reject a caller-mutated display version.
-    if release.name != format!("Action75-Wallpaper-Setup-{}-x64.exe", release.version) {
-        return Err("安装包与所选版本不一致".into());
-    }
+    validate_release_identity(release)?;
     #[cfg(feature = "update-qa")]
     {
         let mut progress = progress;
@@ -797,6 +826,27 @@ mod tests {
         assert_eq!(second.extension().unwrap(), "exe");
     }
     #[test]
+    fn handoff_rejects_a_release_whose_display_version_was_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = inspect(&metadata("v0.4.0")).unwrap().unwrap();
+        let path = save_verified(&b"abc"[..], &r, dir.path()).unwrap();
+        r.version = "0.4.1".into();
+        assert!(lock_verified(&path, &r).is_err());
+    }
+
+    #[test]
+    fn handoff_uses_an_absolute_path_to_the_verified_file() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let r = inspect(&metadata("v0.4.0")).unwrap().unwrap();
+        let path = save_verified(&b"abc"[..], &r, dir.path()).unwrap();
+        let relative = PathBuf::from(dir.path().file_name().unwrap())
+            .join(path.file_name().unwrap());
+        let verified = lock_verified(&relative, &r).unwrap();
+        assert!(verified.path().is_absolute());
+        assert_eq!(fs::read(verified.path()).unwrap(), b"abc");
+    }
+
+    #[test]
     fn locked_handoff_refuses_changes_and_permits_readers() {
         let dir = tempfile::tempdir().unwrap();
         let r = inspect(&metadata("v0.4.0")).unwrap().unwrap();
@@ -866,7 +916,7 @@ mod tests {
             let mut verified = lock_verified(&path, &r).unwrap();
             unlock.join().unwrap();
             let mut bytes = Vec::new();
-            verified.read_to_end(&mut bytes).unwrap();
+            verified._lock.read_to_end(&mut bytes).unwrap();
             assert_eq!(bytes, payload);
         }
     }

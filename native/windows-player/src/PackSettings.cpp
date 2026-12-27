@@ -1,18 +1,41 @@
 #include "NativePath.h"
+#include "BoundedText.h"
+#include "AsciiIdentifier.h"
 #include "PackSettings.h"
+#include "ProfileRevision.h"
 #include <algorithm>
 #include <chrono>
 #include <cctype>
 #include <cmath>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
+#include <bcrypt.h>
 #endif
 
 namespace action75 {
+// Cache wire size on the immutable document, including read-only previews
+// that never reach commit. Discovery alone never pays for serialization.
+struct PackSettingsCandidate::Schema {
+  explicit Schema(nlohmann::json value):document(std::move(value)) {}
+  nlohmann::json document;
+  mutable std::once_flag measured;
+  mutable std::size_t bytes=0;
+};
+const nlohmann::json& PackSettingsCandidate::schema() const & noexcept {
+  static const nlohmann::json empty;
+  return schema_ ? schema_->document : empty;
+}
+std::size_t PackSettingsCandidate::compactSchemaBytes() const {
+  if(!schema_) return std::string_view("null").size();
+  std::call_once(schema_->measured,[this]{schema_->bytes=schema_->document.dump().size();});
+  return schema_->bytes;
+}
+
 struct VariantPlayback {
   std::string selection, randomize, interval;
   std::array<std::string, VariantPlaybackRules::maxVariants> toggles;
@@ -29,24 +52,28 @@ using json=nlohmann::json;
 using fs=std::filesystem::path;
 constexpr std::size_t MaxSettingsBytes=32*1024;
 constexpr std::size_t MaxProfileBytes=64*1024;
-bool identifier(const std::string& value,std::size_t maximum=64) {
-  return !value.empty() && value.size()<=maximum && std::all_of(value.begin(),value.end(),[](unsigned char c){
-    return std::isalnum(c) && c<128 || c=='_' || c=='-';
-  });
+constexpr std::size_t MaxPackIdBytes=80;
+char foldAscii(unsigned char c) noexcept {
+  return static_cast<char>(c>='A'&&c<='Z' ? c+('a'-'A') : c);
+}
+template<class Map>
+auto exactFind(Map& entries,const std::string& id) {
+  const auto found=entries.find(id);
+  return found!=entries.end() && found->first==id ? found : entries.end();
+}
+template<class Map>
+auto extractExact(Map& entries,const std::string& id) {
+  const auto found=exactFind(entries,id);
+  return found==entries.end() ? typename Map::node_type{} : entries.extract(found);
+}
+template<class Map>
+void eraseExact(Map& entries,const std::string& id) {
+  const auto found=exactFind(entries,id);
+  if(found!=entries.end()) entries.erase(found);
 }
 std::string readText(const fs& file,std::size_t maximum=MaxSettingsBytes) {
-  std::ifstream input(file,std::ios::binary);
-  if(!input) throw std::runtime_error("Cannot read wallpaper settings file");
-  input.seekg(0,std::ios::end);
-  const auto bytes=input.tellg();
-  if(bytes<0 || bytes>static_cast<std::streamoff>(maximum))
-    throw std::runtime_error(maximum==MaxSettingsBytes ? "Wallpaper settings file exceeds 32 KiB" :
-                                                       "Wallpaper settings profile exceeds 64 KiB");
-  input.seekg(0);
-  std::string text(static_cast<std::size_t>(bytes), '\0');
-  if(!input.read(text.data(),static_cast<std::streamsize>(bytes)) || input.peek()!=std::char_traits<char>::eof())
-    throw std::runtime_error("Wallpaper settings file changed while reading");
-  return text;
+  return readBoundedText(file,maximum,maximum==MaxSettingsBytes ? "Wallpaper settings file exceeds 32 KiB" :
+                         "Wallpaper settings profile exceeds 64 KiB","Cannot read wallpaper settings file");
 }
 json parseSettings(const std::string& text) {
   return json::parse(text,[](int depth,json::parse_event_t,json&) {
@@ -55,9 +82,21 @@ json parseSettings(const std::string& text) {
   });
 }
 json readFile(const fs& file,std::size_t maximum=MaxSettingsBytes) { return parseSettings(readText(file,maximum)); }
-void atomicWrite(const fs& file,const json& value) {
-  const auto text=value.dump();
+auto fingerprint(std::string& text) {
+#ifdef _WIN32
+  std::array<unsigned char,32> digest{};
+  if(!BCRYPT_SUCCESS(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,
+      reinterpret_cast<PUCHAR>(text.data()),static_cast<ULONG>(text.size()),digest.data(),sizeof(digest))))
+    throw std::runtime_error("Cannot check wallpaper settings contents");
+  return digest;
+#else
+  return text;
+#endif
+}
+auto atomicWrite(const fs& file,const json& value) {
+  auto text=value.dump();
   if(text.size()>MaxProfileBytes) throw std::runtime_error("Wallpaper settings profile exceeds 64 KiB");
+  const auto digest=fingerprint(text);
   std::filesystem::create_directories(file.parent_path());
   auto temporary=file; temporary+=L".tmp";
   {
@@ -72,6 +111,7 @@ void atomicWrite(const fs& file,const json& value) {
 #else
   std::filesystem::rename(temporary,file);
 #endif
+  return digest;
 }
 bool sameProfileContents(const fs& first,const fs& second) {
   if(std::filesystem::file_size(first)!=std::filesystem::file_size(second)) return false;
@@ -125,7 +165,10 @@ std::vector<const json*> controls(const json& schema) {
 }
 const json* findControl(const json& schema,const std::string& id) {
   if(!schema.is_null()) for(const auto& group:schema.at("groups"))
-    for(const auto& control:group.at("controls")) if(control.at("id")==id) return &control;
+    for(const auto& control:group.at("controls")) {
+      const auto& key=control.at("id");
+      if(key.is_string() && key.get_ref<const std::string&>()==id) return &control;
+    }
   return nullptr;
 }
 bool playbackControl(const VariantPlayback* playback,const json& control) {
@@ -445,7 +488,7 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
   unsigned count=0;
   for(const auto& group:schema["groups"]) {
     const auto id=group.at("id").get<std::string>(),label=group.at("label").get<std::string>();
-    if(!identifier(id) || !groupIds.insert(id).second || label.empty() || label.size()>512 ||
+    if(!validAsciiIdentifier(id,64) || !groupIds.insert(id).second || label.empty() || label.size()>512 ||
         !group.at("controls").is_array()) throw std::runtime_error("Invalid wallpaper settings group");
     for(const auto& control:group["controls"]) {
       const auto cid=control.at("id").get<std::string>(),type=control.at("type").get<std::string>();
@@ -455,7 +498,7 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
         control.value("surface","")=="background" && control.value("appearance","")=="brightness";
       if(!backdrop && ++count>64) throw std::runtime_error("A wallpaper exposes at most 64 settings plus native background brightness");
       const auto title=control.at("label").get<std::string>();
-      if(!identifier(cid) || defaults.contains(cid) || title.empty() || title.size()>512)
+      if(!validAsciiIdentifier(cid,64) || defaults.contains(cid) || title.empty() || title.size()>512)
         throw std::runtime_error("Invalid or duplicate wallpaper control ID");
       if(type!="slider" && type!="select" && type!="toggle" && type!="color" && type!="palette")
         throw std::runtime_error("Unsupported wallpaper control type");
@@ -473,7 +516,7 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
           if(target=="material.uniform") {
             const auto name=binding.at("name").get<std::string>();
             const int component=binding.value("component",0);
-            if(!identifier(name,128) || component<0 || component>3) throw std::runtime_error("Invalid material uniform binding");
+            if(!validAsciiIdentifier(name,128) || component<0 || component>3) throw std::runtime_error("Invalid material uniform binding");
             bindingId+="/"+name+"/"+std::to_string(component);
           } else if(target=="effect.dynamicInput") {
             const auto& index=binding.at("index");
@@ -537,7 +580,7 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
           for(const auto& palette:palettes) {
             if(!palette.is_object()) throw std::runtime_error("Invalid wallpaper palette descriptor");
             const auto pid=palette.at("id").get<std::string>(),name=palette.at("name").get<std::string>();
-            if(!identifier(pid) || pid=="custom" || !ids.insert(pid).second || name.empty() || name.size()>256)
+            if(!validAsciiIdentifier(pid,64) || pid=="custom" || !ids.insert(pid).second || name.empty() || name.size()>256)
               throw std::runtime_error("Invalid or duplicate wallpaper palette ID or name");
             if(palette.contains("source") && !palette["source"].is_boolean())
               throw std::runtime_error("Wallpaper palette source flag must be boolean");
@@ -551,11 +594,13 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
         }
       }
       validateValue(control,control.at("default"),rules,authorValues);
-      if(type=="slider") {
+      // The author slider bounds and boolean endpoint types were already
+      // checked above; only host-mapped controls need renderer endpoint checks.
+      if(!authorValues && type=="slider") {
         validateValue(control,control.at("min"),rules,authorValues);
         validateValue(control,control.at("max"),rules,authorValues);
       }
-      if(type=="toggle") {
+      if(!authorValues && type=="toggle") {
         validateValue(control,false,rules,authorValues);
         validateValue(control,true,rules,authorValues);
       }
@@ -567,9 +612,10 @@ json validateSchema(const json& schema,std::shared_ptr<const VariantPlayback>& p
   // A control has at most one visibility dependency. Follow already registered
   // edges when adding each one, including references across different groups.
   std::unordered_map<std::string,std::string> visibility;
-  for(const auto* control:controls(schema)) if(control->contains("visibleWhen")) {
-    const auto& condition=control->at("visibleWhen");
-    const auto& id=control->at("id").get_ref<const std::string&>();
+  for(const auto& group:schema.at("groups")) for(const auto& control:group.at("controls")) {
+    if(!control.contains("visibleWhen")) continue;
+    const auto& condition=control.at("visibleWhen");
+    const auto& id=control.at("id").get_ref<const std::string&>();
     const auto ref=condition.at("id").get<std::string>();
     const auto* referenced=findControl(schema,ref);
     if(!referenced || !condition.contains("equals")) throw std::runtime_error("Invalid control visibility condition: "+id);
@@ -621,7 +667,7 @@ bool restoreRenamedFireworksControls(PackSettingsCandidate& candidate,const json
     if(id.empty() || saved.contains(id) || candidate.values.contains(oldId) || !saved.contains(oldId))
       return;
     try {
-      validateValue(*findControl(candidate.schema,id),saved.at(oldId),&rules);
+      validateValue(*findControl(candidate.schema(),id),saved.at(oldId),&rules);
       candidate.values[id]=saved.at(oldId);
       restored=true;
     } catch(const std::exception&) { /* Keep the default if the option or range changed. */ }
@@ -651,8 +697,8 @@ VariantPlaybackRules evaluateVariantPlayback(const VariantPlayback& playback,con
 bool normalizeImpactRange(PackSettingsCandidate& candidate, const json& patch) {
   auto& values=candidate.values;
   std::string low="impactMin", high="impactMax";
-  if(candidate.schema.contains("orderedRange")) {
-    const auto& range=candidate.schema.at("orderedRange");
+  if(candidate.schema().contains("orderedRange")) {
+    const auto& range=candidate.schema().at("orderedRange");
     low=range.at(0).get<std::string>();
     high=range.at(1).get<std::string>();
   } else if(candidate.authorValues || (candidate.id!="stillwater" && candidate.id!="glass-shatter")) {
@@ -673,32 +719,46 @@ std::uint64_t nextRevision(std::uint64_t revision) {
   if(revision==std::numeric_limits<std::uint64_t>::max()) throw std::runtime_error("Wallpaper settings revision is exhausted");
   return revision+1;
 }
-json settingsReply(const PackSettingsCandidate& candidate,const json& schema) {
+// Size the changing part before copying the immutable schema into a reply.
+json checkedEnvelope(const PackSettingsCandidate& candidate,std::size_t schemaBytes) {
   json result=json::object();
   result["packId"]=candidate.id;
-  result["schema"]=schema;
+  result["schema"]=nullptr;
   result["values"]=candidate.values;
   result["revision"]=candidate.revision;
+  if(result.dump().size()-std::string_view("null").size()+schemaBytes>60*1024)
+    throw std::runtime_error("Wallpaper settings reply exceeds its protocol limit");
   return result;
-}
-void checkReplySize(std::size_t bytes) {
-  if(bytes>60*1024) throw std::runtime_error("Wallpaper settings reply exceeds its protocol limit");
 }
 }
 
+std::size_t PackSettingsStore::PackIdHash::operator()(const std::string& id) const noexcept {
+  const std::hash<std::string_view> hash;
+  // Only valid IDs are inserted. Invalid overlong lookups cannot alias one
+  // and use exact matching too, so Hash and Equal remain consistent.
+  if(id.size()>MaxPackIdBytes) return hash(id);
+  std::array<char,MaxPackIdBytes> folded;
+  std::transform(id.begin(),id.end(),folded.begin(),foldAscii);
+  return hash(std::string_view(folded.data(),id.size()));
+}
+bool PackSettingsStore::PackIdEqual::operator()(const std::string& a,const std::string& b) const noexcept {
+  return a==b || (a.size()==b.size() && a.size()<=MaxPackIdBytes &&
+    std::equal(a.begin(),a.end(),b.begin(),[](unsigned char x,unsigned char y){return foldAscii(x)==foldAscii(y);}));
+}
 PackSettingsStore::PackSettingsStore(std::filesystem::path directory):stateDirectory_(std::move(directory)) {}
 bool PackSettingsStore::validPackId(const std::string& id) {
-  if(!identifier(id,80)) return false;
+  if(!validAsciiIdentifier(id,MaxPackIdBytes)) return false;
+  if(id.size()<3 || id.size()>4) return true;
   std::string upper=id;for(auto& c:upper)c=static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
   if(upper=="CON" || upper=="PRN" || upper=="AUX" || upper=="NUL") return false;
   if(upper.size()==4 && (upper.substr(0,3)=="COM" || upper.substr(0,3)=="LPT") && upper[3]>='1' && upper[3]<='9') return false;
   return true;
 }
 PackSettingsStore::Entry& PackSettingsStore::entry(const std::string& id) {
-  const auto found=entries_.find(id);if(found==entries_.end()) throw std::runtime_error("Wallpaper is not registered");return found->second;
+  const auto found=exactFind(entries_,id);if(found==entries_.end()) throw std::runtime_error("Wallpaper is not registered");return found->second;
 }
 const PackSettingsStore::Entry& PackSettingsStore::entry(const std::string& id) const {
-  const auto found=entries_.find(id);if(found==entries_.end()) throw std::runtime_error("Wallpaper is not registered");return found->second;
+  const auto found=exactFind(entries_,id);if(found==entries_.end()) throw std::runtime_error("Wallpaper is not registered");return found->second;
 }
 std::filesystem::path PackSettingsStore::profileFile(const std::string& id) const {
   if(!validPackId(id)) throw std::runtime_error("Invalid wallpaper ID");
@@ -706,23 +766,29 @@ std::filesystem::path PackSettingsStore::profileFile(const std::string& id) cons
 }
 void PackSettingsStore::registerPack(const std::string& id,const std::filesystem::path& directory,
                                     const std::filesystem::path& schemaFile,std::string_view kind) {
+  if(auto item=replacementFor(id,directory,schemaFile,kind,expandedId_==id))
+    entries_[id]=std::move(*item);
+}
+std::optional<PackSettingsStore::Entry> PackSettingsStore::replacementFor(
+    const std::string& id,const std::filesystem::path& directory,
+    const std::filesystem::path& schemaFile,std::string_view kind,bool expand) const {
   if(!validPackId(id)) throw std::runtime_error("Invalid wallpaper ID");
-  for(const auto& existing:entries_) if(existing.first!=id && existing.first.size()==id.size() &&
-      std::equal(id.begin(),id.end(),existing.first.begin(),[](unsigned char a,unsigned char b){
-        return std::tolower(a)==std::tolower(b);
-      })) throw std::runtime_error("Wallpaper IDs must not differ only by letter case");
   auto found=entries_.find(id);
+  if(found!=entries_.end() && found->first!=id)
+    throw std::runtime_error("Wallpaper IDs must not differ only by letter case");
   const bool authorValues=kind=="native";
   std::error_code ec;
   const auto stamp=schemaFile.empty() ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(schemaFile,ec);
   const auto bytes=schemaFile.empty() ? 0 : std::filesystem::file_size(schemaFile,ec);
   if(found!=entries_.end() && found->second.directory==directory && found->second.schemaFile==schemaFile &&
       found->second.authorValues==authorValues && !ec && found->second.schemaTime==stamp &&
-      found->second.schemaBytes==bytes) return;
+      found->second.schemaBytes==bytes) return std::nullopt;
   Entry replacement;
   replacement.directory=directory;replacement.schemaFile=schemaFile;replacement.schemaTime=stamp;replacement.schemaBytes=bytes;
   replacement.authorValues=authorValues;
-  if(found!=entries_.end() && found->second.loaded) replacement.revisionFloor=nextRevision(found->second.profile.revision);
+  if(found!=entries_.end())
+    replacement.revisionFloor=found->second.loaded ? nextRevision(found->second.profile.revision)
+                                                    : found->second.revisionFloor;
   try {
     if(ec) throw std::runtime_error("Wallpaper settings file is unavailable");
     if(!schemaFile.empty()) {
@@ -733,11 +799,13 @@ void PackSettingsStore::registerPack(const std::string& id,const std::filesystem
       if(relative.empty() || *relative.begin()==L".." || !std::filesystem::is_regular_file(file))
         throw std::runtime_error("Wallpaper settings must remain inside the wallpaper directory");
       auto source=readText(file);
-      replacement.defaults=validateSchema(parseSettings(source),replacement.playback,authorValues);
+      auto parsed=parseSettings(source);
+      replacement.defaults=validateSchema(parsed,replacement.playback,authorValues);
+      if(expand) replacement.profile.schema_=std::make_shared<const PackSettingsCandidate::Schema>(std::move(parsed));
       replacement.schemaSource=std::move(source);
     }
   } catch(const std::exception& e) {replacement.error=e.what();}
-  entries_[id]=std::move(replacement);
+  return replacement;
 }
 void PackSettingsStore::retainPacks(const std::unordered_set<std::string>& ids) {
   for(auto it=entries_.begin();it!=entries_.end();) {
@@ -768,33 +836,43 @@ bool PackSettingsStore::unchangedSchema(const SchemaStamp& previous,
 void PackSettingsStore::adoptCatalog(PackSettingsStore& prepared,
                                      const std::unordered_set<std::string>& unchanged,
                                      const std::string& keepActive,const std::string& rejectedId) {
-  if(!rejectedId.empty()) prepared.entries_.erase(rejectedId);
+  // The Player's catalog already removes active aliases. Enforce that
+  // invariant at this seam before moving any node, not by silently dropping
+  // a different spelling in a case-folded map.
+  const auto checkRetain=[&](const std::string& id) {
+    if(exactFind(entries_,id)==entries_.end()) return;
+    const auto alias=prepared.entries_.find(id);
+    if(alias!=prepared.entries_.end() && alias->first!=id && alias->first!=rejectedId)
+      throw std::runtime_error("Wallpaper IDs must not differ only by letter case");
+  };
+  for(const auto& id:unchanged) if(id!=rejectedId) checkRetain(id);
+  if(!keepActive.empty()) checkRetain(keepActive);
+  if(!rejectedId.empty()) eraseExact(prepared.entries_,rejectedId);
   prepared.entries_.reserve(prepared.entries_.size()+unchanged.size());
   for(const auto& id:unchanged) if(id!=rejectedId) {
-    auto retained=entries_.extract(id);
+    auto retained=extractExact(entries_,id);
     if(!retained.empty()) prepared.entries_.insert(std::move(retained));
   }
   if(!keepActive.empty()) {
-    auto active=entries_.extract(keepActive);
+    auto active=extractExact(entries_,keepActive);
     if(!active.empty()) {
-      prepared.entries_.erase(keepActive);
+      eraseExact(prepared.entries_,keepActive);
       prepared.entries_.insert(std::move(active));
     }
   }
   // The scan only reads schemas. Profiles saved or previewed while it ran
   // belong to the live store and keep their revision and loaded values.
   for(auto& [id,next]:prepared.entries_) {
-    const auto it=entries_.find(id);
+    const auto it=exactFind(entries_,id);
     if(it==entries_.end()) continue;
     auto& previous=it->second;
+    // A fresh scan has the actual bytes. Matching metadata alone must not
+    // pair a replacement document with a profile validated against another.
     if(next.directory==previous.directory && next.schemaFile==previous.schemaFile &&
        next.authorValues==previous.authorValues && next.schemaTime==previous.schemaTime &&
-       next.schemaBytes==previous.schemaBytes && next.error==previous.error) {
-      next.profile=std::move(previous.profile);
-      next.loaded=previous.loaded;
-      next.backupBeforeWrite=previous.backupBeforeWrite;
-      next.persistedRevision=previous.persistedRevision;
-      next.revisionFloor=previous.revisionFloor;
+       next.schemaBytes==previous.schemaBytes && next.error==previous.error &&
+       next.schemaSource==previous.schemaSource) {
+      next=std::move(previous);
     } else {
       next.revisionFloor=previous.loaded ? nextRevision(previous.profile.revision) : previous.revisionFloor;
     }
@@ -803,18 +881,28 @@ void PackSettingsStore::adoptCatalog(PackSettingsStore& prepared,
 }
 void PackSettingsStore::refresh(const std::string& id) {
   const auto& registered=entry(id);
-  const auto directory=registered.directory,file=registered.schemaFile;
-  registerPack(id,directory,file,registered.authorValues ? "native" : "");
+  registerPack(id,registered.directory,registered.schemaFile,registered.authorValues ? "native" : "");
 }
-const json& PackSettingsStore::materializeSchema(const std::string& id, Entry& item) {
-  // Keep only the currently inspected schema expanded. Values and revision survive eviction.
+void PackSettingsStore::materializeSchema(const std::string& id, Entry& item) {
+  // Keep only the currently inspected schema expanded in the store. Active
+  // candidates may safely retain an immutable former snapshot.
   if(expandedId_!=id) {
-    if(auto old=entries_.find(expandedId_);old!=entries_.end()) old->second.profile.schema=nullptr;
+    if(auto old=exactFind(entries_,expandedId_);old!=entries_.end()) old->second.profile.schema_.reset();
     expandedId_=id;
   }
-  if(item.profile.schema.is_null() && !item.schemaSource.empty())
-    item.profile.schema=parseSettings(item.schemaSource);
-  return item.profile.schema;
+  if(!item.profile.schema_ && !item.schemaSource.empty())
+    item.profile.schema_=std::make_shared<const PackSettingsCandidate::Schema>(parseSettings(item.schemaSource));
+}
+std::uint64_t PackSettingsStore::Entry::minimumRevision() const {
+  if(!revisionFloor) throw std::runtime_error("Wallpaper settings revision is exhausted");
+  return *revisionFloor;
+}
+PackSettingsCandidate PackSettingsStore::defaultsCandidate(const std::string& id, Entry& item) {
+  materializeSchema(id,item);
+  PackSettingsCandidate candidate;
+  candidate.id=id;candidate.schema_=item.profile.schema_;candidate.values=item.defaults;
+  candidate.revision=item.minimumRevision();candidate.playback=item.playback;candidate.authorValues=item.authorValues;
+  return candidate;
 }
 bool PackSettingsStore::hasSchema(const std::string& id) const {
   const auto& item=entry(id);return item.error.empty() && !item.schemaSource.empty();
@@ -822,24 +910,57 @@ bool PackSettingsStore::hasSchema(const std::string& id) const {
 std::string PackSettingsStore::schemaError(const std::string& id) const {return entry(id).error;}
 PackSettingsCandidate PackSettingsStore::previewRegistration(const std::string& id,
     const std::filesystem::path& directory, const std::filesystem::path& file, std::string_view kind) const {
-  // Keep the active revision editable until its replacement has a first frame.
-  // Copy only this entry so the revision floor agrees with registerPack at commit.
+  // Validate against the live identity and revision floor without replacing it.
+  // Only the one preview needs the parsed document, never the entire catalog.
   PackSettingsStore preview(stateDirectory_);
-  if (const auto item = entries_.find(id); item != entries_.end())
-    preview.entries_.emplace(id, item->second);
-  preview.registerPack(id, directory, file, kind);
+  if(auto next=replacementFor(id,directory,file,kind,true))
+    preview.entries_.emplace(id,std::move(*next));
+  else {
+    const auto& live=entry(id);
+    if(live.loaded && (live.profile.schema_ || live.schemaSource.empty())) return live.profile;
+    preview.entries_.emplace(id,live);
+  }
   return preview.current(id);
+}
+PackSettingsStore::ProfileSnapshot PackSettingsStore::profileSnapshot(const std::string& id) const {
+  const auto file=profileFile(id);
+  if(!std::filesystem::exists(file)) return std::nullopt;
+  auto text=readText(file,MaxProfileBytes);
+  return fingerprint(text);
+}
+void PackSettingsStore::Entry::invalidateProfile(std::optional<std::uint64_t> issuedRevision) {
+  // A replacement schema has no loaded profile yet, but its provisional
+  // revision may already have been issued to a settings editor.
+  revisionFloor=detail::invalidatedProfileFloor(revisionFloor,loaded ? profile.revision : 0,
+                                                issuedRevision.value_or(0));
+  loaded=false; persistedRevision=0; disk.reset(); backupBeforeWrite=false;
+}
+bool PackSettingsStore::verifyProfileSnapshot(const std::string& id, const ProfileSnapshot& expected,
+                                              std::optional<std::uint64_t> issuedRevision) {
+  auto& item=entry(id);
+  try {
+    if(profileSnapshot(id)==expected) return true;
+  } catch(...) {
+    item.invalidateProfile(issuedRevision);
+    throw;
+  }
+  item.invalidateProfile(issuedRevision);
+  return false;
 }
 PackSettingsCandidate PackSettingsStore::current(const std::string& id) {
   refresh(id);
   auto& item=entry(id);
   if(!item.error.empty()) throw std::runtime_error("Wallpaper settings: "+item.error);
-  const auto& schema=materializeSchema(id,item);
+  // An in-memory draft survives schema eviction. A stored profile can be
+  // edited externally without changing its numeric revision or timestamp.
+  if(item.loaded && item.profile.stored) verifyProfileSnapshot(id,item.disk);
   if(!item.loaded) {
-    PackSettingsCandidate candidate{id,schema,item.defaults,item.revisionFloor,false,item.playback,item.authorValues};
+    auto candidate=defaultsCandidate(id,item);
+    const auto& schema=candidate.schema();
     const auto file=profileFile(id);
     if(std::filesystem::exists(file)) {
-      const auto stored=readFile(file,MaxProfileBytes);
+      auto text=readText(file,MaxProfileBytes);
+      const auto stored=parseSettings(text);
       if(!stored.is_object() || stored.value("version",0)!=1 || !stored.contains("values") || !stored["values"].is_object())
         throw std::runtime_error("Invalid wallpaper settings profile");
       if(stored.contains("revision") && (!stored["revision"].is_number_integer() ||
@@ -860,15 +981,16 @@ PackSettingsCandidate PackSettingsStore::current(const std::string& id) {
       }
       evolved=restoreRenamedFireworksControls(candidate,stored["values"]) || evolved;
       evolved=normalizeImpactRange(candidate,json::object()) || evolved;
-      candidate.revision=(std::max)(item.revisionFloor,evolved ? nextRevision(revision) : revision);
+      candidate.revision=(std::max)(candidate.revision,evolved ? nextRevision(revision) : revision);
       candidate.stored=true;
+      item.disk=fingerprint(text);
       item.backupBeforeWrite=evolved;
       item.persistedRevision=revision;
     } else {
       normalizeImpactRange(candidate,json::object());
     }
     item.profile=std::move(candidate);item.loaded=true;
-  }
+  } else materializeSchema(id,item);
   return item.profile;
 }
 PackSettingsCandidate PackSettingsStore::prepare(const std::string& id,const json& patch,
@@ -881,7 +1003,7 @@ PackSettingsCandidate PackSettingsStore::prepare(const std::string& id,const jso
     auto& item=entry(id);
     if(!item.error.empty()) throw std::runtime_error("Wallpaper settings: "+item.error);
     if(expected) throw std::runtime_error("Saved wallpaper settings cannot be verified; refresh before restoring defaults");
-    candidate={id,materializeSchema(id,item),item.defaults,item.revisionFloor,false,item.playback,item.authorValues};
+    candidate=defaultsCandidate(id,item);
     candidate.recoveryBackup=backupDamagedProfile(profileFile(id));
   }
   if(expected && *expected!=candidate.revision) throw std::runtime_error("Wallpaper settings changed; refresh before applying");
@@ -890,34 +1012,38 @@ PackSettingsCandidate PackSettingsStore::prepare(const std::string& id,const jso
   const auto& old=item.loaded ? item.profile.values : item.defaults;
   if(reset) candidate.values=item.defaults;
   else {
-    validateValues(candidate.schema,patch,candidate.playback.get(),candidate.authorValues,id);
+    validateValues(candidate.schema(),patch,candidate.playback.get(),candidate.authorValues,id);
     candidate.values.update(patch);
   }
   // The stored profile and defaults were validated on load. Only a crossing
   // range can change another control outside the validated patch.
   if(normalizeImpactRange(candidate,patch))
-    validateValues(candidate.schema,candidate.values,candidate.playback.get(),candidate.authorValues,id);
+    validateValues(candidate.schema(),candidate.values,candidate.playback.get(),candidate.authorValues,id);
   if(candidate.values!=old) candidate.revision=nextRevision(candidate.revision);
   return candidate;
 }
 void PackSettingsStore::commit(const PackSettingsCandidate& candidate,bool persist) {
   auto& item=entry(candidate.id);
+  if(candidate.revision<item.minimumRevision())
+    throw std::runtime_error("Wallpaper settings changed; refresh before applying");
   if(candidate.authorValues!=item.authorValues)
     throw std::runtime_error("Wallpaper kind changed; refresh before applying");
-  if(item.loaded && !item.backupBeforeWrite && item.persistedRevision==candidate.revision &&
-     item.profile.revision==candidate.revision && item.profile.values==candidate.values)
-    return;
-  const auto& schema=materializeSchema(candidate.id,item);
+  materializeSchema(candidate.id,item);
+  const auto& schema=item.profile.schema();
   validateValues(schema,candidate.values,item.playback.get(),item.authorValues);
   if(candidate.values.size()!=item.defaults.size())
     throw std::runtime_error("Incomplete wallpaper settings profile");
-  if(schema!=candidate.schema)
+  if(!item.profile.sameSchema(candidate))
     throw std::runtime_error("Wallpaper schema changed; refresh before applying");
-  // Measure the actual wire envelope with a null placeholder. Reuse the compact
-  // schema size until a new registration replaces this entry, even after eviction.
-  if(!item.compactSchemaBytes) item.compactSchemaBytes=schema.dump().size();
-  checkReplySize(settingsReply(candidate,nullptr).dump().size()-std::string_view("null").size()+
-                 *item.compactSchemaBytes);
+  // Equal JSON (e.g. 1 and 1.0) need not occupy the same bytes. Both the
+  // preview reply and the next read of the registered profile must fit.
+  checkedEnvelope(candidate,(std::max)(item.profile.compactSchemaBytes(),candidate.compactSchemaBytes()));
+  if(persist && item.loaded && candidate.recoveryBackup.empty() &&
+     !verifyProfileSnapshot(candidate.id,item.disk,candidate.revision))
+    throw std::runtime_error("Wallpaper settings changed; refresh before applying");
+  if(item.loaded && !item.backupBeforeWrite && item.persistedRevision==candidate.revision &&
+     item.profile.revision==candidate.revision && item.profile.values==candidate.values)
+    return;
   if(persist) {
     const auto file=profileFile(candidate.id);
     if(!candidate.recoveryBackup.empty() && !sameProfileContents(file,candidate.recoveryBackup))
@@ -926,7 +1052,7 @@ void PackSettingsStore::commit(const PackSettingsCandidate& candidate,bool persi
       auto backup=file;backup+=L".before-schema-"+std::to_wstring(candidate.revision)+L".json";
       std::filesystem::copy_file(file,backup,std::filesystem::copy_options::skip_existing);
     }
-    atomicWrite(file,{{"version",1},{"revision",candidate.revision},{"values",candidate.values}});
+    item.disk=atomicWrite(file,{{"version",1},{"revision",candidate.revision},{"values",candidate.values}});
   }
   item.persistedRevision=persist ? candidate.revision : 0;
   item.profile.id=candidate.id;
@@ -939,19 +1065,19 @@ void PackSettingsStore::commit(const PackSettingsCandidate& candidate,bool persi
 }
 PackSettingsCandidate PackSettingsStore::packageControls(const std::filesystem::path& schemaFile) {
   PackSettingsCandidate profile;
-  profile.schema=readFile(schemaFile);
-  profile.values=validateSchema(profile.schema,profile.playback,false);
+  profile.schema_=std::make_shared<const PackSettingsCandidate::Schema>(readFile(schemaFile));
+  profile.values=validateSchema(profile.schema(),profile.playback,false);
   return profile;
 }
 PackAppearance PackSettingsStore::evaluate(const PackSettingsCandidate& candidate) {
   const auto* playback=candidate.playback.get();
-  validateValues(candidate.schema,candidate.values,playback,candidate.authorValues);
+  validateValues(candidate.schema(),candidate.values,playback,candidate.authorValues);
   PackAppearance result;
   if(candidate.authorValues) return result;
   std::optional<EffectRgb> solidColor;
   const json* localPalettes=nullptr;
   bool supportsPaletteRotation=false;
-  for(const auto* control:controls(candidate.schema)) {
+  for(const auto* control:controls(candidate.schema())) {
     if(playbackControl(playback,*control)) continue;
     const auto& binding=control->at("binding");const auto& target=binding.at("target").get_ref<const std::string&>();
     const auto& value=candidate.values.at(control->at("id").get_ref<const std::string&>());
@@ -1065,7 +1191,7 @@ json PackSettingsStore::legacyPatch(const std::string& id,const json& legacy) {
   }
   const auto before=evaluate(profile);
   json patch=json::object();
-  const auto items=controls(profile.schema);
+  const auto items=controls(profile.schema());
   const std::vector<std::pair<std::string,double>> factors{
     {"effectBrightness",before.brightness},{"effectScale",before.scale},{"effectIntensity",before.intensity},
     {"effectSaturation",before.saturation},{"effect.speed",before.speed},{"sprite.duration",before.spriteDuration}};
@@ -1128,10 +1254,10 @@ json PackSettingsStore::legacyPatch(const std::string& id,const json& legacy) {
 }
 PackSettingsCandidate PackSettingsStore::migrate(const std::string& id,const json& legacy) {
   auto candidate=current(id);
-  if(candidate.authorValues || candidate.stored || candidate.schema.is_null()) return candidate;
+  if(candidate.authorValues || candidate.stored || candidate.schema().is_null()) return candidate;
   json patch=json::object();
   // Only migrate targets exposed by this pack; missing controls retain defaults.
-  for(const auto* control:controls(candidate.schema)) {
+  for(const auto* control:controls(candidate.schema())) {
     if(playbackControl(candidate.playback.get(),*control)) continue;
     const auto target=control->at("binding").at("target").get<std::string>();
     try {
@@ -1155,8 +1281,8 @@ PackSettingsCandidate PackSettingsStore::migrate(const std::string& id,const jso
   return prepare(id,patch);
 }
 json PackSettingsStore::bundle(const PackSettingsCandidate& candidate) const {
-  auto result=settingsReply(candidate,candidate.schema);
-  checkReplySize(result.dump().size());
+  auto result=checkedEnvelope(candidate,candidate.compactSchemaBytes());
+  result["schema"]=candidate.schema();
   return result;
 }
 }

@@ -10,7 +10,6 @@
 
 namespace action75::worker {
 using Microsoft::WRL::ComPtr;
-enum class CompositionMode : uint32_t { Off, Opaque, Premultiplied };
 enum class Operation : unsigned { Initialize, Event, Render, HitTest, Exit };
 inline constexpr DWORD FrameCompletionTimeoutMs = 1500;
 inline LONG64 diagnosticMicroseconds() noexcept {
@@ -43,11 +42,9 @@ struct Mailbox {
   char diagnostic[192];
   uint32_t abi;
   uint64_t waitValue, signalValue;
-  CompositionMode composition;
-  uint32_t waitForFrame;
-  uint32_t presentPreparedFrame;
-  HRESULT presentResult;
-  LONG compositionDeviceRemoved;
+  // Keep the internal mailbox offsets stable. Older workers see only Off.
+  uint32_t reservedOutput[4];
+  LONG compositionDeviceRemoved; // 0 healthy, 1 legacy report, failed HRESULT otherwise.
   volatile LONG lastPhase; // Zero until the worker can access the mailbox.
   alignas(8) volatile LONG64 phaseTicks[static_cast<size_t>(WorkerPhase::Count)];
   struct InitTiming {
@@ -56,6 +53,12 @@ struct Mailbox {
   } initTimings[A75_INIT12_PHASE_COUNT];
   uint32_t previewRequested, previewReady;
   PreviewPixels previewPixels;
+  volatile LONG dataEffects, dataParticles, dataEvicted, dataAtlas, dataBackgroundCopy;
+  // Builtin device reuse is explicit telemetry, not a process-id proxy.
+  uint32_t deviceReused;
+  DWORD sceneExitCode;
+  uint32_t builtinMemorySampleRequested, builtinMemorySampleReady;
+  uint64_t builtinWorkerLocalBytes, builtinWorkerNonLocalBytes, builtinWorkerBudget;
 };
 inline void tracePhase(Mailbox &msg, WorkerPhase phase) noexcept {
   const auto index = static_cast<LONG>(phase);

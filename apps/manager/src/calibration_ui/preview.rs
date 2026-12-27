@@ -149,10 +149,11 @@ pub(super) fn show(
             } else {
                 "键盘副屏预览"
             })
-            .size(17.),
+            .size(18.)
+            .strong(),
         );
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new(details).size(12.).weak());
+            ui.label(RichText::new(details).size(13.).weak());
         });
     });
 

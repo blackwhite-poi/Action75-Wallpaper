@@ -34,7 +34,10 @@ pub struct InterfacePreferences {
     pub panel_width: Option<f32>,
     pub navigation_hidden: bool,
     pub preview_hidden: bool,
+    pub preview_fraction: Option<f32>,
     pub theme: InterfaceTheme,
+    // Older installs always picked up the artwork while previewing.
+    pub fixed_theme: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,8 +54,10 @@ pub struct Preferences {
 pub enum InterfaceEdit {
     Language(crate::i18n::Language),
     Theme(InterfaceTheme),
+    FollowWallpaper,
     HideNavigation(bool),
     HidePreview(bool),
+    PreviewFraction(Option<f32>),
     Panel { open: bool, width: f32 },
     Favorite { id: String, liked: bool },
     Order(Vec<String>),
@@ -62,9 +67,14 @@ impl InterfaceEdit {
     pub fn apply(&self, ui: &mut InterfacePreferences) {
         match self {
             Self::Language(language) => ui.language = *language,
-            Self::Theme(theme) => ui.theme = *theme,
+            Self::Theme(theme) => {
+                ui.theme = *theme;
+                ui.fixed_theme = true;
+            }
+            Self::FollowWallpaper => ui.fixed_theme = false,
             Self::HideNavigation(hidden) => ui.navigation_hidden = *hidden,
             Self::HidePreview(hidden) => ui.preview_hidden = *hidden,
+            Self::PreviewFraction(fraction) => ui.preview_fraction = *fraction,
             Self::Panel { open, width } => {
                 ui.panel_open = Some(*open);
                 ui.panel_width = Some(*width);
@@ -87,20 +97,24 @@ impl Preferences {
     }
     /// Missing preferences are a first run; unreadable or damaged ones are not.
     pub fn load_checked(root: &Path) -> Result<Self, String> {
-        Ok(Self::read_document(root)?.map(|(preferences, _)| preferences).unwrap_or_default())
+        match Self::read_document(root)? {
+            Some(document) => Self::decode_document(document),
+            None => Ok(Self::default()),
+        }
     }
-    fn read_document(root: &Path) -> Result<Option<(Self, serde_json::Value)>, String> {
+    fn read_document(root: &Path) -> Result<Option<serde_json::Value>, String> {
         let bytes = match fs::read(root.join("data/app-settings.json")) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("无法读取偏好配置，原文件已保留：{error}")),
         };
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-        let document: serde_json::Value = serde_json::from_slice(bytes)
-            .map_err(|error| format!("偏好配置损坏，原文件已保留，请修复后再保存：{error}"))?;
-        let preferences = serde_json::from_value(document.clone())
-            .map_err(|error| format!("偏好配置格式错误，原文件已保留，请修复后再保存：{error}"))?;
-        Ok(Some((preferences, document)))
+        serde_json::from_slice(bytes).map(Some)
+            .map_err(|error| format!("偏好配置损坏，原文件已保留，请修复后再保存：{error}"))
+    }
+    fn decode_document<'de>(document: impl serde::Deserializer<'de, Error = serde_json::Error>) -> Result<Self, String> {
+        Self::deserialize(document)
+            .map_err(|error| format!("偏好配置格式错误，原文件已保留，请修复后再保存：{error}"))
     }
     pub fn wallpapers(&self, root: &Path) -> PathBuf {
         if self.wallpaper_dir.is_empty() {
@@ -120,12 +134,12 @@ impl Preferences {
         let path = root.join("data/app-settings.json");
         // A fallback displayed by load() must never silently replace a bad file.
         // Keep fields written by newer versions or other compatible tools.
-        let mut document = Self::read_document(root)?
-            .map(|(_, document)| document)
-            .unwrap_or_else(|| serde_json::json!({}));
-        let fields = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        document.as_object_mut().ok_or("偏好配置必须是对象")?
-            .extend(fields.as_object().ok_or("无法序列化偏好配置")?.clone());
+        let mut document = Self::read_document(root)?.unwrap_or_else(|| serde_json::json!({}));
+        Self::decode_document(&document)?;
+        let serde_json::Value::Object(fields) = serde_json::to_value(self).map_err(|e| e.to_string())? else {
+            return Err("无法序列化偏好配置".into());
+        };
+        document.as_object_mut().ok_or("偏好配置必须是对象")?.extend(fields);
         fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
         let temp = path.with_extension("tmp");
         fs::write(
@@ -139,12 +153,37 @@ impl Preferences {
 
 #[cfg(test)]
 #[test]
+fn preview_split_survives_fold_restart_and_reset_without_changing_the_inspector() {
+    let root = tempfile::tempdir().unwrap();
+    let mut prefs = Preferences::default();
+    InterfaceEdit::Panel { open: true, width: 312. }.apply(&mut prefs.interface);
+    InterfaceEdit::PreviewFraction(Some(0.375)).apply(&mut prefs.interface);
+    InterfaceEdit::HidePreview(true).apply(&mut prefs.interface);
+    prefs.save(root.path()).unwrap();
+    let mut loaded = Preferences::load_checked(root.path()).unwrap();
+    assert!(loaded.interface.preview_hidden);
+    assert_eq!(loaded.interface.preview_fraction, Some(0.375));
+    InterfaceEdit::PreviewFraction(None).apply(&mut loaded.interface);
+    loaded.save(root.path()).unwrap();
+    let saved = Preferences::load_checked(root.path()).unwrap();
+    assert_eq!(saved.interface.preview_fraction, None);
+    assert_eq!(saved.interface.panel_width, Some(312.));
+}
+
+#[cfg(test)]
+#[test]
 fn legacy_preferences_keep_their_paths_and_panel_state_when_the_theme_is_saved() {
     let mut preferences: Preferences = serde_json::from_str(
         r#"{"wallpaperDir":"custom-packs","setupComplete":true,"panelOpen":false}"#,
     )
     .unwrap();
     assert_eq!(preferences.interface.theme, InterfaceTheme::Paper);
+    assert!(!preferences.interface.fixed_theme);
+    InterfaceEdit::Theme(InterfaceTheme::Graphite).apply(&mut preferences.interface);
+    assert!(preferences.interface.fixed_theme);
+    InterfaceEdit::FollowWallpaper.apply(&mut preferences.interface);
+    assert!(!preferences.interface.fixed_theme);
+    assert_eq!(preferences.interface.theme, InterfaceTheme::Graphite);
     assert_eq!(preferences.gpu_preference, GpuPreference::Discrete);
     preferences.interface.theme = InterfaceTheme::Graphite;
     preferences.interface.panel_width = Some(316.);
@@ -205,6 +244,39 @@ mod preferences_tests {
             assert_eq!(saved[field], original[field], "{field}");
         }
         assert_eq!(saved["panelWidth"].as_f64(), original["panelWidth"].as_f64());
+        assert_eq!(saved["panelOpen"], true);
+    }
+
+    #[test]
+    fn owned_and_borrowed_preferences_decode_match_with_future_fields() {
+        let cases = [
+            json!({}),
+            json!({"wallpaperDir":"C:/库", "gpuPreference":"future", "language":"XX", "wallpaperOrder":["b","a"], "favoriteWallpapers":["b"], "panelWidth":312.5, "future":{"nested":[null,1,{},["unknown"]]} }),
+            json!({"wallpaperOrder":["x",1]}),
+            json!({"panelWidth":"wide"}),
+            json!({"setupComplete":null}),
+            json!({"wallpaperDir":null}),
+            json!([]),
+            json!(null),
+        ];
+        for document in cases {
+            let baseline = serde_json::from_value::<Preferences>(document.clone())
+                .map(|preferences| serde_json::to_value(preferences).unwrap())
+                .map_err(|e| e.to_string());
+            let borrowed = Preferences::deserialize(&document)
+                .map(|preferences| serde_json::to_value(preferences).unwrap())
+                .map_err(|e| e.to_string());
+            assert_eq!(baseline, borrowed, "{document}");
+        }
+        let fixture = Fixture::new();
+        let duplicate_keys = br#"{"wallpaperDir":"old","wallpaperDir":"new","future":{"x":1,"x":2}}"#;
+        fs::write(fixture.file(), duplicate_keys).unwrap();
+        let mut preferences = Preferences::load_checked(&fixture.0).unwrap();
+        assert_eq!(preferences.wallpaper_dir, "new");
+        preferences.interface.panel_open = Some(true);
+        preferences.save(&fixture.0).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(fixture.file()).unwrap()).unwrap();
+        assert_eq!(saved["future"], json!({"x":2}));
         assert_eq!(saved["panelOpen"], true);
     }
 
@@ -379,8 +451,13 @@ pub fn prune_logs(dir: &Path) -> std::io::Result<()> {
             files.push(path);
         }
     }
-    files.sort_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     let count = files.len().saturating_sub(10);
+    if count == 0 {
+        return Ok(());
+    }
+    // File timestamps are filesystem calls, not cheap sort keys. Read each
+    // just once; ordinary appends within the retention budget need none.
+    files.sort_by_cached_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok());
     for p in files
         .into_iter()
         .filter(|p| {
@@ -912,6 +989,38 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn log_retention_keeps_active_files_and_uses_mtime_not_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let put = |name: &str, offset: u64| {
+            let file = fs::File::create(dir.path().join(name)).unwrap();
+            file.set_times(fs::FileTimes::new()
+                .set_modified(base + std::time::Duration::from_secs(offset))).unwrap();
+        };
+        put("manager.log", 0);
+        put("player.log", 1);
+        put("manager-sync.log", 0);
+        for i in 0..8 {
+            put(&format!("player-{i}.log"), 11 - i);
+        }
+        prune_logs(dir.path()).unwrap();
+        for i in 0..8 {
+            assert!(dir.path().join(format!("player-{i}.log")).is_file());
+        }
+        put("player-500.log", 2);
+        put("manager-1.log", 20);
+        prune_logs(dir.path()).unwrap();
+        assert!(!dir.path().join("player-500.log").exists());
+        assert!(!dir.path().join("player-7.log").exists());
+        for name in ["manager.log", "player.log", "manager-sync.log", "manager-1.log"] {
+            assert!(dir.path().join(name).is_file(), "{name}");
+        }
+        for i in 0..7 {
+            assert!(dir.path().join(format!("player-{i}.log")).is_file());
+        }
+    }
+
     #[test]
     fn logs_rotate_and_share_a_ten_file_retention_budget() {
         let root = std::env::temp_dir().join(format!(

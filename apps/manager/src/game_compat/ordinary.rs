@@ -323,15 +323,33 @@ impl Drop for Launch {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Playback {
+struct Handoff {
     session: Resume,
     expected: Value,
+}
+
+impl Handoff {
+    fn check(&self, status: &Value) -> Result<Option<String>, String> {
+        // 0.5.3 stored a disconnected selection only in the launch record.
+        // Never take a missing expectation from the newly started player.
+        if self.expected.get("deferredWallpaperId").is_none()
+            && self.expected["packId"] == ""
+            && self.expected["outputReady"] == false
+            && let Some(id) = self.session.waiting_wallpaper()
+        {
+            let mut expected = self.expected.clone();
+            expected["deferredWallpaperId"] = Value::from(id);
+            return check_playback(&expected, status);
+        }
+        check_playback(&self.expected, status)
+    }
 }
 
 fn playback_state(status: &Value) -> Value {
     Value::Object(
         [
             "packId",
+            "deferredWallpaperId",
             "importedRevision",
             "paused",
             "visible",
@@ -352,45 +370,46 @@ fn check_playback(expected: &Value, status: &Value) -> Result<Option<String>, St
     if status["running"] != true || status["inputElevated"] != false {
         return Err("未确认普通权限播放器正在运行".into());
     }
-    let mut actual = playback_state(status);
-    if &actual == expected {
-        return Ok(None);
+    use crate::playback_state::{Playback, Selection};
+    let changed = || "普通权限播放器未能恢复原来的播放状态".to_owned();
+    // Permission handoff requires an exact device and calibration match. The
+    // update path can also read older, incomplete playback records.
+    if ["deviceGroup", "calibrationRevision", "exclusiveDisplay", "hideKeyboardTaskbar"]
+        .iter().any(|&key| expected[key] != status[key])
+    {
+        return Err(changed());
     }
-
-    // A failed startup leaves the saved selection on disk, but the active
-    // pack and its revision are empty. Never accept another pack or revision.
+    let saved = Playback::for_ordinary(expected).ok_or_else(changed)?;
+    let observed = saved.compare(status);
+    if !observed.controls_match {
+        return Err(changed());
+    }
     let detail = |key: &str| status[key].as_str().filter(|text| !text.trim().is_empty());
     let error = detail("error");
     let monitor_error = detail("monitorError");
-    let deferred = status["monitorConnected"] == false
-        && actual["monitorDevice"] == ""
-        && actual["outputReady"] == false
-        && monitor_error.is_some()
-        && status["deferredWallpaperId"] == expected["packId"]
-        && expected["importedRevision"] == "";
-    let missing_pack = expected["packId"].as_str().is_some_and(|id| !id.is_empty())
-        && actual["packId"] == ""
-        && actual["importedRevision"] == ""
-        && (error.is_some() || deferred);
-    if missing_pack {
-        actual["packId"] = expected["packId"].clone();
-        actual["importedRevision"] = expected["importedRevision"].clone();
+    let waiting = crate::playback_state::deferred_wallpaper(expected).is_some();
+    let missing = match observed.selection {
+        Selection::Same => false,
+        Selection::Deferred { revision_matches: true } if observed.detached && waiting => false,
+        Selection::Deferred { revision_matches: true } if observed.detached && monitor_error.is_some() => true,
+        Selection::Missing if !waiting && error.is_some() => true,
+        _ => return Err(changed()),
+    };
+    let screen_lost = observed.detached && monitor_error.is_some();
+    if !observed.monitor_matches && !screen_lost {
+        return Err(changed());
     }
-    if actual["outputReady"] == false && (missing_pack || monitor_error.is_some()) {
-        actual["outputReady"] = expected["outputReady"].clone();
-        if status["monitorConnected"] == false && actual["monitorDevice"] == "" && monitor_error.is_some() {
-            actual["monitorDevice"] = expected["monitorDevice"].clone();
-        }
+    let ready = observed.ready.ok_or_else(changed)?;
+    if ready != saved.output_ready && (ready || (!missing && monitor_error.is_none())) {
+        return Err(changed());
     }
-    // All other state, including pause, visibility and device settings,
-    // must still match. A bare mismatch is not evidence of a load failure.
-    if &actual != expected {
-        return Err("普通权限播放器未能恢复原来的播放状态".into());
+    if !missing && observed.monitor_matches && ready == saved.output_ready {
+        return Ok(None);
     }
     let reason = error.into_iter().chain(monitor_error).collect::<Vec<_>>().join("。");
     Ok(Some(format!(
         "普通权限交接完成，壁纸 {} 未能恢复播放或输出，{reason}",
-        expected["packId"].as_str().unwrap_or_default()
+        saved.pack
     )))
 }
 
@@ -402,7 +421,7 @@ fn restore_ordinary(root: &Path, encoded: &str) -> Result<(), String> {
     if win::is_elevated()? {
         return Err("恢复普通权限播放需要以普通权限启动".into());
     }
-    let playback: Playback = serde_json::from_str(encoded).map_err(|e| e.to_string())?;
+    let playback: Handoff = serde_json::from_str(encoded).map_err(|e| e.to_string())?;
     // The ordinary controller creates its own player so the wallpaper AppContainer
     // starts with the same process security as a normal launch from the desktop.
     let mut warning = None;
@@ -412,7 +431,7 @@ fn restore_ordinary(root: &Path, encoded: &str) -> Result<(), String> {
         if !process.verify_peer(pid)? {
             return Err("目标播放器仍以管理员权限运行".into());
         }
-        warning = check_playback(&playback.expected, value)?;
+        warning = playback.check(value)?;
         Ok(())
     })?;
     if let Some(warning) = warning {
@@ -485,7 +504,7 @@ pub fn reopen(root: &Path, settings: bool, background: bool) -> Result<(), Strin
             if win::validate_process(pid, &crate::player(&root))?.verify_peer(pid)? {
                 return Err("播放器权限状态已变化，请重试".into());
             }
-            Resume::capture(&root, status).map(|session| Playback {
+            Resume::capture(&root, status).map(|session| Handoff {
                 session,
                 expected: playback_state(status),
             })
@@ -510,29 +529,15 @@ pub fn reopen(root: &Path, settings: bool, background: bool) -> Result<(), Strin
             .arg(serde_json::to_string(original).map_err(|e| e.to_string())?);
     }
     let panel = Launch::suspended(shell.as_ref(), &command)?;
-    let switched = (|| {
-        if let Some(original) = &original {
-            original.session.stop(&root)?;
-        }
-        panel.resume()?;
-        let mut timeout = Duration::from_secs(25);
-        if original.is_some() {
-            timeout += crate::player_control::SELECT_LOAD_TIMEOUT;
-        }
-        panel.wait_ready(timeout)?;
-        Ok(())
-    })();
-    if let Err(error) = switched {
-        drop(panel);
-        if let Some(original) = original {
-            original
-                .session
-                .restore(&root)
-                .map_err(|e| format!("{error}。恢复管理员播放器失败，{e}"))?;
-        }
-        return Err(error);
+    // This process is elevated. Only the ordinary child may restore a player.
+    // The caller reports failures and Launch::drop reclaims a hung launcher.
+    let mut timeout = Duration::from_secs(25);
+    if let Some(original) = original {
+        original.session.stop(&root)?;
+        timeout += crate::player_control::SELECT_LOAD_TIMEOUT;
     }
-    Ok(())
+    panel.resume()?;
+    panel.wait_ready(timeout)
 }
 
 #[cfg(test)]
@@ -547,6 +552,59 @@ mod tests {
             "calibrationRevision":8, "exclusiveDisplay":true, "hideKeyboardTaskbar":true,
             "outputReady":true, "monitorConnected":true
         })
+    }
+
+    #[test]
+    fn ordinary_session_matches_the_saved_playback() {
+        crate::playback_state::tests::check_sessions(|before, after| {
+            check_playback(&playback_state(before), after).is_ok()
+        });
+    }
+
+    #[test]
+    fn incomplete_handoff_is_not_a_wildcard_for_another_session() {
+        let actual = playing();
+        for field in ["importedRevision", "paused", "visible", "monitorDevice", "outputReady"] {
+            let mut expected = playback_state(&actual);
+            expected.as_object_mut().unwrap().remove(field);
+            assert!(check_playback(&expected, &actual).is_err(), "{field}");
+        }
+        // Older ordinary handoffs have no pending id but do contain the
+        // active wallpaper, revision and device fields.
+        let mut older = playback_state(&actual);
+        older.as_object_mut().unwrap().remove("deferredWallpaperId");
+        assert_eq!(check_playback(&older, &actual), Ok(None));
+    }
+
+    #[test]
+    fn ordinary_053_handoff_recovers_the_pending_id_only_from_the_saved_session() {
+        let mut waiting = playing();
+        waiting["packId"] = json!("");
+        waiting["importedRevision"] = json!("");
+        waiting["outputReady"] = json!(false);
+        waiting["monitorDevice"] = json!("");
+        waiting["monitorConnected"] = json!(false);
+        waiting["deferredWallpaperId"] = json!("probe");
+        let mut legacy = playback_state(&waiting);
+        legacy.as_object_mut().unwrap().remove("deferredWallpaperId");
+        let serialized = json!({
+            "expected": legacy,
+            "session": {
+                "pid": 1, "headless": false, "hardware": false,
+                "playback": {"pack":"probe", "revision":null, "paused":true,
+                    "visible":false, "output_ready":false, "monitor":null}
+            }
+        });
+        let previous: Handoff = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(previous.check(&waiting), Ok(None));
+        waiting["deferredWallpaperId"] = json!("other");
+        assert!(previous.check(&waiting).is_err());
+        waiting["deferredWallpaperId"] = json!("");
+        assert!(previous.check(&waiting).is_err());
+        let mut current: Handoff = serde_json::from_value(serialized).unwrap();
+        current.expected["deferredWallpaperId"] = json!("");
+        waiting["deferredWallpaperId"] = json!("probe");
+        assert!(current.check(&waiting).is_err());
     }
 
     #[test]
@@ -609,6 +667,8 @@ mod tests {
         status["monitorError"] = json!("副屏已断开");
         status["deferredWallpaperId"] = json!("probe");
         assert!(matches!(check_playback(&expected, &status), Ok(Some(_))));
+        let managed = playback_state(&playing());
+        assert!(check_playback(&managed, &status).is_err());
         for (field, value) in [
             ("deferredWallpaperId", json!("other")),
             ("monitorConnected", json!(true)),

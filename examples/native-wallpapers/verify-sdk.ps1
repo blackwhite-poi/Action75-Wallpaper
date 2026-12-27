@@ -116,7 +116,7 @@ if (@($selected | Where-Object { $projects[$_].Effekseer }).Count) {
 $public = Join-Path $OutputDirectory 'public'
 foreach ($relative in @('examples', 'wallpapers-native', 'skills/action75-wallpaper-author/sdk',
                          'vendor-source/windows-native/nlohmann', 'tools/fixtures/key-game-abi1',
-                         'LICENSE', 'Licenses/nlohmann-json-LICENSE.txt')) {
+                         'LICENSE', 'Licenses/Apache-2.0.txt', 'Licenses/nlohmann-json-LICENSE.txt')) {
     $target = Join-Path $public $relative
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
     Copy-Item -LiteralPath (Join-Path $root $relative) -Destination $target -Recurse

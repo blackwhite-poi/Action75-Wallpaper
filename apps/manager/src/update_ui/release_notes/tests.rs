@@ -69,6 +69,39 @@ fn dialog_keeps_actions_visible_and_escape_closes_even_with_a_long_release() {
 }
 
 #[test]
+#[cfg(not(feature = "update-qa"))]
+fn manual_upgrade_can_show_local_notes_without_a_published_release() {
+    if CURRENT != "0.6.0" {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::create_dir(root.join("data")).unwrap();
+    std::fs::write(root.join("data/release-installed.txt"), "0.5.3|0.6.0").unwrap();
+    let ctx = egui::Context::default();
+    crate::ui_style::install_fonts(&ctx);
+    let dialog = Dialog::start(root, &ctx, false).unwrap();
+    assert!(dialog.notes.is_none() && dialog.loading.is_none());
+    for (english, heading) in [
+        (false, "相较于 0.5.3 的主要更新"),
+        (true, "What's new since 0.5.3"),
+    ] {
+        let frame = || ctx.run(RawInput::default(), |ctx| {
+            view(ctx, None, false, english);
+        });
+        let _ = frame();
+        let output = frame();
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(t) if t.galley.text().contains(heading)
+        )));
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(t) if t.galley.text().contains("GitHub")
+        )));
+    }
+    assert!(!root.join("data/release-notes.json").exists());
+}
+
+#[test]
 fn cached_upgrade_is_acknowledged_only_after_display() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

@@ -291,7 +291,7 @@ mod windows {
         if write {
             Ok((Vec::new(), count as usize))
         } else {
-            pending.bytes.truncate(count as usize);
+            // Return the full scratch buffer. Only its first count bytes are fresh.
             Ok((std::mem::take(&mut pending.bytes), count as usize))
         }
     }
@@ -323,24 +323,32 @@ mod windows {
         while offset < bytes.len() {
             offset += transfer(&pipe, true, bytes[offset..].to_vec(), deadline)?.1;
         }
-        let mut reply = Vec::with_capacity(4096);
+        let mut reply = Vec::new();
+        let mut chunk = vec![0; 4096];
         loop {
             let room = MAX_MESSAGE.saturating_sub(reply.len());
             if room == 0 {
                 return Err("播放器响应过大".into());
             }
-            let chunk = transfer(&pipe, false, vec![0; room.min(4096)], deadline)?.0;
-            reply.extend_from_slice(&chunk);
-            if let Some(newline) = reply.iter().position(|b| *b == b'\n') {
-                if newline >= MAX_MESSAGE {
-                    return Err("播放器响应过大".into());
-                }
+            // Only the new fragment can contain the first newline. Keep the
+            // common single-read reply in place and reuse scratch on short reads.
+            chunk.truncate(room);
+            let count;
+            (chunk, count) = transfer(&pipe, false, chunk, deadline)?;
+            let fresh = &chunk[..count];
+            if let Some(newline) = fresh.iter().position(|b| *b == b'\n') {
                 // Acknowledging the complete message prevents server disconnect
                 // from discarding unread output. This is not another command.
                 let _ = transfer(&pipe, true, vec![b'\n'], deadline);
-                return serde_json::from_slice(&reply[..newline])
-                    .map_err(|_| "播放器返回了无效数据".into());
+                let line = if reply.is_empty() {
+                    &fresh[..newline]
+                } else {
+                    reply.extend_from_slice(&fresh[..newline]);
+                    &reply[..]
+                };
+                return serde_json::from_slice(line).map_err(|_| "播放器返回了无效数据".into());
             }
+            reply.extend_from_slice(fresh);
         }
     }
 
@@ -464,6 +472,15 @@ mod windows {
         pub fn spawn_responses(
             name: String,
             count: usize,
+            response: impl FnMut(&Value) -> Option<Value> + Send + 'static,
+        ) -> thread::JoinHandle<Vec<Value>> {
+            spawn_responses_until(name, count, None, response)
+        }
+
+        pub fn spawn_responses_until(
+            name: String,
+            count: usize,
+            stop_action: Option<&'static str>,
             mut response: impl FnMut(&Value) -> Option<Value> + Send + 'static,
         ) -> thread::JoinHandle<Vec<Value>> {
             let (ready, receiver) = mpsc::channel();
@@ -504,6 +521,7 @@ mod windows {
                     }
                     let request = serde_json::from_slice(&request).unwrap();
                     let reply = response(&request);
+                    let stop = stop_action.is_some_and(|action| request["action"] == action);
                     requests.push(request);
                     if let Some(reply) = reply {
                         let mut bytes = serde_json::to_vec(&reply).unwrap();
@@ -537,6 +555,9 @@ mod windows {
                             0
                         );
                         assert_eq!(&ack, b"\n");
+                    }
+                    if stop {
+                        break;
                     }
                 }
                 requests
@@ -575,6 +596,21 @@ mod tests {
             serde_json::from_slice::<Value>(&sent).unwrap()["action"],
             "status"
         );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn accepts_final_byte_terminator_and_ignores_trailing_data() {
+        for padding in [0, 4093, MAX_MESSAGE - 3] {
+            let mut bytes = vec![b' '; padding];
+            bytes.extend_from_slice(b"{}\n");
+            if padding == 0 {
+                bytes.extend_from_slice(b"ignored");
+            }
+            let (pipe, server) = windows::test_server::spawn(vec![bytes], Duration::ZERO);
+            let empty = serde_json::json!({});
+            assert_eq!(request(&pipe, &empty).unwrap(), empty);
+            server.join().unwrap();
+        }
     }
     #[cfg(windows)]
     #[test]

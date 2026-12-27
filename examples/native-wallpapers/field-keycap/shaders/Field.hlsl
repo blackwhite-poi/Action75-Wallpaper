@@ -25,7 +25,8 @@ V vs(uint id:SV_VertexID){V v;v.uv=float2((id<<1)&2,id&2);v.position=float4(v.uv
 float hash(float2 p){return frac(sin(dot(p,float2(127.1,311.7)))*43758.5453);}
 float noise(float2 p){float2 i=floor(p),f=frac(p);f=f*f*f*(f*(f*6-15)+10);return noiseTex.SampleLevel(repeatLinear,(i+f+.5)/256,0).r;}
 float fbm(float2 p){float sum=0,a=.5;[unroll]for(int i=0;i<5;++i){if(i>2 && finish.z<.5)break;sum+=a*noise(p);p=mul(float2x2(.8,-.6,.6,.8),p)*2.03+13.7;a*=.5;}return sum;}
-float ridge(float2 p){return 1-abs(2*fbm(p)-1);}
+// UNORM noise keeps the ridge nonnegative. Make this explicit for pow's log instruction.
+float ridge(float2 p){return abs(1-abs(2*fbm(p)-1));}
 float3 ramp(float v){return paletteTex.SampleLevel(clampLinear,float2(saturate(v),.5),0).rgb;}
 float gauss(float d,float width){return exp(-d*d/max(width*width,.0000001));}
 uint tileIndex(float2 uv) {
@@ -56,25 +57,20 @@ float4 sim(V v):SV_TARGET {
  }
  return float4(clamp(velocity,-.2,.2),clamp(density,0,4),clamp(heat,0,4));
 }
-#ifdef BACKGROUND_ONLY
-#define visibleHits 0
-#define visibleArcs 0
-#else
-#define visibleHits geometry.x
-#define visibleArcs finish.w
-#endif
 float3 nebula(float2 uv,float4 fluid) {
  float t=clock.x;float2 p=uv*float2(clock.z,1)*3.4/dynamics.z;
  float2 warp=float2(fbm(p+float2(t*.05,0)),fbm(p+float2(5.2,-t*.04)));
  p+=(warp-.5)*dynamics.y*2+fluid.rg*7;
  // Keystrokes bend the material itself; they do not stamp a stock ring sprite.
  float disturbance=0;
- [loop]for(int k=0;k<(int)visibleHits;++k){
+#ifndef BACKGROUND_ONLY
+ [loop]for(int k=0;k<(int)geometry.x;++k){
   float2 d=(uv-hits[k].xy)*float2(clock.z,1);float r=length(d);
   float twist=exp(-r*9/(dynamics.z*dynamics.w))*hits[k].w;
   p+=float2(-d.y,d.x)*twist*3*dynamics.y;
   disturbance+=twist;
  }
+#endif
  float trans=1;float3 cloud=0;
  // Front-to-back accumulation through eight warped density layers.
  [unroll]for(int z=0;z<8;++z){if(z>=5 && finish.z<1.5)break;
@@ -88,7 +84,9 @@ float3 nebula(float2 uv,float4 fluid) {
  }
  // With no effective hit, disturbance is zero and the mineral term contributes nothing.
  float mineral=0;
- [branch] if(visibleHits>0)mineral=pow(ridge(p*2.7+warp),18);
+#ifndef BACKGROUND_ONLY
+ [branch] if(geometry.x>0)mineral=pow(ridge(p*2.7+warp),18);
+#endif
 #ifdef GRADE_BACKGROUND
  cloud=gradeBackground(cloud);
 #endif
@@ -107,7 +105,8 @@ float3 electric(float2 uv,float4 fluid) {
  float2 p=uv*float2(clock.z,1);float t=clock.x;
  float energy=0,glow=0;
  float imprints=0;
- [branch] if(visibleArcs>0 || visibleHits>0){
+#ifndef BACKGROUND_ONLY
+ [branch] if(finish.w>0 || geometry.x>0){
   uint tile=tileIndex(uv);
   uint localArcs=arcTiles[tile/4][tile%4];
   [loop]while(localArcs!=0){
@@ -145,6 +144,7 @@ float3 electric(float2 uv,float4 fluid) {
    glow+=gauss(d,.033*dynamics.z)*hits[k].w*.25;
   }
  }
+#endif
  float2 g=abs(frac(uv*float2(48,18))-.5);
  float grid=pow(saturate(1-min(g.x,g.y)*25),8)*.012;
 #ifdef GRADE_BACKGROUND
@@ -240,7 +240,8 @@ float4 iceGeometry(float2 local,float grow,float seed,int kind,float density) {
 float iceCoverage(float distance,float pixel){return 1-smoothstep(-pixel*.65,pixel*.65,distance);}
 float3 crystal(float2 uv,float4 fluid) {
  float2 p=uv*float2(clock.z,1);float3 color=0;
- [loop]for(int i=0;i<(int)visibleHits;++i){
+#ifndef BACKGROUND_ONLY
+ [loop]for(int i=0;i<(int)geometry.x;++i){
   float2 delta=(p-hits[i].xy*float2(clock.z,1))/dynamics.z;
   if(dot(delta,delta)>hitInfo[i].w*hitInfo[i].w)continue;
   float seed=hitInfo[i].x;float2 rotation=hitInfo[i].yz;
@@ -323,6 +324,7 @@ float3 crystal(float2 uv,float4 fluid) {
   float3 crystal=(transmission+highlights+ramp(.96)*sparkle)*top+sideColor*side;
   color=color*(1-volume*fade*(.13+opticalDepth*.16))+crystal*fade;
  }
+#endif
  float haze=fbm(p*4+float2(clock.x*.01,0));
  return ramp(.22)*haze*.012*look.z+color*look.y;
 }
@@ -331,11 +333,13 @@ float3 crystal(float2 uv,float4 fluid) {
 float3 textile(float2 uv,float4 fluid) {
  float2 p=uv*float2(clock.z,1);float t=clock.x;
  float bend=0,pulse=0;
- [loop]for(int i=0;i<(int)visibleHits;++i){
+#ifndef BACKGROUND_ONLY
+ [loop]for(int i=0;i<(int)geometry.x;++i){
   float2 d=p-hits[i].xy*float2(clock.z,1);float r=length(d);
   bend+=sin(r*28-hits[i].z*5)*exp(-r*3)*hits[i].w*.075*dynamics.w;
   pulse+=gauss(r,.11*dynamics.z)*hits[i].w;
  }
+#endif
  float2 q=p+float2(sin(p.y*4+t*.15),cos(p.x*3-t*.11))*.13*dynamics.y;
  q+=fluid.rg*3+bend;
  float warp=sin(q.x*2.4+q.y*1.7-t*.18)*.12+fbm(q*2+t*.025)*.15;
@@ -362,9 +366,10 @@ float3 textile(float2 uv,float4 fluid) {
  return color;
 }
 float4 shade(V v):SV_TARGET {
- float4 fluid=stateTex.SampleLevel(clampLinear,v.uv,0);
  #ifdef BACKGROUND_ONLY
- fluid=0;
+ float4 fluid=0;
+ #else
+ float4 fluid=stateTex.SampleLevel(clampLinear,v.uv,0);
  #endif
  float3 color;
 #if FIELD_THEME == 0

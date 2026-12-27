@@ -1,4 +1,5 @@
 #include "Dx12Output.h"
+#include <atomic>
 #include <stdexcept>
 #include <cstdio>
 #include <vector>
@@ -12,11 +13,14 @@ void checked(HRESULT hr, const char *op) {
     throw std::runtime_error(message);
   }
 }
-void waitFor(ID3D12Fence *fence, UINT64 value, HANDLE event) {
-  auto completed = fence->GetCompletedValue();
+bool complete(ID3D12Fence *fence, UINT64 value) {
+  const auto completed = fence->GetCompletedValue();
   if (completed == UINT64_MAX)
     throw std::runtime_error("D3D12 device removed");
-  if (completed >= value)
+  return completed >= value;
+}
+void waitFor(ID3D12Fence *fence, UINT64 value, HANDLE event) {
+  if (complete(fence, value))
     return;
   ResetEvent(event);
   checked(fence->SetEventOnCompletion(value, event), "Arm D3D12 fence");
@@ -24,10 +28,7 @@ void waitFor(ID3D12Fence *fence, UINT64 value, HANDLE event) {
   for (auto now = GetTickCount64(); now < deadline; now = GetTickCount64()) {
     if (WaitForSingleObject(event, static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0)
       break;
-    completed = fence->GetCompletedValue();
-    if (completed == UINT64_MAX)
-      throw std::runtime_error("D3D12 device removed");
-    if (completed >= value)
+    if (complete(fence, value))
       return;
     // A registration from an earlier timed-out wait can still signal this event.
   }
@@ -39,12 +40,12 @@ D3D12_HEAP_PROPERTIES heap(D3D12_HEAP_TYPE type) {
   p.CreationNodeMask = p.VisibleNodeMask = 1;
   return p;
 }
-void transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
-                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+D3D12_RESOURCE_BARRIER transition(ID3D12Resource *resource, D3D12_RESOURCE_STATES before,
+                                  D3D12_RESOURCE_STATES after) {
   D3D12_RESOURCE_BARRIER b{};
   b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
   b.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
-  list->ResourceBarrier(1, &b);
+  return b;
 }
 } // namespace
 
@@ -54,45 +55,95 @@ Dx12CompositionSurface::~Dx12CompositionSurface() {
     CloseHandle(handle_);
 }
 
-struct Dx12Output::Readback {
+// Reserve a retirement slot before any work can reach this queue. A permanently
+// stalled device cannot turn repeated output recreation into unbounded retention.
+struct Dx12Output::Retirement {
+  struct Slot {
+    inline static std::atomic<unsigned> count{0};
+    Slot() {
+      if (count.fetch_add(1) >= maxQueues_) {
+        --count;
+        throw std::runtime_error("D3D12 output queue limit reached, waiting for GPU retirement");
+      }
+    }
+    ~Slot() { --count; }
+  } slot;
   Ptr<ID3D12Device> device;
   Ptr<ID3D12CommandQueue> queue;
   Ptr<ID3D12CommandAllocator> allocator;
   Ptr<ID3D12GraphicsCommandList> commands;
-  Ptr<ID3D12Fence> fence;
-  Ptr<ID3D12Resource> source, pixels;
+  Ptr<ID3D12Fence> fence, handoff;
+  Ptr<IDXGISwapChain3> chain;
+  Ptr<ID3D12Resource> source, buffers[2], pixels;
+  HANDLE event = nullptr, removed = nullptr, ready = nullptr;
   UINT64 value = 0;
-  PTP_WORK work = nullptr;
+  bool armed = false;
+  PTP_WAIT wait = CreateThreadpoolWait(wake, this, nullptr);
 
-  ~Readback() {
-    if (work)
-      CloseThreadpoolWork(work);
+  Retirement() {
+    if (!wait)
+      throw std::runtime_error("Cannot create D3D12 retirement wait");
   }
-  bool complete() const noexcept {
-    return fence->GetCompletedValue() >= value || FAILED(device->GetDeviceRemovedReason());
+  ~Retirement() {
+    CloseThreadpoolWait(wait);
+    if (event) CloseHandle(event);
+    if (removed) CloseHandle(removed);
+    if (ready) CloseHandle(ready);
   }
-  static void CALLBACK retire(PTP_CALLBACK_INSTANCE callback, void *context, PTP_WORK) {
-    std::unique_ptr<Readback> readback(static_cast<Readback *>(context));
-    CallbackMayRunLong(callback);
-    if (!readback->complete())
-      readback->fence->SetEventOnCompletion(readback->value, nullptr);
-    // Registration can fail under memory pressure. The commands still own
-    // these resources until the fence completes or the device is removed.
-    while (!readback->complete())
-      Sleep(100);
+  void watch() noexcept {
+    // No resident worker or periodic timer. Only retry a failed event
+    // registration (e.g. out of memory) with a one-shot relative timeout.
+    if (!armed)
+      armed = SUCCEEDED(fence->SetEventOnCompletion(value, event));
+    FILETIME retry{static_cast<DWORD>(-1000000), MAXDWORD}; // 100 ms
+    SetThreadpoolWait(wait, event, armed ? nullptr : &retry);
+  }
+  static void CALLBACK wake(PTP_CALLBACK_INSTANCE, void *context, PTP_WAIT, TP_WAIT_RESULT) {
+    auto *pending = static_cast<Retirement *>(context);
+    // An old timed-out wait may also have signalled the shared event.
+    if (pending->fence->GetCompletedValue() >= pending->value ||
+        FAILED(pending->device->GetDeviceRemovedReason()))
+      delete pending;
+    else
+      pending->watch();
   }
 };
 
 Dx12Output::Dx12Output() = default;
 Dx12Output::~Dx12Output() {
   clearComposition();
-  if (readback_ && !readback_->complete()) {
-    const auto work = readback_.release()->work;
-    SubmitThreadpoolWork(work);
-  } else if (completion_ && submitted_ && event_) {
-    try {
-      waitFor(completion_.Get(), submitted_, event_);
-    } catch (...) {
+  const auto pending = [&] {
+    return submitted_ && completion_->GetCompletedValue() < submitted_ && !deviceLost();
+  };
+  if (pending()) {
+    // Only a signal on this queue can prove the commands drained. Retry a
+    // failed signal once, never substitute a CPU signal for GPU completion.
+    if (signalFailed_)
+      queue_->Signal(completion_.Get(), submitted_);
+    ResetEvent(event_);
+    retirement_->armed = SUCCEEDED(completion_->SetEventOnCompletion(submitted_, event_));
+    // Give a healthy chain one frame to release its HWND for immediate reuse.
+    if (retirement_->armed)
+      WaitForSingleObject(event_, 16);
+    if (pending()) {
+      auto *flight = retirement_.release();
+      flight->device = std::move(device_);
+      flight->queue = std::move(queue_);
+      flight->allocator = std::move(allocator_);
+      flight->commands = std::move(list_);
+      flight->fence = std::move(completion_);
+      flight->handoff = std::move(inFlightFence_);
+      flight->chain = std::move(chain_);
+      flight->source = std::move(inFlightSurface_);
+      flight->buffers[0] = std::move(buffers_[0]);
+      flight->buffers[1] = std::move(buffers_[1]);
+      flight->pixels = std::move(readback_);
+      flight->value = submitted_;
+      flight->event = event_;
+      flight->removed = removedEvent;
+      flight->ready = frameReady;
+      flight->watch();
+      return;
     }
   }
   if (frameReady)
@@ -123,7 +174,8 @@ bool Dx12Output::initializeComposition(HWND window, unsigned w, unsigned h, GpuP
       if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
         break;
     }
-    // The compositor binds the player HWND. Only the worker creates a D3D12 device.
+    // The compositor binds the player HWND. Each prepared host chain
+    // gets a separate copy queue and never exports its surface handle.
     checked(DCompositionCreateDevice2(nullptr, IID_PPV_ARGS(&composition_)), "Create desktop compositor");
     if (window && !retargetComposition(window, error))
       return false;
@@ -204,6 +256,7 @@ bool Dx12Output::showComposition(const std::shared_ptr<Dx12CompositionSurface> &
         composition_->Commit();
         checked(committed, "Commit wallpaper surface");
       }
+      readyComposition_.reset();
       shownSurface_ = surface;
     }
     return true;
@@ -219,7 +272,109 @@ void Dx12Output::clearComposition() noexcept {
     composition_->Commit();
     shownSurface_.reset();
   }
-  compositionPresent_ = S_OK;
+  readyComposition_.reset();
+}
+
+Microsoft::WRL::ComPtr<ID3D12CommandQueue> Dx12Output::reusableCompositionQueue() const noexcept {
+  if (!boundSurface_ || !chain_ || signalFailed_ || !completion_ ||
+      completion_->GetCompletedValue() != submitted_ || deviceLost())
+    return {};
+  return queue_;
+}
+
+void Dx12Output::initializeQueue(IDXGIAdapter1 *adapter, ID3D12CommandQueue *previousQueue) {
+  retirement_ = std::make_unique<Retirement>();
+  DXGI_ADAPTER_DESC1 desc{};
+  checked(adapter->GetDesc1(&desc), "Read DX12 adapter");
+  adapterName = desc.Description;
+  adapterLuid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
+  // The host only queues completed worker frames. It never enqueues a GPU
+  // wait on a worker. Validation returns ownership on the CPU and all actual
+  // copies and Presents are serialized by the player. Only the DIRECT queue
+  // is shared; each chain owns its own commands, surfaces, fences and slot.
+  Ptr<ID3D12Device> owner;
+  if (previousQueue && SUCCEEDED(previousQueue->GetDevice(IID_PPV_ARGS(&owner))) &&
+      owner.Get() == device_.Get() && previousQueue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT)
+    queue_ = previousQueue;
+  if (!queue_) {
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    checked(device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_)), "Create output queue");
+  }
+  checked(
+      device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator_)),
+      "Create output allocator");
+  checked(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.Get(), nullptr,
+                                     IID_PPV_ARGS(&list_)),
+          "Create output command list");
+  checked(list_->Close(), "Close output command list");
+  checked(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completion_)),
+          "Create output completion fence");
+  event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  removedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (!event_ || !removedEvent)
+    throw std::runtime_error("Cannot create output fence events");
+  checked(completion_->SetEventOnCompletion(UINT64_MAX, removedEvent),
+          "Arm D3D12 removal notification");
+}
+
+// Only this host creates a chain. Its back buffers are distinct from the
+// shared offscreen texture even during detached first-frame validation.
+Dx12Output::Setup Dx12Output::initializeCompositionChain(LUID adapterId, HANDLE surface,
+    unsigned w, unsigned h, bool premultiplied, std::string &error, ID3D12CommandQueue *previousQueue) {
+  try {
+    Ptr<IDXGIFactory4> factory;
+    Ptr<IDXGIAdapter1> adapter;
+    checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create DXGI factory");
+    checked(factory->EnumAdapterByLuid(adapterId, IID_PPV_ARGS(&adapter)), "Find host composition adapter");
+    const auto deviceResult = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device_));
+    if (deviceResult == DXGI_ERROR_UNSUPPORTED) {
+      error = "Host adapter does not support D3D12 (0x887A0004)";
+      return Setup::UnsupportedAdapter;
+    }
+    checked(deviceResult, "Create host composition device");
+    initializeQueue(adapter.Get(), previousQueue);
+    Ptr<IDXGIFactoryMedia> media;
+    Ptr<IDXGISwapChain1> chain;
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = w;
+    desc.Height = h;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = premultiplied ? DXGI_ALPHA_MODE_PREMULTIPLIED : DXGI_ALPHA_MODE_IGNORE;
+    HRESULT hr = factory.As(&media);
+    if (SUCCEEDED(hr)) {
+      hr = media->CreateSwapChainForCompositionSurfaceHandle(queue_.Get(), surface, &desc, nullptr, &chain);
+      if ((hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG) &&
+          previousQueue && queue_.Get() == previousQueue && !deviceLost()) {
+        // Preserve the original route if this driver needs a dedicated queue.
+        chain.Reset();
+        D3D12_COMMAND_QUEUE_DESC dedicated{};
+        checked(device_->CreateCommandQueue(&dedicated, IID_PPV_ARGS(queue_.ReleaseAndGetAddressOf())),
+                "Create dedicated output queue");
+        hr = media->CreateSwapChainForCompositionSurfaceHandle(queue_.Get(), surface, &desc, nullptr, &chain);
+      }
+    }
+    if (FAILED(hr)) {
+      char detail[128]{};
+      snprintf(detail, sizeof(detail), "Host composition setup (HRESULT 0x%08lX) last_phase=D3D12SwapChain", hr);
+      error = detail;
+      if (deviceLost() || hr == E_ACCESSDENIED || hr == DXGI_ERROR_ACCESS_DENIED ||
+          hr == DXGI_ERROR_WAIT_TIMEOUT || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_REMOVED ||
+          hr == DXGI_ERROR_DEVICE_HUNG || hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR)
+        return Setup::Failed;
+      return Setup::SurfaceFailure;
+    }
+    checked(chain.As(&chain_), "Open host composition chain");
+    boundSurface_ = surface;
+    return resize(w, h, error) ? Setup::Ready : Setup::Failed;
+  } catch (const std::exception &failure) {
+    error = failure.what();
+    return Setup::Failed;
+  }
 }
 
 bool Dx12Output::initialize(HWND window, unsigned w, unsigned h, bool warp,
@@ -248,27 +403,7 @@ bool Dx12Output::initialize(HWND window, unsigned w, unsigned h, bool warp,
       if (!device_)
         throw std::runtime_error("No compatible Direct3D 12 graphics adapter");
     }
-    DXGI_ADAPTER_DESC1 desc{};
-    checked(adapter->GetDesc1(&desc), "Read DX12 adapter");
-    adapterName = desc.Description;
-    adapterLuid = (uint64_t(uint32_t(desc.AdapterLuid.HighPart)) << 32) | desc.AdapterLuid.LowPart;
-    D3D12_COMMAND_QUEUE_DESC queueDesc{};
-    checked(device_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue_)), "Create output queue");
-    checked(
-        device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator_)),
-        "Create output allocator");
-    checked(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.Get(), nullptr,
-                                       IID_PPV_ARGS(&list_)),
-            "Create output command list");
-    checked(list_->Close(), "Close output command list");
-    checked(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&completion_)),
-            "Create output completion fence");
-    event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    removedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!event_ || !removedEvent)
-      throw std::runtime_error("Cannot create output fence events");
-    checked(completion_->SetEventOnCompletion(UINT64_MAX, removedEvent),
-            "Arm D3D12 removal notification");
+    initializeQueue(adapter.Get());
     width = w;
     height = h;
     if (window)
@@ -281,7 +416,6 @@ bool Dx12Output::initialize(HWND window, unsigned w, unsigned h, bool warp,
 }
 bool Dx12Output::attachSharedWindow(HWND window, std::string &error, bool failAfterBinding) {
   try {
-    auto preparedFrame = buffers_[0];
     Ptr<IDXGIFactory2> factory;
     checked(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Create swap chain factory");
     DXGI_SWAP_CHAIN_DESC1 desc{};
@@ -304,22 +438,9 @@ bool Dx12Output::attachSharedWindow(HWND window, std::string &error, bool failAf
     frameReady = chain_->GetFrameLatencyWaitableObject();
     if (!frameReady)
       throw std::runtime_error("Cannot get D3D12 swap-chain frame latency event");
-    if (!resize(width, height, error))
-      return false;
-    if (preparedFrame) {
-      begin();
-      inFlightSurface_ = std::move(preparedFrame);
-      auto *source = inFlightSurface_.Get();
-      auto *destination = target();
-      transition(list_.Get(), source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      transition(list_.Get(), destination, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-      list_->CopyResource(destination, source);
-      transition(list_.Get(), destination, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-      transition(list_.Get(), source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-      submit();
-      checked(chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT), "Present prepared wallpaper frame");
-    }
-    return true;
+    // Binding precedes the final activation checks. Retire the offscreen
+    // candidate here. Only the player's approved next frame may present.
+    return resize(width, height, error);
   } catch (const std::exception &failure) {
     error = failure.what();
     return false;
@@ -335,8 +456,11 @@ bool Dx12Output::resize(unsigned w, unsigned h, std::string &error) {
       return true;
     }
     waitFor(completion_.Get(), submitted_, event_);
-    readback_.reset();
-    cachedReadback_.reset();
+    // A newly attached HWND chain can still have the old offscreen buffer
+    // at this size. Only reuse an existing offscreen target while detached.
+    if (!chain_ && buffers_[0] && width == w && height == h)
+      return true;
+    readback_.Reset();
     for (auto &buffer : buffers_)
       buffer.Reset();
     if (chain_) {
@@ -344,7 +468,7 @@ bool Dx12Output::resize(unsigned w, unsigned h, std::string &error) {
       checked(chain_->GetDesc1(&actual), "Inspect D3D12 swap chain");
       if (actual.Width != w || actual.Height != h)
         checked(chain_->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN,
-                                      DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT),
+                                      actual.Flags),
                 "Resize D3D12 swap chain");
       for (UINT i = 0; i < 2; ++i)
         checked(chain_->GetBuffer(i, IID_PPV_ARGS(&buffers_[i])), "Acquire D3D12 swap buffer");
@@ -374,55 +498,97 @@ bool Dx12Output::resize(unsigned w, unsigned h, std::string &error) {
 ID3D12Resource *Dx12Output::target() {
   return buffers_[chain_ ? chain_->GetCurrentBackBufferIndex() : 0].Get();
 }
-void Dx12Output::begin() {
-  waitFor(completion_.Get(), submitted_, event_);
-  readback_.reset();
+void Dx12Output::resetCompletedCommands() {
   checked(allocator_->Reset(), "Reset output allocator");
   checked(list_->Reset(allocator_.Get(), nullptr), "Reset output command list");
 }
-void Dx12Output::submit(ID3D12Fence *handoff, UINT64 value, std::unique_ptr<Readback> readback) {
+void Dx12Output::submit(ID3D12Fence *handoff, UINT64 value) {
   checked(list_->Close(), "Close output commands");
   const auto completionValue = ++submitted_;
-  if (readback) {
-    readback->value = completionValue;
-    readback_ = std::move(readback);
-  }
   ID3D12CommandList *commands[] = {list_.Get()};
   queue_->ExecuteCommandLists(1, commands);
   const auto returned = handoff ? queue_->Signal(handoff, value) : S_OK;
-  checked(queue_->Signal(completion_.Get(), completionValue), "Signal output completion");
+  const auto signalled = queue_->Signal(completion_.Get(), completionValue);
+  signalFailed_ = FAILED(signalled);
+  checked(signalled, "Signal output completion");
   checked(returned, "Return texture to wallpaper worker");
 }
-bool Dx12Output::copyFrame(ID3D12Resource *src, ID3D12Fence *fence, UINT64 done,
-                           std::string &error) {
-  try {
-    // A crashed worker must never leave an indefinite Wait on the host's queue.
+FrameHandoff Dx12Output::transferFrame(ID3D12Resource *src, ID3D12Fence *fence, UINT64 done,
+                                      bool discard, WaitMode mode) {
+  const bool copy = !validating && !discard;
+  // A crashed worker must never leave an indefinite Wait on the host queue.
+  // Both fences are monotonic. Poll once, before touching in-flight resources.
+  if (mode == WaitMode::Poll) {
+    if (!complete(fence, done) || (copy && !complete(completion_.Get(), submitted_)))
+      return FrameHandoff::Pending;
+  } else {
     waitFor(fence, done, event_);
-    if (!validating) {
-      begin();
-      inFlightFence_ = fence;
-      inFlightSurface_ = src;
-      auto *dest = target();
-      transition(list_.Get(), src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      transition(list_.Get(), dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-      list_->CopyResource(dest, src);
-      transition(list_.Get(), dest, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
-      transition(list_.Get(), src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-      submit(fence, done + 1);
-    } else {
-      // Validation only waited on the CPU. No host queue references this frame.
-      checked(fence->Signal(done + 1), "Return validated texture to wallpaper worker");
-    }
-    return true;
+    if (copy)
+      waitFor(completion_.Get(), submitted_, event_);
+  }
+  if (copy) {
+    resetCompletedCommands();
+    inFlightFence_ = fence;
+    inFlightSurface_ = src;
+    auto *dest = target();
+    const D3D12_RESOURCE_BARRIER before[] = {
+        transition(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE),
+        transition(dest, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+    list_->ResourceBarrier(2, before);
+    list_->CopyResource(dest, src);
+    const D3D12_RESOURCE_BARRIER after[] = {
+        transition(dest, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+        transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
+    list_->ResourceBarrier(2, after);
+    submit(fence, done + 1);
+    copyReady_ = true;
+  } else {
+    copyReady_ = false;
+    // No host queue references this frame. CPU may return its ownership.
+    checked(fence->Signal(done + 1), "Return validated texture to wallpaper worker");
+  }
+  return FrameHandoff::Completed;
+}
+bool Dx12Output::copyFrame(ID3D12Resource *src, ID3D12Fence *fence, UINT64 done,
+                           std::string &error, bool discard) {
+  try {
+    return transferFrame(src, fence, done, discard, WaitMode::Block) == FrameHandoff::Completed;
   } catch (const std::exception &e) {
     error = e.what();
     return false;
   }
 }
-HRESULT Dx12Output::present() {
-  if (composes())
-    return compositionPresent_;
-  return chain_ ? chain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT) : S_OK;
+FrameHandoff Dx12Output::pollFrame(ID3D12Resource *src, ID3D12Fence *fence, UINT64 done,
+                                  std::string &error, bool discard) {
+  try {
+    return transferFrame(src, fence, done, discard, WaitMode::Poll);
+  } catch (const std::exception &failure) {
+    error = failure.what();
+    return FrameHandoff::Failed;
+  }
+}
+bool Dx12Output::queueComposition(const std::shared_ptr<Dx12Output> &frame, std::string &error) {
+  readyComposition_.reset();
+  if (!shownSurface_ || !frame || !frame->copyReady_ || frame->boundSurface_ != shownSurface_->handle()) {
+    error = "Wallpaper frame does not belong to the attached composition surface";
+    return false;
+  }
+  readyComposition_ = frame;
+  return true;
+}
+HRESULT Dx12Output::present(const SubmitFrame &submit) {
+  if (composes()) {
+    const auto frame = readyComposition_.lock();
+    readyComposition_.reset();
+    if (!shownSurface_ || !frame || frame->boundSurface_ != shownSurface_->handle())
+      return DXGI_ERROR_INVALID_CALL;
+    return frame->present(submit);
+  }
+  if (boundSurface_) {
+    if (!copyReady_) return DXGI_ERROR_INVALID_CALL;
+    copyReady_ = false;
+  }
+  return chain_ ? submit(chain_.Get()) : S_OK;
 }
 bool Dx12Output::saveFrame(const std::filesystem::path &path, std::string &error) {
   return readFrame([&](UINT pitch, BYTE *pixels) {
@@ -430,17 +596,22 @@ bool Dx12Output::saveFrame(const std::filesystem::path &path, std::string &error
   }, error);
 }
 bool Dx12Output::readFrame(const FrameReader &read, std::string &error) {
+  if (chain_ || composes()) {
+    error = "D3D12 readback requires offscreen output";
+    return false;
+  }
+  return readTarget(read, error);
+}
+bool Dx12Output::readTarget(const FrameReader &read, std::string &error) {
   try {
-    if (chain_ || composes())
-      throw std::runtime_error("D3D12 readback requires offscreen output");
-    auto desc = target()->GetDesc();
+    auto *source = target();
+    const auto desc = source->GetDesc();
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
     UINT64 total = 0;
     device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
-    // Reuse the staging buffer only after its fence completed. A timed-out
-    // transfer stays in readback_ for the existing asynchronous retirement path.
-    auto pending = std::move(cachedReadback_);
-    if (!pending) {
+    // The same queue completion protects copies and readbacks. Reuse the
+    // staging buffer only after confirming the previous transfer.
+    if (!readback_) {
       auto memory = heap(D3D12_HEAP_TYPE_READBACK);
       D3D12_RESOURCE_DESC buffer{};
       buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -448,44 +619,37 @@ bool Dx12Output::readFrame(const FrameReader &read, std::string &error) {
       buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = 1;
       buffer.SampleDesc.Count = 1;
       buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-      pending = std::make_unique<Readback>();
       checked(device_->CreateCommittedResource(&memory, D3D12_HEAP_FLAG_NONE, &buffer,
                                                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                               IID_PPV_ARGS(&pending->pixels)),
+                                               IID_PPV_ARGS(&readback_)),
               "Create D3D12 readback");
-      pending->device = device_;
-      pending->queue = queue_;
-      pending->allocator = allocator_;
-      pending->commands = list_;
-      pending->fence = completion_;
-      pending->source = target();
-      pending->work = CreateThreadpoolWork(Readback::retire, pending.get(), nullptr);
-      if (!pending->work)
-        throw std::runtime_error("Cannot create D3D12 readback cleanup work");
     }
-    auto *readback = pending->pixels.Get();
-    begin();
-    transition(list_.Get(), target(), D3D12_RESOURCE_STATE_COMMON,
-               D3D12_RESOURCE_STATE_COPY_SOURCE);
+    waitFor(completion_.Get(), submitted_, event_);
+    resetCompletedCommands();
+    const auto before = transition(source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list_->ResourceBarrier(1, &before);
     D3D12_TEXTURE_COPY_LOCATION dst{};
-    dst.pResource = readback;
+    dst.pResource = readback_.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint = footprint;
     D3D12_TEXTURE_COPY_LOCATION src{};
-    src.pResource = target();
+    src.pResource = source;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     list_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    transition(list_.Get(), target(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-               D3D12_RESOURCE_STATE_COMMON);
-    submit(nullptr, 0, std::move(pending));
+    const auto after = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    list_->ResourceBarrier(1, &after);
+    submit();
     waitFor(completion_.Get(), submitted_, event_);
+    auto readback = std::move(readback_);
     void *pixels = nullptr;
     D3D12_RANGE range{0, SIZE_T(total)};
     checked(readback->Map(0, &range, &pixels), "Map D3D12 readback");
     const bool ok = read(footprint.Footprint.RowPitch, static_cast<BYTE *>(pixels));
     D3D12_RANGE none{};
     readback->Unmap(0, &none);
-    cachedReadback_ = std::move(readback_);
+    // A reader may resize the output or perform a nested read.
+    if (!readback_ && !chain_ && width == desc.Width && height == desc.Height)
+      readback_ = std::move(readback);
     return ok;
   } catch (const std::exception &e) {
     error = e.what();
@@ -584,11 +748,11 @@ void PlayerOutput::clearDesktop11() noexcept {
   desktopWindow_ = nullptr;
 }
 
-bool PlayerOutput::present(std::string &error) {
+bool PlayerOutput::present(std::string &error, const SubmitFrame &submit) {
   if (!dx12_ && !desktopChain_)
-    return NativeRenderer::present(error);
+    return NativeRenderer::present(error, submit);
   if (dx12_) {
-    result_ = dx12_->present();
+    result_ = dx12_->present(submit);
   } else {
     if (desktopWidth_ != width() || desktopHeight_ != height()) {
       result_ = desktopChain_->ResizeBuffers(0, width(), height(), DXGI_FORMAT_UNKNOWN, 0);
@@ -603,7 +767,7 @@ bool PlayerOutput::present(std::string &error) {
     result_ = desktopChain_->GetBuffer(0, IID_PPV_ARGS(&target));
     if (SUCCEEDED(result_)) {
       context()->CopyResource(target.Get(), outputTexture());
-      result_ = desktopChain_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+      result_ = submit(desktopChain_.Get());
     }
   }
   if (presentPending()) {
