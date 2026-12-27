@@ -1,0 +1,28 @@
+name: Published installer upgrade
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install verifier dependencies
+        run: python -m pip install psutil pywin32 pillow
+      - name: Verify license refusal, upgrade and rollback using both public installers
+        shell: pwsh
+        run: |
+          python -B tools/verify-installed-update.py released-pair --baseline-proof tools/released-upgrade.json --work "$env:RUNNER_TEMP/action75-live"
+      - name: Save verification reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: published-installer-handoff
+          path: ${{ runner.temp }}/action75-live/**/result.json
+          if-no-files-found: warn

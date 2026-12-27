@@ -543,18 +543,57 @@ def verify_installer_handoff(run, baseline, metadata, candidate, receipt, rollba
             write(run / "result.json", report)
 
 
-def exercise_published(work, candidate, receipt_path):
+def require_disposable_runner():
     require(os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "The public baseline may only be installed on a disposable GitHub-hosted runner")
     installed, autorun, links = qa.production_snapshot()
     require(installed is None and autorun is None and not any(links),
             "Existing ACTION75 installation signals found; refusing the published-upgrade test")
+
+
+def download_release_installer(work, release):
+    """Download a public artifact only from the fixed repo. Check pinned bytes before execution."""
+    number = release["version"]
+    name = asset_name(number)
+    url = f"https://github.com/{RELEASE_REPO}/releases/download/v{number}/{name}"
+    path = work / name
+    curl = Path(os.environ["SystemRoot"]) / "System32/curl.exe"
+    subprocess.run([curl, "-q", "--fail", "--silent", "--show-error", "--location",
+                    "--proto", "=https", "--proto-redir", "=https", "--max-time", "120",
+                    "--retry", "2", "--max-filesize", str(release["bytes"]), "--output", path, url],
+                   check=True, creationflags=qa.FLAGS)
+    require(path.stat().st_size == release["bytes"] and qa.digest(path) == release["sha256"],
+            f"Published installer differs from the pinned artifact for {number}")
+    require(version(path) == number, f"Wrong installer PE version for {number}")
+    return path
+
+
+def exercise_released_pair(work, proof):
+    require_disposable_runner()
+    pair = read(proof)
+    old, new = pair["previous"], pair["current"]
+    upgrade_versions(old["version"], new["version"])
+    require(new["version"] == project_version(), "Use the checkout matching the target release")
+    require(set(pair["programs"]) == {p.as_posix() for p in OUTPUTS}, "Missing program digests")
+    work.mkdir(parents=True)
+    baseline = download_release_installer(work, old)
+    candidate = download_release_installer(work, new)
+    receipt = {"version": new["version"], "installerSha256": new["sha256"], "sha256": pair["programs"]}
+    check_handoff_scenarios(work, baseline, old, candidate, receipt)
+
+
+def exercise_published(work, candidate, receipt_path):
+    require_disposable_runner()
     receipt, _ = validate_receipt(ROOT, receipt_path)
     require(version(candidate) == receipt["version"], "Candidate does not match the current receipt")
     work.mkdir(parents=True)
     baseline, metadata = download_published_baseline(work, receipt["version"])
     write(work / "baseline.json", metadata)
+    check_handoff_scenarios(work, baseline, metadata, candidate, receipt)
+
+
+def check_handoff_scenarios(work, baseline, metadata, candidate, receipt):
     verify_installer_handoff(work / "declined", baseline, metadata, candidate, receipt, False,
                              qa.PRODUCTION_ID, decline=True)
     for rollback in (False, True):
@@ -598,14 +637,14 @@ def exercise_exact_legacy(work, baseline_proof, candidate, receipt_path):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode",choices=["build","run","published","exact-legacy"])
+    p.add_argument("mode",choices=["build","run","published","exact-legacy","released-pair"])
     p.add_argument("--work",type=Path,required=True)
     p.add_argument("--cargo")
     p.add_argument("--wallpapers",type=Path,help="Verified staged library for the two QA installer builds")
     p.add_argument("--from-version",help="Installed QA version; defaults to the previous patch release")
     p.add_argument("--to-version",default=project_version(),help="Candidate QA version; defaults to the current manager version")
     p.add_argument("--candidate",type=Path,help="Candidate installer for isolated handoff")
-    p.add_argument("--baseline-proof",type=Path,help="Exact private R4 proof with existing verified installer")
+    p.add_argument("--baseline-proof",type=Path,help="Pinned release pair or exact private R4 proof with existing installer")
     p.add_argument("--receipt",type=Path,help="Build receipt for the production candidate")
     p.add_argument("--cta",type=float,nargs=2,default=(284,-18),help="Logical pixels; negative coordinates count from the far edge")
     p.add_argument("--portable",type=Path)
@@ -620,6 +659,10 @@ if __name__=="__main__":
     if args.mode=="build":
         previous,current=upgrade_versions(args.from_version,args.to_version)
         prepare(args.work.resolve(),args.cargo,previous,current,args.wallpapers)
+    elif args.mode == "released-pair":
+        if not args.baseline_proof:
+            p.error("released-pair mode requires --baseline-proof")
+        exercise_released_pair(args.work.resolve(), args.baseline_proof.resolve(strict=True))
     elif args.mode == "published":
         if not args.candidate or not args.receipt:
             p.error("published mode requires --candidate and --receipt")

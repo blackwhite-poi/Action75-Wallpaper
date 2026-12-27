@@ -1,0 +1,19 @@
+{
+  "previous": {
+    "version": "0.5.3",
+    "bytes": 88103559,
+    "sha256": "7f90f1f5a95d7554d48d3859f1824ae5c4d8eacfb9d8cb924831fb934a299468"
+  },
+  "current": {
+    "version": "0.6.0",
+    "bytes": 92014820,
+    "sha256": "e2216ff1b32942d51e0a6757e361834ce65e5f7979a5bb19adc5516e40ca074e"
+  },
+  "programs": {
+    "dist/Action75Manager/Action75Manager.exe": "2bc4f6b62e4b6923b5c14c5eba8e59426bf7e379721a3e919e94527dfaad84f2",
+    "dist/Action75Native/Action75Native.exe": "2c30c199789e0859a7f7f3c8747d02620a4d780b6648184908c4efebf6cb9a1e",
+    "dist/Action75Native/Action75WallpaperWorker.exe": "367d27519be9e4344f9f27188fce1051c20337eaac75f997adf258426be4ced6",
+    "dist/Action75Native/Action75DataWorker.exe": "03952338d0cf77dd25fe4c87c57b95eddd3bdc394f719a876a62583693a6bf7d",
+    "dist/Action75Native/Action75GameInput.exe": "4a130fdb703457e022b2abd971a32ac5e11bb6fc1bff9107b15f5c8b4c8cdf1f"
+  }
+}
